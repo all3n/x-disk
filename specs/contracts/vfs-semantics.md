@@ -57,7 +57,8 @@
 5. `list` 列举目录条目名称与属性一致性
 6. `delete` 删除文件与目录后再次 `stat` 返回 `NotFound`
 
-## 7. 控制面动态挂载与凭据落盘加密
+## 7. 控制面动态挂载与多数据库加密存储
 
-- **动态挂载/卸载**：控制面支持运行时 `POST /api/v1/mounts` 与 `DELETE /api/v1/mounts?path=...` 动态挂载或卸载驱动实例，挂载表变更后立即清空元数据缓存，且挂载路径冲突必须返回 `VfsError::AlreadyExists`（HTTP `409`）。
-- **凭据静态加密**：所有存储源敏感凭据（AccessKey、SecretKey、OAuth Client Secret / Refresh Token、Cookie）持久化至本地 `redb` 凭据库时，必须使用 `XChaCha20Poly1305` 配合独立随机 24 字节 Nonce 加密后落盘，严禁明文写入磁盘或在日志/API 响应中回显。
+- **动态挂载/卸载与持久化**：控制面支持运行时 `POST /api/v1/mounts` 与 `DELETE /api/v1/mounts?path=...` 动态挂载或卸载驱动实例，并持久化到服务端配置的数据库（支持 **SQLite** 默认本地库、**PostgreSQL** 与 **MySQL**）。挂载表变更后立即清空元数据缓存，且挂载路径冲突必须返回 `VfsError::AlreadyExists`（HTTP `409`）。
+- **服务端统一凭据管理与静态加密**：控制面提供 `/api/v1/secrets`（`GET` / `PUT` / `DELETE`）管理命名凭据，支持在驱动配置中通过 `secret://<key>` 引用服务端凭据；所有敏感凭据与持久化挂载配置在写入 SQLite / PostgreSQL / MySQL 前，必须使用 `XChaCha20Poly1305` 配合独立随机 24 字节 `XNonce` 加密后落盘，严禁明文写入磁盘或在日志/API 响应中回显。
+- **控制面鉴权**：当服务端配置 `--api-token` / `X_DISK_API_TOKEN` 时，凭据管理与动态挂载变更接口必须校验 `Authorization: Bearer <token>`，未授权返回 `401 Unauthorized`。

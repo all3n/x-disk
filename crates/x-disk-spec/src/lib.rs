@@ -8,11 +8,12 @@ pub mod vfs;
 
 pub use api::{
     CreateMountRequest, DriverSchemasResponse, HealthResponse, ListEntriesQuery,
-    ListEntriesResponse, MetricsSnapshot, MountInfo, UnmountQuery,
+    ListEntriesResponse, MetricsSnapshot, MountInfo, PutSecretRequest, SecretListResponse,
+    SecretSummary, UnmountQuery,
 };
 pub use driver::{
-    builtin_driver_schema_descriptors, export_driver_schemas_json, DriverConfig, DriverKind,
-    DriverSchemaDescriptor, GDriveDriverConfig, LocalDriverConfig, MemoryDriverConfig,
+    builtin_driver_schema_descriptors, export_driver_schemas_json, DatabaseKind, DriverConfig,
+    DriverKind, DriverSchemaDescriptor, GDriveDriverConfig, LocalDriverConfig, MemoryDriverConfig,
     S3DriverConfig, SecretString,
 };
 pub use error::{ApiError, VfsError, VfsResult};
@@ -76,5 +77,29 @@ mod tests {
         assert!(!json.contains("top-secret-s3-key"));
         assert!(json.contains("[REDACTED]"));
         assert_eq!(req.config.kind(), DriverKind::S3);
+
+        // Explicit unredacted JSON round-trips back to DriverConfig while keeping normal serde redacted.
+        let unredacted = req.config.to_unredacted_json();
+        let round_trip: DriverConfig =
+            serde_json::from_value(unredacted).expect("deserialize unredacted config");
+        match round_trip {
+            DriverConfig::S3(s3) => {
+                assert_eq!(s3.secret_access_key.expose_secret(), "top-secret-s3-key")
+            }
+            _ => panic!("expected s3 config"),
+        }
+    }
+
+    #[test]
+    fn put_secret_request_redacts_value() {
+        let req = PutSecretRequest {
+            value: SecretString::new("my-api-secret"),
+            description: Some("test".to_string()),
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("my-api-secret"));
+        let json = serde_json::to_string(&req).expect("serialize PutSecretRequest");
+        assert!(!json.contains("my-api-secret"));
+        assert!(json.contains("[REDACTED]"));
     }
 }

@@ -1,13 +1,17 @@
 /target
+/.run/
 **/*.rs.bk
 web/node_modules
 web/dist
 .env
 .env.*
+!.env.example
 *.redb
 *.sqlite
 *.sqlite3
 *.db
+*.db-wal
+*.db-shm
 .DS_Store
 Thumbs.db
 .idea/

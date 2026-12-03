@@ -4,33 +4,105 @@
 
 完整架构设计与 16 周演进规划请参阅 [x_disk.html](./x_disk.html)，工程协作规范请参阅 [AGENTS.md](./AGENTS.md)。
 
-## 当前阶段（Phase 1 · 核心 MVP 骨架）
+## 当前阶段（Phase 1 · 核心 MVP）
 
-已完成契约目录 `specs/` 与核心 Cargo Workspace 骨架初始化：
+已完成契约目录 `specs/` 与核心 Cargo Workspace 实现：
 
 - `specs/`：单一事实来源（OpenAPI 3.1、WASM WIT ABI、驱动配置 JSON Schema、VFS 语义规范）
 - `crates/x-disk-spec`：契约类型、统一错误枚举、脱敏凭据类型与 JSON Schema 导出
-- `crates/x-disk-core`：异步 `StorageDriver` Trait、路径优先的 VFS 挂载路由、OS 元数据噪音拦截与 `vfs-conformance` 测试套件
-- `crates/x-disk-drivers`：内置 `MemoryDriver` 与 `LocalDriver`（及 Phase 1–2 扩展 Feature 预留）
-- `crates/x-disk-proto-webdav`：纯 Rust 异步 WebDAV 网关（支持 `OPTIONS`、`PROPFIND`、`GET`/`HEAD` Range 与 302 直链、`PUT`、`MKCOL`、`DELETE`）
-- `crates/x-disk-api`：Axum + Utoipa 控制面 API 与 SSE 实时指标流
-- `crates/x-disk-cli`：`x-disk` 守护进程与 CLI 装配入口（`serve` / `spec export` / `driver list` / `mount`）
+- `crates/x-disk-core`：异步 `StorageDriver` Trait、`VfsService` 挂载路由与缓存、加密多数据库 `SqlSecretStore`（SQLite / PostgreSQL / MySQL）及 `vfs-conformance` 测试套件
+- `crates/x-disk-drivers`：内置 `MemoryDriver`、`LocalDriver`、Apache OpenDAL S3/Cloudflare R2 与 Google Drive（OAuth2 自动刷新）驱动
+- `crates/x-disk-proto-webdav`：纯 Rust 异步 WebDAV 网关（支持 UTF-8 路径编解码、`OPTIONS`、`PROPFIND`、`GET`/`HEAD` Range 与 `302` 直链、`PUT`、`MKCOL`、`DELETE`、`COPY`、`MOVE`）
+- `crates/x-disk-api`：Axum + Utoipa 控制面 API（含 `/api/v1/secrets` 加密凭据管理、`/api/v1/mounts` 动态持久化挂载、SSE 实时指标流与可选 Bearer 鉴权）
+- `crates/x-disk-cli`：`x-disk` 服务端守护进程与 HTTP 客户端 CLI（`serve` / `health` / `secret` / `mounts` / `spec export` / `driver list`）
 
-## 快速开始
+## 快速开始（Server + CLI 连接模式）
+
+### 1. 启动 Server（默认本地 SQLite）
 
 ```bash
-# 运行全部工作区测试（含 vfs-conformance、WebDAV 与控制面 API 测试）
+# 使用本地 SQLite (sqlite://x-disk.db?mode=rwc) + 加密主密钥 + 可选控制面 Token 启动
+X_DISK_MASTER_KEY="change-me-in-prod" X_DISK_API_TOKEN="dev-token" \
+  cargo run -p x-disk-cli -- serve --bind 127.0.0.1:8080
+
+# 切换为 PostgreSQL 或 MySQL（只需修改 --database-url 或 X_DISK_DATABASE_URL）
+X_DISK_MASTER_KEY="change-me-in-prod" X_DISK_API_TOKEN="dev-token" \
+  cargo run -p x-disk-cli -- serve --database-url "postgres://user:pass@127.0.0.1:5432/xdisk"
+
+X_DISK_MASTER_KEY="change-me-in-prod" X_DISK_API_TOKEN="dev-token" \
+  cargo run -p x-disk-cli -- serve --database-url "mysql://user:pass@127.0.0.1:3306/xdisk"
+
+# 无数据库临时演示模式（挂载内存盘 /demo）
+cargo run -p x-disk-cli -- serve --no-db
+```
+
+### 2. 使用 CLI 连接 Server 管理密钥与存储源
+
+```bash
+export X_DISK_SERVER="http://127.0.0.1:8080"
+export X_DISK_API_TOKEN="dev-token"
+
+# 查看服务健康与当前数据库类型
+cargo run -p x-disk-cli -- health
+
+# 将密钥托管到 Server（AEAD 加密落盘，绝不以明文返回）
+cargo run -p x-disk-cli -- secret set r2-sk --value "<YOUR_SECRET_ACCESS_KEY>" --description "Cloudflare R2"
+cargo run -p x-disk-cli -- secret list
+
+# 通过 secret:// 引用挂载 S3 / R2（重启自动恢复）
+cargo run -p x-disk-cli -- mounts add-s3 \
+  --path /r2 \
+  --endpoint "https://<ACCOUNT_ID>.r2.cloudflarestorage.com" \
+  --bucket "my-bucket" \
+  --region "auto" \
+  --access-key-id "<ACCESS_KEY_ID>" \
+  --secret-access-key "secret://r2-sk"
+
+cargo run -p x-disk-cli -- mounts list
+```
+
+### 3. 测试与契约导出
+
+```bash
+# 运行全部工作区测试（含 SQLite 文件/内存加密测试、vfs-conformance、WebDAV 与控制面 API 测试）
 cargo test --workspace
-
-# 查看已注册驱动及其能力矩阵
-cargo run -p x-disk-cli -- driver list
-
-# 启动控制面与 WebDAV 网关（默认挂载内存演示盘到 /demo，WebDAV 位于 /dav）
-cargo run -p x-disk-cli -- serve --bind 127.0.0.1:8080
-
-# 挂载本地目录并启动网关
-cargo run -p x-disk-cli -- serve --bind 127.0.0.1:8080 --mount /local=.
 
 # 从 Rust SSOT 类型重新导出 OpenAPI 与驱动 JSON Schema 契约
 cargo run -p x-disk-cli -- spec export --out-dir specs
+```
+
+## 项目全局管理脚本 (`./manager` / `Makefile`)
+
+仓库根目录提供了统一项目管理脚本 [manager](./manager)（以及对应的 [Makefile](./Makefile) 快捷入口），可自动读取根目录 `.env`（可从 [.env.example](./.env.example) 复制）：
+
+```bash
+cp .env.example .env
+
+# 查看所有管理命令
+./manager help        # 或 make help
+
+# 构建 CLI / 安装或软链到 ~/.local/bin（软链会同时生成 x-disk 与 x-disk-manager）
+./manager build       # 或 make build / make build-release
+./manager install     # 复制安装 x-disk 到 ~/.local/bin
+./manager install link # 或 ./manager link / make install-link（软链到 ~/.local/bin）
+./manager uninstall   # 移除 ~/.local/bin 下的 x-disk 与 x-disk-manager
+
+# 后台守护进程管理（自动健康检查，日志写入 .run/x-disk.log）
+./manager start       # 或 ./manager serve（前台运行）
+./manager status
+./manager logs -f
+./manager restart
+./manager stop
+
+# 客户端快捷操作（自动注入 X_DISK_SERVER / X_DISK_API_TOKEN）
+./manager health
+./manager secret set r2-sk --value "<SECRET_ACCESS_KEY>"
+./manager secret list
+./manager mounts list
+./manager drivers
+
+# 契约导出与全量质量门禁（fmt + clippy -D warnings + test + 依赖红线检查）
+./manager spec
+./manager check
+./manager clean
 ```

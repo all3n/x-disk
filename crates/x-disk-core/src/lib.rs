@@ -3,6 +3,7 @@
 pub mod driver;
 pub mod path;
 pub mod router;
+pub mod store;
 pub mod vault;
 
 #[cfg(any(test, feature = "conformance"))]
@@ -11,6 +12,7 @@ pub mod conformance;
 pub use driver::{DriverFactory, StorageDriver};
 pub use path::VfsPath;
 pub use router::VfsService;
+pub use store::{detect_database_kind, PersistedMount, SecretStore, SqlSecretStore};
 pub use vault::{derive_master_key, CredentialVault};
 
 #[cfg(test)]

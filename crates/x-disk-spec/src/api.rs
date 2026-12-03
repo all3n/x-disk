@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
-use crate::driver::{DriverConfig, DriverKind, DriverSchemaDescriptor};
+use crate::driver::{DatabaseKind, DriverConfig, DriverKind, DriverSchemaDescriptor, SecretString};
 use crate::vfs::{DriverCapabilities, EntryMeta};
 
 /// Health check response for `GET /api/v1/health`.
@@ -10,6 +10,7 @@ pub struct HealthResponse {
     pub status: String,
     pub version: String,
     pub mount_count: usize,
+    pub database_kind: Option<DatabaseKind>,
 }
 
 /// Runtime metadata describing an active mount point in the VFS mount router.
@@ -62,4 +63,27 @@ pub struct CreateMountRequest {
 pub struct UnmountQuery {
     /// Canonical virtual mount path to unmount (e.g. `/s3`).
     pub path: String,
+}
+
+/// Metadata summary of a server-managed encrypted secret (never contains the secret value).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SecretSummary {
+    pub key: String,
+    pub description: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// Request payload for `PUT /api/v1/secrets/{key}`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PutSecretRequest {
+    #[schema(value_type = String)]
+    pub value: SecretString,
+    pub description: Option<String>,
+}
+
+/// Response payload for `GET /api/v1/secrets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SecretListResponse {
+    pub database_kind: DatabaseKind,
+    pub secrets: Vec<SecretSummary>,
 }

@@ -4,11 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Asynchronous StorageDriver trait, path-first VFS mount router, metadata caching, and conformance suite"
+description = "Asynchronous StorageDriver trait, path-first VFS mount router, metadata caching, encrypted multi-DB store, and conformance suite"
 
 [features]
-default = []
+default = ["sqlite", "postgres", "mysql"]
 conformance = []
+sqlite = ["sqlx/sqlite"]
+postgres = ["sqlx/postgres"]
+mysql = ["sqlx/mysql"]
 
 [dependencies]
 x-disk-spec.workspace = true
@@ -17,10 +20,12 @@ tokio.workspace = true
 bytes.workspace = true
 futures.workspace = true
 moka.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 redb.workspace = true
 chacha20poly1305.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

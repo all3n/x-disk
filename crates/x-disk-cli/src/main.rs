@@ -5,22 +5,29 @@ use std::sync::Arc;
 
 use axum::Router;
 use clap::{Args, Parser, Subcommand};
-use tracing::{error, info};
+use reqwest::{Client, Method, RequestBuilder, StatusCode};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use x_disk_api::{api_router, export_openapi_yaml, ApiState};
-use x_disk_core::{derive_master_key, CredentialVault, VfsPath, VfsService};
+use x_disk_api::{api_router, export_openapi_yaml, resolve_config_secrets, ApiState};
+use x_disk_core::{
+    derive_master_key, DriverFactory, SecretStore, SqlSecretStore, VfsPath, VfsService,
+};
 use x_disk_drivers::{
     builtin_driver_schema_descriptors, create_local_driver, create_memory_driver,
     BuiltinDriverFactory,
 };
 use x_disk_proto_webdav::{webdav_router, WebDavConfig};
-use x_disk_spec::export_driver_schemas_json;
+use x_disk_spec::{
+    export_driver_schemas_json, ApiError, DriverConfig, GDriveDriverConfig, HealthResponse,
+    LocalDriverConfig, MemoryDriverConfig, MountInfo, S3DriverConfig, SecretListResponse,
+    SecretString, SecretSummary,
+};
 
 #[derive(Parser)]
 #[command(
     name = "x-disk",
     version,
-    about = "Cross-platform multi-cloud unified storage gateway"
+    about = "Cross-platform multi-cloud unified storage gateway (server & HTTP client CLI)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -29,14 +36,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the HTTP control-plane API and WebDAV gateway daemon.
+    /// Start the x-disk server (control-plane API, WebDAV gateway, and encrypted DB store).
     Serve(ServeArgs),
+    /// Check health and database backend of a running x-disk server.
+    Health(ClientOpts),
+    /// Manage server-encrypted secrets (SQLite / PostgreSQL / MySQL) over HTTP.
+    Secret {
+        #[command(flatten)]
+        client: ClientOpts,
+        #[command(subcommand)]
+        action: SecretAction,
+    },
+    /// Manage active and persisted VFS mounts on a running x-disk server over HTTP.
+    Mounts {
+        #[command(flatten)]
+        client: ClientOpts,
+        #[command(subcommand)]
+        action: MountsAction,
+    },
     /// Manage and inspect Spec-Driven SSOT contracts.
     Spec {
         #[command(subcommand)]
         action: SpecAction,
     },
-    /// Inspect available storage drivers and capabilities.
+    /// Inspect built-in storage drivers and capabilities.
     Driver {
         #[command(subcommand)]
         action: DriverAction,
@@ -51,18 +74,125 @@ struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1:8080")]
     bind: String,
 
+    /// Database connection URL (sqlite:, postgres://, or mysql://). Defaults to local SQLite.
+    #[arg(
+        long,
+        env = "X_DISK_DATABASE_URL",
+        default_value = "sqlite://x-disk.db?mode=rwc"
+    )]
+    database_url: String,
+
+    /// Disable database persistence and secret management (ephemeral keyless mode).
+    #[arg(long, default_value_t = false)]
+    no_db: bool,
+
+    /// Master passphrase used to derive the AEAD encryption key for secrets and persisted mounts.
+    #[arg(long, env = "X_DISK_MASTER_KEY")]
+    master_key: Option<String>,
+
+    /// Optional Bearer API token required for control-plane secret and mount mutations.
+    #[arg(long, env = "X_DISK_API_TOKEN")]
+    api_token: Option<String>,
+
     /// Mount local directories using VFS_PATH=LOCAL_DIR (repeatable).
-    /// Defaults to an in-memory demo drive at /demo when omitted.
+    /// Defaults to an in-memory demo drive at /demo when no mounts are configured or persisted.
     #[arg(long = "mount", value_name = "VFS_PATH=LOCAL_DIR")]
     mounts: Vec<String>,
 
     /// Enable HTTP 302 direct links for WebDAV GET/HEAD when supported by the driver.
     #[arg(long, default_value_t = false)]
     enable_direct_link: bool,
+}
 
-    /// Optional path to an encrypted redb credential vault (requires X_DISK_MASTER_KEY env var).
-    #[arg(long, value_name = "PATH")]
-    vault: Option<PathBuf>,
+#[derive(Args, Clone)]
+struct ClientOpts {
+    /// Base URL of the running x-disk server.
+    #[arg(long, env = "X_DISK_SERVER", default_value = "http://127.0.0.1:8080")]
+    server: String,
+
+    /// Bearer token if the server enforces API authentication.
+    #[arg(long, env = "X_DISK_API_TOKEN")]
+    token: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum SecretAction {
+    /// List stored secret keys (values are never returned by the server).
+    List,
+    /// Encrypt and store (or update) a named secret on the server.
+    Set {
+        key: String,
+        #[arg(long)]
+        value: String,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Delete a stored secret from the server.
+    Delete { key: String },
+}
+
+#[derive(Subcommand)]
+enum MountsAction {
+    /// List active mounts on the server.
+    List,
+    /// Unmount and remove a persisted mount path from the server.
+    Rm { path: String },
+    /// Mount an in-memory driver on the server.
+    AddMemory {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        driver_id: Option<String>,
+        #[arg(long, default_value_t = false)]
+        readonly: bool,
+    },
+    /// Mount a local directory on the server.
+    AddLocal {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        root_dir: String,
+        #[arg(long)]
+        driver_id: Option<String>,
+        #[arg(long, default_value_t = false)]
+        readonly: bool,
+    },
+    /// Mount an S3 / Cloudflare R2 backend on the server (supports secret://<key>).
+    AddS3 {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        bucket: String,
+        #[arg(long, default_value = "auto")]
+        region: String,
+        #[arg(long)]
+        access_key_id: String,
+        #[arg(long)]
+        secret_access_key: String,
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long, default_value_t = false)]
+        enable_direct_link: bool,
+        #[arg(long)]
+        driver_id: Option<String>,
+    },
+    /// Mount a Google Drive backend on the server (supports secret://<key>).
+    AddGdrive {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        client_id: String,
+        #[arg(long)]
+        client_secret: String,
+        #[arg(long)]
+        refresh_token: String,
+        #[arg(long)]
+        root_folder_id: Option<String>,
+        #[arg(long)]
+        driver_id: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -93,6 +223,9 @@ async fn main() -> ExitCode {
 
     let res = match cli.command {
         Commands::Serve(args) => run_serve(args).await,
+        Commands::Health(client) => run_client_health(&client).await,
+        Commands::Secret { client, action } => run_client_secret(&client, action).await,
+        Commands::Mounts { client, action } => run_client_mounts(&client, action).await,
         Commands::Spec { action } => match action {
             SpecAction::Export { out_dir } => run_spec_export(&out_dir),
         },
@@ -121,44 +254,81 @@ fn init_tracing() {
 }
 
 async fn run_serve(args: ServeArgs) -> Result<(), String> {
-    if let Some(vault_path) = &args.vault {
-        let passphrase = std::env::var("X_DISK_MASTER_KEY").map_err(|_| {
-            "X_DISK_MASTER_KEY environment variable must be set when --vault is specified"
-                .to_string()
-        })?;
+    let vfs = Arc::new(VfsService::new());
+    let factory = BuiltinDriverFactory;
+
+    let secret_store: Option<Arc<dyn SecretStore>> = if args.no_db {
+        warn!("running with --no-db; server secret store and mount persistence are disabled");
+        None
+    } else {
+        let passphrase = args.master_key.as_deref().unwrap_or("").trim();
         if passphrase.is_empty() {
-            return Err("X_DISK_MASTER_KEY must not be empty".to_string());
+            return Err(
+                "X_DISK_MASTER_KEY (or --master-key) must be set unless --no-db is passed"
+                    .to_string(),
+            );
         }
-        let _vault = CredentialVault::open(vault_path, derive_master_key(&passphrase))
+        let store = SqlSecretStore::connect(&args.database_url, derive_master_key(passphrase))
+            .await
             .map_err(|e| e.to_string())?;
-        info!(vault = %vault_path.display(), "opened encrypted credential vault");
+        info!(db_kind = ?store.database_kind(), "connected encrypted server database");
+        let store_arc: Arc<dyn SecretStore> = Arc::new(store);
+
+        let persisted = store_arc.list_mounts().await.map_err(|e| e.to_string())?;
+        for pm in persisted {
+            let raw_cfg: DriverConfig = serde_json::from_slice(&pm.config_json).map_err(|e| {
+                format!("failed to decode persisted mount '{}': {e}", pm.mount_path)
+            })?;
+            let resolved_cfg = resolve_config_secrets(&raw_cfg, Some(store_arc.as_ref()))
+                .await
+                .map_err(|e| {
+                    format!(
+                        "failed to resolve secrets for persisted mount '{}': {e}",
+                        pm.mount_path
+                    )
+                })?;
+            let mount_path = VfsPath::parse(&pm.mount_path).map_err(|e| e.to_string())?;
+            let driver = factory
+                .build(&pm.driver_id, &resolved_cfg)
+                .map_err(|e| e.to_string())?;
+            vfs.mount(mount_path.clone(), driver)
+                .map_err(|e| e.to_string())?;
+            info!(mount = %mount_path, driver_id = %pm.driver_id, "restored persisted mount");
+        }
+
+        Some(store_arc)
+    };
+
+    for (idx, spec) in args.mounts.iter().enumerate() {
+        let (raw_vfs, raw_local) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("invalid --mount '{spec}', expected VFS_PATH=LOCAL_DIR"))?;
+        let mount_path = VfsPath::parse(raw_vfs).map_err(|e| e.to_string())?;
+        let driver = create_local_driver(format!("local-{idx}"), raw_local, false)
+            .map_err(|e| e.to_string())?;
+        vfs.mount(mount_path.clone(), driver)
+            .map_err(|e| e.to_string())?;
+        info!(mount = %mount_path, local_dir = raw_local, "mounted local directory");
     }
 
-    let vfs = Arc::new(VfsService::new());
-
-    if args.mounts.is_empty() {
+    if args.mounts.is_empty() && vfs.mounts().is_empty() {
         let mount_path = VfsPath::parse("/demo").map_err(|e| e.to_string())?;
         let driver = create_memory_driver("demo-memory", false);
         vfs.mount(mount_path, driver).map_err(|e| e.to_string())?;
         info!("mounted default in-memory driver at /demo");
-    } else {
-        for (idx, spec) in args.mounts.iter().enumerate() {
-            let (raw_vfs, raw_local) = spec
-                .split_once('=')
-                .ok_or_else(|| format!("invalid --mount '{spec}', expected VFS_PATH=LOCAL_DIR"))?;
-            let mount_path = VfsPath::parse(raw_vfs).map_err(|e| e.to_string())?;
-            let driver = create_local_driver(format!("local-{idx}"), raw_local, false)
-                .map_err(|e| e.to_string())?;
-            vfs.mount(mount_path.clone(), driver)
-                .map_err(|e| e.to_string())?;
-            info!(mount = %mount_path, local_dir = raw_local, "mounted local directory");
-        }
     }
+
+    let api_token = args
+        .api_token
+        .filter(|t| !t.trim().is_empty())
+        .map(SecretString::new);
 
     let api_state = ApiState {
         vfs: Arc::clone(&vfs),
         driver_schemas: builtin_driver_schema_descriptors(),
-        driver_factory: Some(Arc::new(BuiltinDriverFactory)),
+        driver_factory: Some(Arc::new(factory)),
+        secret_store,
+        api_token,
     };
     let webdav_cfg = WebDavConfig {
         mount_prefix: "/dav".to_string(),
@@ -182,6 +352,245 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     axum::serve(listener, app)
         .await
         .map_err(|e| format!("server exited with error: {e}"))
+}
+
+fn build_request(
+    http: &Client,
+    client: &ClientOpts,
+    method: Method,
+    path_and_query: &str,
+) -> RequestBuilder {
+    let base = client.server.trim_end_matches('/');
+    let url = format!("{base}{path_and_query}");
+    let req = http.request(method, url);
+    if let Some(tok) = client.token.as_deref().filter(|t| !t.trim().is_empty()) {
+        req.bearer_auth(tok)
+    } else {
+        req
+    }
+}
+
+async fn send_json<T: serde::de::DeserializeOwned>(
+    req: RequestBuilder,
+    expected: &[StatusCode],
+) -> Result<T, String> {
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("failed to connect to x-disk server: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("failed to read server response: {e}"))?;
+    if !expected.contains(&status) {
+        return Err(format_server_error(status, &body));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("invalid JSON from server: {e}"))
+}
+
+async fn send_empty(req: RequestBuilder, expected: &[StatusCode]) -> Result<(), String> {
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("failed to connect to x-disk server: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("failed to read server response: {e}"))?;
+    if !expected.contains(&status) {
+        return Err(format_server_error(status, &body));
+    }
+    Ok(())
+}
+
+fn format_server_error(status: StatusCode, body: &str) -> String {
+    if let Ok(err) = serde_json::from_str::<ApiError>(body) {
+        format!(
+            "server returned HTTP {status} [{}]: {}",
+            err.code, err.message
+        )
+    } else if body.trim().is_empty() {
+        format!("server returned HTTP {status}")
+    } else {
+        format!("server returned HTTP {status}: {}", body.trim())
+    }
+}
+
+async fn run_client_health(client: &ClientOpts) -> Result<(), String> {
+    let http = Client::new();
+    let req = build_request(&http, client, Method::GET, "/api/v1/health");
+    let health: HealthResponse = send_json(req, &[StatusCode::OK]).await?;
+    let db = health
+        .database_kind
+        .map(|d| format!("{d:?}").to_lowercase())
+        .unwrap_or_else(|| "disabled".to_string());
+    println!(
+        "status={} version={} mounts={} database={}",
+        health.status, health.version, health.mount_count, db
+    );
+    Ok(())
+}
+
+async fn run_client_secret(client: &ClientOpts, action: SecretAction) -> Result<(), String> {
+    let http = Client::new();
+    match action {
+        SecretAction::List => {
+            let req = build_request(&http, client, Method::GET, "/api/v1/secrets");
+            let list: SecretListResponse = send_json(req, &[StatusCode::OK]).await?;
+            println!("Database: {:?}", list.database_kind);
+            println!("{:<28} {:<16} DESCRIPTION", "KEY", "UPDATED_AT_MS");
+            println!("{}", "-".repeat(68));
+            for item in list.secrets {
+                println!(
+                    "{:<28} {:<16} {}",
+                    item.key,
+                    item.updated_at_ms,
+                    item.description.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        SecretAction::Set {
+            key,
+            value,
+            description,
+        } => {
+            let req = build_request(
+                &http,
+                client,
+                Method::PUT,
+                &format!("/api/v1/secrets/{key}"),
+            )
+            .json(&serde_json::json!({
+                "value": value,
+                "description": description,
+            }));
+            let summary: SecretSummary = send_json(req, &[StatusCode::OK]).await?;
+            println!(
+                "Saved secret '{}' (updated_at_ms={})",
+                summary.key, summary.updated_at_ms
+            );
+        }
+        SecretAction::Delete { key } => {
+            let req = build_request(
+                &http,
+                client,
+                Method::DELETE,
+                &format!("/api/v1/secrets/{key}"),
+            );
+            send_empty(req, &[StatusCode::NO_CONTENT]).await?;
+            println!("Deleted secret '{key}'");
+        }
+    }
+    Ok(())
+}
+
+async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<(), String> {
+    let http = Client::new();
+    match action {
+        MountsAction::List => {
+            let req = build_request(&http, client, Method::GET, "/api/v1/mounts");
+            let mounts: Vec<MountInfo> = send_json(req, &[StatusCode::OK]).await?;
+            println!(
+                "{:<20} {:<10} {:<20} DIRECT_LINK",
+                "PATH", "KIND", "DRIVER_ID"
+            );
+            println!("{}", "-".repeat(66));
+            for m in mounts {
+                println!(
+                    "{:<20} {:<10} {:<20} {}",
+                    m.mount_path,
+                    format!("{:?}", m.driver_kind).to_lowercase(),
+                    m.driver_id,
+                    m.capabilities.supports_direct_link
+                );
+            }
+        }
+        MountsAction::Rm { path } => {
+            let req = build_request(&http, client, Method::DELETE, "/api/v1/mounts")
+                .query(&[("path", path.as_str())]);
+            send_empty(req, &[StatusCode::NO_CONTENT]).await?;
+            println!("Unmounted '{path}'");
+        }
+        MountsAction::AddMemory {
+            path,
+            driver_id,
+            readonly,
+        } => {
+            let cfg = DriverConfig::Memory(MemoryDriverConfig { readonly });
+            send_create_mount(&http, client, &path, driver_id, &cfg).await?;
+        }
+        MountsAction::AddLocal {
+            path,
+            root_dir,
+            driver_id,
+            readonly,
+        } => {
+            let cfg = DriverConfig::Local(LocalDriverConfig { root_dir, readonly });
+            send_create_mount(&http, client, &path, driver_id, &cfg).await?;
+        }
+        MountsAction::AddS3 {
+            path,
+            endpoint,
+            bucket,
+            region,
+            access_key_id,
+            secret_access_key,
+            prefix,
+            enable_direct_link,
+            driver_id,
+        } => {
+            let cfg = DriverConfig::S3(S3DriverConfig {
+                endpoint,
+                bucket,
+                region,
+                access_key_id,
+                secret_access_key: SecretString::new(secret_access_key),
+                prefix,
+                enable_direct_link,
+            });
+            send_create_mount(&http, client, &path, driver_id, &cfg).await?;
+        }
+        MountsAction::AddGdrive {
+            path,
+            client_id,
+            client_secret,
+            refresh_token,
+            root_folder_id,
+            driver_id,
+        } => {
+            let cfg = DriverConfig::GDrive(GDriveDriverConfig {
+                client_id,
+                client_secret: SecretString::new(client_secret),
+                refresh_token: SecretString::new(refresh_token),
+                root_folder_id,
+            });
+            send_create_mount(&http, client, &path, driver_id, &cfg).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn send_create_mount(
+    http: &Client,
+    client: &ClientOpts,
+    mount_path: &str,
+    driver_id: Option<String>,
+    config: &DriverConfig,
+) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "mount_path": mount_path,
+        "driver_id": driver_id,
+        "config": config.to_unredacted_json(),
+    });
+    let req = build_request(http, client, Method::POST, "/api/v1/mounts").json(&payload);
+    let info: MountInfo = send_json(req, &[StatusCode::CREATED]).await?;
+    println!(
+        "Mounted '{}' -> driver_id='{}' kind={:?}",
+        info.mount_path, info.driver_id, info.driver_kind
+    );
+    Ok(())
 }
 
 fn run_spec_export(out_dir: &Path) -> Result<(), String> {

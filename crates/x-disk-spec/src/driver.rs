@@ -5,9 +5,11 @@ use schemars::{gen::SchemaGenerator, schema_for, JsonSchema};
 use serde::{Deserialize, Serialize, Serializer};
 use utoipa::ToSchema;
 
+use crate::error::{VfsError, VfsResult};
 use crate::vfs::DriverCapabilities;
 
 const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+const SECRET_REF_PREFIX: &str = "secret://";
 
 /// Wrapper for sensitive credentials (tokens, keys, cookies) that never leaks raw values
 /// through `Debug` formatting or `Serialize` output.
@@ -64,6 +66,16 @@ impl JsonSchema for SecretString {
         }
         .into()
     }
+}
+
+/// Supported database backends for server-managed secrets and persisted mounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseKind {
+    Sqlite,
+    Postgres,
+    #[serde(rename = "mysql")]
+    MySql,
 }
 
 /// Supported built-in and planned storage driver kinds.
@@ -140,6 +152,86 @@ impl DriverConfig {
             Self::GDrive(_) => DriverKind::GDrive,
         }
     }
+
+    /// Serializes this config with raw `SecretString` values exposed.
+    ///
+    /// ONLY call this immediately prior to AEAD encryption before persisting to a secret store.
+    /// Never log or return the resulting JSON over HTTP.
+    pub fn to_unredacted_json(&self) -> serde_json::Value {
+        match self {
+            Self::Memory(cfg) => serde_json::json!({
+                "kind": "memory",
+                "readonly": cfg.readonly,
+            }),
+            Self::Local(cfg) => serde_json::json!({
+                "kind": "local",
+                "root_dir": cfg.root_dir,
+                "readonly": cfg.readonly,
+            }),
+            Self::S3(cfg) => serde_json::json!({
+                "kind": "s3",
+                "endpoint": cfg.endpoint,
+                "bucket": cfg.bucket,
+                "region": cfg.region,
+                "access_key_id": cfg.access_key_id,
+                "secret_access_key": cfg.secret_access_key.expose_secret(),
+                "prefix": cfg.prefix,
+                "enable_direct_link": cfg.enable_direct_link,
+            }),
+            Self::GDrive(cfg) => serde_json::json!({
+                "kind": "g_drive",
+                "client_id": cfg.client_id,
+                "client_secret": cfg.client_secret.expose_secret(),
+                "refresh_token": cfg.refresh_token.expose_secret(),
+                "root_folder_id": cfg.root_folder_id,
+            }),
+        }
+    }
+
+    /// Resolves any `"secret://<key>"` references inside secret fields using `resolver`.
+    pub async fn resolve_secrets_with<F, Fut>(&self, resolver: F) -> VfsResult<Self>
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = VfsResult<String>>,
+    {
+        match self {
+            Self::Memory(_) | Self::Local(_) => Ok(self.clone()),
+            Self::S3(cfg) => {
+                let mut cloned = cfg.clone();
+                cloned.secret_access_key =
+                    resolve_secret_field(&cfg.secret_access_key, &resolver).await?;
+                Ok(Self::S3(cloned))
+            }
+            Self::GDrive(cfg) => {
+                let mut cloned = cfg.clone();
+                cloned.client_secret = resolve_secret_field(&cfg.client_secret, &resolver).await?;
+                cloned.refresh_token = resolve_secret_field(&cfg.refresh_token, &resolver).await?;
+                Ok(Self::GDrive(cloned))
+            }
+        }
+    }
+}
+
+async fn resolve_secret_field<F, Fut>(
+    secret: &SecretString,
+    resolver: &F,
+) -> VfsResult<SecretString>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = VfsResult<String>>,
+{
+    let raw = secret.expose_secret();
+    let Some(key) = raw.strip_prefix(SECRET_REF_PREFIX) else {
+        return Ok(secret.clone());
+    };
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(VfsError::InvalidPath(
+            "empty secret reference 'secret://'".to_string(),
+        ));
+    }
+    let resolved = resolver(trimmed.to_string()).await?;
+    Ok(SecretString::new(resolved))
 }
 
 /// Dynamic driver descriptor consumed by the React + Ant Design form generator.

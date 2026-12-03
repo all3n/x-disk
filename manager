@@ -1,0 +1,526 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve repository root regardless of current working directory or symlinks.
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+while [ -h "$SCRIPT_SOURCE" ]; do
+  SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_SOURCE")" && pwd)"
+  SCRIPT_SOURCE="$(readlink "$SCRIPT_SOURCE")"
+  case "$SCRIPT_SOURCE" in
+    /*) ;;
+    *) SCRIPT_SOURCE="$SCRIPT_DIR/$SCRIPT_SOURCE" ;;
+  esac
+done
+ROOT_DIR="$(cd -P "$(dirname "$SCRIPT_SOURCE")" && pwd)"
+RUN_DIR="$ROOT_DIR/.run"
+PID_FILE="$RUN_DIR/x-disk.pid"
+LOG_FILE="$RUN_DIR/x-disk.log"
+ENV_FILE="$ROOT_DIR/.env"
+DEFAULT_BIN_DIR="${X_DISK_BIN_DIR:-$HOME/.local/bin}"
+
+# Load .env without overriding variables already passed in the caller's environment.
+load_dotenv() {
+  [ -f "$ENV_FILE" ] || return 0
+  while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+    line="${raw_line%$'\r'}"
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+    case "$line" in
+      export\ *) line="${line#export }" ;;
+    esac
+    case "$line" in
+      *=*) ;;
+      *) continue ;;
+    esac
+
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="$(printf '%s' "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    case "$key" in
+      [A-Za-z_][A-Za-z0-9_]*) ;;
+      *) continue ;;
+    esac
+
+    # Strip matching surrounding single or double quotes.
+    case "$val" in
+      \"*\") val="${val#\"}" ; val="${val%\"}" ;;
+      \'*\') val="${val#\'}" ; val="${val%\'}" ;;
+    esac
+
+    if eval "[ -z \"\${$key+x}\" ]"; then
+      export "$key=$val"
+    fi
+  done < "$ENV_FILE"
+}
+
+load_dotenv
+
+PROFILE="${X_DISK_PROFILE:-debug}"
+if [ "$PROFILE" = "release" ]; then
+  BIN_PATH="$ROOT_DIR/target/release/x-disk"
+else
+  BIN_PATH="$ROOT_DIR/target/debug/x-disk"
+fi
+
+log_info() {
+  printf '[x-disk] %s\n' "$*"
+}
+
+log_err() {
+  printf '[x-disk] ERROR: %s\n' "$*" >&2
+}
+
+check_path_hint() {
+  dir="$1"
+  case ":$PATH:" in
+    *":$dir:"*) ;;
+    *) log_info "tip: add '$dir' to PATH (e.g. export PATH=\"$dir:\$PATH\")" ;;
+  esac
+}
+
+has_flag() {
+  needle="$1"
+  shift
+  for arg in ${1+"$@"}; do
+    case "$arg" in
+      "$needle"|"$needle"=*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+ensure_bin() {
+  target_profile="$PROFILE"
+  if [ "${1:-}" = "--release" ]; then
+    target_profile="release"
+  fi
+  if [ "$target_profile" = "release" ]; then
+    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p x-disk-cli --release
+    BIN_PATH="$ROOT_DIR/target/release/x-disk"
+  else
+    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p x-disk-cli
+    BIN_PATH="$ROOT_DIR/target/debug/x-disk"
+  fi
+}
+
+is_running_pid() {
+  pid="$1"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+read_pid() {
+  if [ -f "$PID_FILE" ]; then
+    tr -d '[:space:]' < "$PID_FILE"
+  fi
+}
+
+build_serve_args() {
+  SERVE_ARGS=()
+  if ! has_flag "--bind" ${1+"$@"}; then
+    SERVE_ARGS+=("--bind" "${X_DISK_BIND:-127.0.0.1:8080}")
+  fi
+  if [ "${X_DISK_ENABLE_DIRECT_LINK:-false}" = "true" ] && ! has_flag "--enable-direct-link" ${1+"$@"}; then
+    SERVE_ARGS+=("--enable-direct-link")
+  fi
+  for arg in ${1+"$@"}; do
+    SERVE_ARGS+=("$arg")
+  done
+}
+
+resolve_server_url() {
+  if [ -n "${X_DISK_SERVER:-}" ]; then
+    printf '%s' "$X_DISK_SERVER"
+    return
+  fi
+  bind_addr="${X_DISK_BIND:-127.0.0.1:8080}"
+  case "$bind_addr" in
+    0.0.0.0:*) bind_addr="127.0.0.1:${bind_addr#0.0.0.0:}" ;;
+    \[::\]:*) bind_addr="127.0.0.1:${bind_addr#\[::\]:}" ;;
+  esac
+  printf 'http://%s' "$bind_addr"
+}
+
+cmd_help() {
+  cat <<'EOF'
+x-disk 全局项目管理工具 (./manager <command> [args...])
+
+构建与安装 (默认目标目录 ~/.local/bin，可通过 --dir 或 X_DISK_BIN_DIR 覆盖):
+  build [--release]             编译 x-disk CLI 二进制
+  install [--release] [--dir P] 复制安装 x-disk 二进制到 ~/.local/bin（--cargo 使用 cargo install）
+  install link [--release]      软链 x-disk 与 x-disk-manager 到 ~/.local/bin（等同 ./manager link）
+  link [--release] [--dir P]    软链 x-disk 与 x-disk-manager 到 ~/.local/bin
+  uninstall [--dir P]           移除 ~/.local/bin 下的 x-disk 与 x-disk-manager（等同 unlink）
+
+服务生命周期:
+  serve [args...]               前台启动 x-disk 服务端（默认绑定 X_DISK_BIND=127.0.0.1:8080）
+  start [args...]               后台启动 x-disk 服务端并校验健康检查（日志写入 .run/x-disk.log）
+  stop                          停止后台 x-disk 服务端
+  restart [args...]             重启后台 x-disk 服务端
+  status                        查看后台进程状态与服务端 /api/v1/health
+  logs [-f]                     查看服务端日志（-f 实时跟踪）
+
+客户端操作（连接运行中的 Server，默认 X_DISK_SERVER=http://127.0.0.1:8080）:
+  health                        查询 Server 健康状态与当前数据库类型
+  secret <args...>              管理服务端加密凭据（list / set / delete）
+  mounts <args...>              管理服务端挂载源（list / rm / add-memory / add-local / add-s3 / add-gdrive）
+  drivers                       查看内置存储驱动及其能力矩阵
+  cli <args...>                 直接透传任意子命令给已编译的 x-disk 二进制
+
+契约、校验与清理:
+  spec                          同步导出 OpenAPI 3.1 与驱动 JSON Schema 到 specs/
+  fmt                           格式化工作区代码 (cargo fmt --all)
+  test [args...]                运行工作区测试 (cargo test --workspace)
+  test-db <postgres|mysql>      运行外置数据库实时集成测试 (需配置 X_DISK_TEST_*_URL)
+  deps-check                    校验架构红线（协议层/API 层不得依赖 x-disk-drivers）
+  check                         运行全量门禁 (fmt --check + clippy -D warnings + test + deps-check)
+  clean [--all]                 停止后台服务并清理 .run/（加 --all 同时执行 cargo clean）
+
+常用示例:
+  cp .env.example .env
+  ./manager build
+  ./manager install link
+  ./manager start
+  ./manager status
+  ./manager secret set r2-sk --value "my-secret" --description "R2 key"
+  ./manager mounts list
+  ./manager check
+  ./manager stop
+EOF
+}
+
+cmd_build() {
+  ensure_bin "${1:-}"
+  log_info "built binary: $BIN_PATH"
+}
+
+cmd_install() {
+  mode="copy"
+  rel_flag=""
+  target_dir="$DEFAULT_BIN_DIR"
+  use_cargo=0
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      link|--link)
+        mode="link"
+        shift
+        ;;
+      --release)
+        rel_flag="--release"
+        shift
+        ;;
+      --cargo)
+        use_cargo=1
+        shift
+        ;;
+      --dir)
+        if [ "$#" -lt 2 ]; then
+          log_err "--dir requires a directory argument"
+          return 1
+        fi
+        target_dir="$2"
+        shift 2
+        ;;
+      --dir=*)
+        target_dir="${1#--dir=}"
+        shift
+        ;;
+      *)
+        log_err "unknown install option: $1"
+        return 1
+        ;;
+    esac
+  done
+
+  if [ "$use_cargo" -eq 1 ]; then
+    cargo install --path "$ROOT_DIR/crates/x-disk-cli" --locked
+    return 0
+  fi
+
+  ensure_bin "$rel_flag"
+  mkdir -p "$target_dir"
+
+  if [ "$mode" = "link" ]; then
+    ln -sfn "$BIN_PATH" "$target_dir/x-disk"
+    ln -sfn "$ROOT_DIR/manager" "$target_dir/x-disk-manager"
+    log_info "linked $target_dir/x-disk -> $BIN_PATH"
+    log_info "linked $target_dir/x-disk-manager -> $ROOT_DIR/manager"
+  else
+    install -m 0755 "$BIN_PATH" "$target_dir/x-disk"
+    log_info "installed binary -> $target_dir/x-disk"
+  fi
+
+  check_path_hint "$target_dir"
+}
+
+cmd_link() {
+  cmd_install link ${1+"$@"}
+}
+
+cmd_uninstall() {
+  target_dir="$DEFAULT_BIN_DIR"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dir)
+        if [ "$#" -lt 2 ]; then
+          log_err "--dir requires a directory argument"
+          return 1
+        fi
+        target_dir="$2"
+        shift 2
+        ;;
+      --dir=*)
+        target_dir="${1#--dir=}"
+        shift
+        ;;
+      *)
+        log_err "unknown uninstall option: $1"
+        return 1
+        ;;
+    esac
+  done
+
+  removed_any=0
+  for name in x-disk x-disk-manager; do
+    p="$target_dir/$name"
+    if [ -e "$p" ] || [ -L "$p" ]; then
+      rm -f "$p"
+      log_info "removed $p"
+      removed_any=1
+    fi
+  done
+
+  if [ "$removed_any" -eq 0 ]; then
+    log_info "nothing to remove in $target_dir"
+  fi
+}
+
+cmd_serve() {
+  ensure_bin
+  build_serve_args ${1+"$@"}
+  cd "$ROOT_DIR"
+  exec "$BIN_PATH" serve ${SERVE_ARGS[@]+"${SERVE_ARGS[@]}"}
+}
+
+cmd_start() {
+  ensure_bin
+  mkdir -p "$RUN_DIR"
+
+  existing_pid="$(read_pid || true)"
+  if is_running_pid "$existing_pid"; then
+    log_info "server is already running (pid=$existing_pid)"
+    return 0
+  fi
+  rm -f "$PID_FILE"
+
+  build_serve_args ${1+"$@"}
+  server_url="$(resolve_server_url)"
+  export X_DISK_SERVER="$server_url"
+
+  cd "$ROOT_DIR"
+  nohup "$BIN_PATH" serve ${SERVE_ARGS[@]+"${SERVE_ARGS[@]}"} >> "$LOG_FILE" 2>&1 &
+  pid=$!
+  printf '%s\n' "$pid" > "$PID_FILE"
+
+  i=0
+  while [ "$i" -lt 25 ]; do
+    if ! is_running_pid "$pid"; then
+      rm -f "$PID_FILE"
+      log_err "server exited unexpectedly; recent logs:"
+      tail -n 30 "$LOG_FILE" >&2 || true
+      return 1
+    fi
+    if "$BIN_PATH" health --server "$server_url" >/dev/null 2>&1; then
+      log_info "server started (pid=$pid)"
+      log_info "control-plane: $server_url/api/v1/health"
+      log_info "webdav:        $server_url/dav"
+      log_info "log file:      $LOG_FILE"
+      return 0
+    fi
+    sleep 0.2
+    i=$((i + 1))
+  done
+
+  log_err "server did not pass health check within 5s (pid=$pid); recent logs:"
+  tail -n 30 "$LOG_FILE" >&2 || true
+  return 1
+}
+
+cmd_stop() {
+  pid="$(read_pid || true)"
+  if [ -z "$pid" ]; then
+    log_info "server is not running (no pid file)"
+    return 0
+  fi
+  if ! is_running_pid "$pid"; then
+    rm -f "$PID_FILE"
+    log_info "removed stale pid file (pid=$pid)"
+    return 0
+  fi
+
+  kill -TERM "$pid" 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 25 ]; do
+    if ! is_running_pid "$pid"; then
+      rm -f "$PID_FILE"
+      log_info "server stopped (pid=$pid)"
+      return 0
+    fi
+    sleep 0.2
+    i=$((i + 1))
+  done
+
+  kill -KILL "$pid" 2>/dev/null || true
+  rm -f "$PID_FILE"
+  log_info "server killed (pid=$pid)"
+}
+
+cmd_restart() {
+  cmd_stop
+  cmd_start ${1+"$@"}
+}
+
+cmd_status() {
+  pid="$(read_pid || true)"
+  server_url="$(resolve_server_url)"
+  if is_running_pid "$pid"; then
+    log_info "running (pid=$pid, server=$server_url)"
+    ensure_bin >/dev/null 2>&1 || true
+    if [ -x "$BIN_PATH" ]; then
+      "$BIN_PATH" health --server "$server_url" || true
+    fi
+  else
+    if [ -f "$PID_FILE" ]; then
+      rm -f "$PID_FILE"
+    fi
+    log_info "stopped"
+    return 1
+  fi
+}
+
+cmd_logs() {
+  if [ ! -f "$LOG_FILE" ]; then
+    log_info "no log file yet at $LOG_FILE"
+    return 0
+  fi
+  if [ "${1:-}" = "-f" ] || [ "${1:-}" = "--follow" ]; then
+    tail -n 100 -f "$LOG_FILE"
+  else
+    tail -n 100 "$LOG_FILE"
+  fi
+}
+
+cmd_cli() {
+  ensure_bin >/dev/null
+  exec "$BIN_PATH" ${1+"$@"}
+}
+
+cmd_spec() {
+  ensure_bin >/dev/null
+  cd "$ROOT_DIR"
+  "$BIN_PATH" spec export --out-dir "$ROOT_DIR/specs"
+}
+
+cmd_fmt() {
+  cargo fmt --manifest-path "$ROOT_DIR/Cargo.toml" --all
+}
+
+cmd_test() {
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace ${1+"$@"}
+}
+
+cmd_test_db() {
+  db="${1:-}"
+  case "$db" in
+    postgres)
+      if [ -z "${X_DISK_TEST_POSTGRES_URL:-}" ]; then
+        log_err "X_DISK_TEST_POSTGRES_URL must be set"
+        return 1
+      fi
+      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p x-disk-core postgres_store_live_round_trip -- --ignored --nocapture
+      ;;
+    mysql)
+      if [ -z "${X_DISK_TEST_MYSQL_URL:-}" ]; then
+        log_err "X_DISK_TEST_MYSQL_URL must be set"
+        return 1
+      fi
+      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p x-disk-core mysql_store_live_round_trip -- --ignored --nocapture
+      ;;
+    *)
+      log_err "usage: ./manager test-db <postgres|mysql>"
+      return 1
+      ;;
+  esac
+}
+
+cmd_deps_check() {
+  webdav_tree="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p x-disk-proto-webdav -e normal)"
+  if printf '%s\n' "$webdav_tree" | grep -q 'x-disk-drivers'; then
+    log_err "architecture violation: x-disk-proto-webdav depends on x-disk-drivers"
+    return 1
+  fi
+  api_tree="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p x-disk-api -e normal)"
+  if printf '%s\n' "$api_tree" | grep -qE 'x-disk-drivers|x-disk-proto-webdav'; then
+    log_err "architecture violation: x-disk-api depends on driver or protocol layers"
+    return 1
+  fi
+  log_info "dependency isolation check passed"
+}
+
+cmd_check() {
+  log_info "1/4 checking formatting..."
+  cargo fmt --manifest-path "$ROOT_DIR/Cargo.toml" --all -- --check
+  log_info "2/4 running clippy (-D warnings)..."
+  cargo clippy --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --all-targets -- -D warnings
+  log_info "3/4 running workspace tests..."
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace
+  log_info "4/4 checking layer dependency isolation..."
+  cmd_deps_check
+  log_info "all checks passed"
+}
+
+cmd_clean() {
+  cmd_stop >/dev/null 2>&1 || true
+  rm -rf "$RUN_DIR"
+  log_info "cleaned $RUN_DIR"
+  if [ "${1:-}" = "--all" ]; then
+    cargo clean --manifest-path "$ROOT_DIR/Cargo.toml"
+  fi
+}
+
+COMMAND="${1:-help}"
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+case "$COMMAND" in
+  help|-h|--help) cmd_help ;;
+  build) cmd_build ${1+"$@"} ;;
+  install) cmd_install ${1+"$@"} ;;
+  link) cmd_link ${1+"$@"} ;;
+  uninstall|unlink) cmd_uninstall ${1+"$@"} ;;
+  serve) cmd_serve ${1+"$@"} ;;
+  start) cmd_start ${1+"$@"} ;;
+  stop) cmd_stop ;;
+  restart) cmd_restart ${1+"$@"} ;;
+  status) cmd_status ;;
+  logs) cmd_logs ${1+"$@"} ;;
+  cli) cmd_cli ${1+"$@"} ;;
+  health) cmd_cli health ${1+"$@"} ;;
+  secret) cmd_cli secret ${1+"$@"} ;;
+  mounts) cmd_cli mounts ${1+"$@"} ;;
+  drivers) cmd_cli driver list ${1+"$@"} ;;
+  spec) cmd_spec ;;
+  fmt) cmd_fmt ;;
+  test) cmd_test ${1+"$@"} ;;
+  test-db) cmd_test_db ${1+"$@"} ;;
+  deps-check) cmd_deps_check ;;
+  check) cmd_check ;;
+  clean) cmd_clean ${1+"$@"} ;;
+  *)
+    log_err "unknown command: $COMMAND"
+    cmd_help
+    exit 1
+    ;;
+esac
