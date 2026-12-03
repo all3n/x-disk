@@ -1,0 +1,23 @@
+[package]
+name = "x-disk-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Asynchronous StorageDriver trait, path-first VFS mount router, metadata caching, and conformance suite"
+
+[features]
+default = []
+conformance = []
+
+[dependencies]
+x-disk-spec.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+futures.workspace = true
+moka.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

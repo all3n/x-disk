@@ -1,0 +1,271 @@
+openapi: 3.1.0
+info:
+  title: x-disk Control Plane API
+  description: Spec-Driven control plane for managing mounts, schemas, filesystem listings, and metrics.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  version: 0.1.0
+paths:
+  /api/v1/drivers/schemas:
+    get:
+      tags: []
+      operationId: get_driver_schemas
+      responses:
+        '200':
+          description: Dynamic JSON Schema catalog for all supported storage drivers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriverSchemasResponse'
+  /api/v1/fs/list:
+    get:
+      tags: []
+      operationId: list_fs_entries
+      parameters:
+      - name: path
+        in: query
+        description: Virtual path to list (defaults to `/`).
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      responses:
+        '200':
+          description: Directory listing at virtual path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListEntriesResponse'
+        '400':
+          description: Invalid virtual path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Path not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/health:
+    get:
+      tags: []
+      operationId: get_health
+      responses:
+        '200':
+          description: Service health status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /api/v1/metrics/stream:
+    get:
+      tags: []
+      operationId: stream_metrics
+      responses:
+        '200':
+          description: Server-Sent Events stream of MetricsSnapshot JSON events
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/MetricsSnapshot'
+  /api/v1/mounts:
+    get:
+      tags: []
+      operationId: get_mounts
+      responses:
+        '200':
+          description: Active VFS mount points
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MountInfo'
+  /api/v1/openapi.json:
+    get:
+      tags: []
+      operationId: get_openapi_json
+      responses:
+        '200':
+          description: OpenAPI 3.1 JSON contract
+components:
+  schemas:
+    ApiError:
+      type: object
+      description: Control-plane JSON error response payload.
+      required:
+      - code
+      - message
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        trace_id:
+          type:
+          - string
+          - 'null'
+    DriverCapabilities:
+      type: object
+      description: Capability flags advertised by each storage driver instance.
+      required:
+      - supports_direct_link
+      - supports_write
+      - supports_range_read
+      - case_insensitive
+      properties:
+        case_insensitive:
+          type: boolean
+        supports_direct_link:
+          type: boolean
+        supports_range_read:
+          type: boolean
+        supports_write:
+          type: boolean
+    DriverKind:
+      type: string
+      description: Supported built-in and planned storage driver kinds.
+      enum:
+      - memory
+      - local
+      - s3
+      - g_drive
+      - baidu
+      - quark
+      - wasm
+    DriverSchemaDescriptor:
+      type: object
+      description: Dynamic driver descriptor consumed by the React + Ant Design form generator.
+      required:
+      - kind
+      - display_name
+      - description
+      - capabilities
+      - config_schema
+      properties:
+        capabilities:
+          $ref: '#/components/schemas/DriverCapabilities'
+        config_schema:
+          type: object
+        description:
+          type: string
+        display_name:
+          type: string
+        kind:
+          $ref: '#/components/schemas/DriverKind'
+    DriverSchemasResponse:
+      type: object
+      description: Schema catalog payload for `GET /api/v1/drivers/schemas`.
+      required:
+      - drivers
+      properties:
+        drivers:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriverSchemaDescriptor'
+    EntryKind:
+      type: string
+      description: Discriminator between regular files and directories inside the VFS.
+      enum:
+      - file
+      - directory
+    EntryMeta:
+      type: object
+      description: Unified metadata record returned by `stat` and `list`.
+      required:
+      - path
+      - name
+      - kind
+      - size
+      properties:
+        etag:
+          type:
+          - string
+          - 'null'
+        kind:
+          $ref: '#/components/schemas/EntryKind'
+        mime_type:
+          type:
+          - string
+          - 'null'
+        modified_at_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+        name:
+          type: string
+        path:
+          type: string
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+    HealthResponse:
+      type: object
+      description: Health check response for `GET /api/v1/health`.
+      required:
+      - status
+      - version
+      - mount_count
+      properties:
+        mount_count:
+          type: integer
+          minimum: 0
+        status:
+          type: string
+        version:
+          type: string
+    ListEntriesResponse:
+      type: object
+      description: Directory listing payload for `GET /api/v1/fs/list`.
+      required:
+      - path
+      - entries
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntryMeta'
+        path:
+          type: string
+    MetricsSnapshot:
+      type: object
+      description: Real-time telemetry snapshot emitted by `GET /api/v1/metrics/stream`.
+      required:
+      - timestamp_ms
+      - active_mounts
+      - cache_entry_count
+      properties:
+        active_mounts:
+          type: integer
+          minimum: 0
+        cache_entry_count:
+          type: integer
+          format: int64
+          minimum: 0
+        timestamp_ms:
+          type: integer
+          format: int64
+          minimum: 0
+    MountInfo:
+      type: object
+      description: Runtime metadata describing an active mount point in the VFS mount router.
+      required:
+      - mount_path
+      - driver_kind
+      - driver_id
+      - capabilities
+      properties:
+        capabilities:
+          $ref: '#/components/schemas/DriverCapabilities'
+        driver_id:
+          type: string
+        driver_kind:
+          $ref: '#/components/schemas/DriverKind'
+        mount_path:
+          type: string

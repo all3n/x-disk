@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/x-disk-spec",
+    "crates/x-disk-core",
+    "crates/x-disk-drivers",
+    "crates/x-disk-proto-webdav",
+    "crates/x-disk-api",
+    "crates/x-disk-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+x-disk-spec = { path = "crates/x-disk-spec" }
+x-disk-core = { path = "crates/x-disk-core" }
+x-disk-drivers = { path = "crates/x-disk-drivers" }
+x-disk-proto-webdav = { path = "crates/x-disk-proto-webdav" }
+x-disk-api = { path = "crates/x-disk-api" }
+
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+http = "1"
+http-body-util = "0.1"
+utoipa = { version = "5", features = ["axum_extras", "yaml"] }
+schemars = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+async-trait = "0.1"
+bytes = "1"
+futures = "0.3"
+moka = { version = "0.12", features = ["future"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tempfile = "3"
+
+[workspace.lints.clippy]
+all = "warn"

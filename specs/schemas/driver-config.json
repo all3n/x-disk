@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "drivers": [
+    {
+      "capabilities": {
+        "case_insensitive": false,
+        "supports_direct_link": false,
+        "supports_range_read": true,
+        "supports_write": true
+      },
+      "config_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Configuration schema for the in-memory driver.",
+        "properties": {
+          "readonly": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "title": "MemoryDriverConfig",
+        "type": "object"
+      },
+      "description": "Ephemeral in-memory driver for demos and conformance testing.",
+      "display_name": "In-Memory VFS",
+      "kind": "memory"
+    },
+    {
+      "capabilities": {
+        "case_insensitive": true,
+        "supports_direct_link": false,
+        "supports_range_read": true,
+        "supports_write": true
+      },
+      "config_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Configuration schema for the local filesystem driver.",
+        "properties": {
+          "readonly": {
+            "default": false,
+            "type": "boolean"
+          },
+          "root_dir": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "root_dir"
+        ],
+        "title": "LocalDriverConfig",
+        "type": "object"
+      },
+      "description": "Maps a host filesystem directory into the x-disk namespace.",
+      "display_name": "Local Directory",
+      "kind": "local"
+    },
+    {
+      "capabilities": {
+        "case_insensitive": false,
+        "supports_direct_link": true,
+        "supports_range_read": true,
+        "supports_write": true
+      },
+      "config_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "SecretString": {
+            "format": "password",
+            "type": "string"
+          }
+        },
+        "description": "Configuration schema for S3-compatible / Cloudflare R2 backends.",
+        "properties": {
+          "access_key_id": {
+            "type": "string"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "enable_direct_link": {
+            "default": false,
+            "type": "boolean"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "region": {
+            "type": "string"
+          },
+          "secret_access_key": {
+            "$ref": "#/definitions/SecretString"
+          }
+        },
+        "required": [
+          "access_key_id",
+          "bucket",
+          "endpoint",
+          "region",
+          "secret_access_key"
+        ],
+        "title": "S3DriverConfig",
+        "type": "object"
+      },
+      "description": "S3-compatible object storage with optional 302 presigned direct links.",
+      "display_name": "Cloudflare R2 / S3",
+      "kind": "s3"
+    },
+    {
+      "capabilities": {
+        "case_insensitive": false,
+        "supports_direct_link": false,
+        "supports_range_read": true,
+        "supports_write": true
+      },
+      "config_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "SecretString": {
+            "format": "password",
+            "type": "string"
+          }
+        },
+        "description": "Configuration schema for Google Drive OAuth 2.0 backends.",
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "client_secret": {
+            "$ref": "#/definitions/SecretString"
+          },
+          "refresh_token": {
+            "$ref": "#/definitions/SecretString"
+          },
+          "root_folder_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "client_id",
+          "client_secret",
+          "refresh_token"
+        ],
+        "title": "GDriveDriverConfig",
+        "type": "object"
+      },
+      "description": "Google Drive backend using OAuth 2.0 refresh token rotation.",
+      "display_name": "Google Drive",
+      "kind": "g_drive"
+    }
+  ],
+  "version": "0.1.0"
+}

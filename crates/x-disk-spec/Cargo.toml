@@ -1,0 +1,17 @@
+[package]
+name = "x-disk-spec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Contract models, error types, secret wrappers, and JSON Schema generators for x-disk"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+utoipa.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

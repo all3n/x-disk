@@ -1,0 +1,62 @@
+package x-disk:driver@0.1.0;
+
+interface types {
+    enum driver-error {
+        not-found,
+        already-exists,
+        is-a-directory,
+        not-a-directory,
+        permission-denied,
+        invalid-path,
+        invalid-range,
+        rate-limited,
+        auth-expired,
+        unsupported,
+        backend,
+        internal,
+    }
+
+    enum entry-kind {
+        file,
+        directory,
+    }
+
+    record entry-meta {
+        path: string,
+        name: string,
+        kind: entry-kind,
+        size: u64,
+        etag: option<string>,
+        mime-type: option<string>,
+        modified-at-ms: option<s64>,
+    }
+
+    record read-range {
+        offset: u64,
+        length: option<u64>,
+    }
+
+    record driver-capabilities {
+        supports-direct-link: bool,
+        supports-write: bool,
+        supports-range-read: bool,
+        case-insensitive: bool,
+    }
+}
+
+interface driver {
+    use types.{driver-error, entry-meta, read-range, driver-capabilities};
+
+    capabilities: func() -> driver-capabilities;
+    stat: func(path: string) -> result<entry-meta, driver-error>;
+    list: func(path: string) -> result<list<entry-meta>, driver-error>;
+    read-range: func(path: string, range: read-range) -> result<list<u8>, driver-error>;
+    direct-link: func(path: string) -> result<option<string>, driver-error>;
+    write: func(path: string, data: list<u8>) -> result<entry-meta, driver-error>;
+    mkdir: func(path: string) -> result<entry-meta, driver-error>;
+    delete: func(path: string) -> result<_, driver-error>;
+}
+
+world storage-plugin {
+    export driver;
+}

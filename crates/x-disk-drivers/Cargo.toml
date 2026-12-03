@@ -1,0 +1,30 @@
+[package]
+name = "x-disk-drivers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Built-in storage drivers (Memory, Local, and feature-gated cloud drivers) for x-disk"
+
+[features]
+default = ["local"]
+local = []
+s3 = []
+gdrive = []
+baidu = []
+quark = []
+
+[dependencies]
+x-disk-spec.workspace = true
+x-disk-core.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+x-disk-core = { path = "../x-disk-core", features = ["conformance"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

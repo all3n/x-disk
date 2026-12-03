@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+web/node_modules
+web/dist
+.env
+.env.*
+*.redb
+*.sqlite
+*.sqlite3
+*.db
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

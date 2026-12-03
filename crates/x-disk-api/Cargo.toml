@@ -1,0 +1,27 @@
+[package]
+name = "x-disk-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Control-plane HTTP API, OpenAPI 3.1 contract derivation, and SSE metrics stream for x-disk"
+
+[dependencies]
+x-disk-spec.workspace = true
+x-disk-core.workspace = true
+axum.workspace = true
+http.workspace = true
+tower-http.workspace = true
+utoipa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

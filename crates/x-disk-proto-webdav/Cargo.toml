@@ -1,0 +1,24 @@
+[package]
+name = "x-disk-proto-webdav"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Asynchronous WebDAV protocol gateway backed by x-disk-core VfsService"
+
+[dependencies]
+x-disk-spec.workspace = true
+x-disk-core.workspace = true
+axum.workspace = true
+http.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+http-body-util.workspace = true
+tokio.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

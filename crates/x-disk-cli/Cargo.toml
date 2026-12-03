@@ -1,0 +1,27 @@
+[package]
+name = "x-disk-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CLI entrypoint and dependency-injection daemon assembler for x-disk"
+
+[[bin]]
+name = "x-disk"
+path = "src/main.rs"
+
+[dependencies]
+x-disk-spec.workspace = true
+x-disk-core.workspace = true
+x-disk-drivers.workspace = true
+x-disk-proto-webdav.workspace = true
+x-disk-api.workspace = true
+axum.workspace = true
+clap.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
