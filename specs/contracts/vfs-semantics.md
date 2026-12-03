@@ -56,3 +56,8 @@
 4. `read_range` 全文读取、子区间读取与越界 `InvalidRange`
 5. `list` 列举目录条目名称与属性一致性
 6. `delete` 删除文件与目录后再次 `stat` 返回 `NotFound`
+
+## 7. 控制面动态挂载与凭据落盘加密
+
+- **动态挂载/卸载**：控制面支持运行时 `POST /api/v1/mounts` 与 `DELETE /api/v1/mounts?path=...` 动态挂载或卸载驱动实例，挂载表变更后立即清空元数据缓存，且挂载路径冲突必须返回 `VfsError::AlreadyExists`（HTTP `409`）。
+- **凭据静态加密**：所有存储源敏感凭据（AccessKey、SecretKey、OAuth Client Secret / Refresh Token、Cookie）持久化至本地 `redb` 凭据库时，必须使用 `XChaCha20Poly1305` 配合独立随机 24 字节 Nonce 加密后落盘，严禁明文写入磁盘或在日志/API 响应中回显。

@@ -8,9 +8,10 @@ use clap::{Args, Parser, Subcommand};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use x_disk_api::{api_router, export_openapi_yaml, ApiState};
-use x_disk_core::{VfsPath, VfsService};
+use x_disk_core::{derive_master_key, CredentialVault, VfsPath, VfsService};
 use x_disk_drivers::{
     builtin_driver_schema_descriptors, create_local_driver, create_memory_driver,
+    BuiltinDriverFactory,
 };
 use x_disk_proto_webdav::{webdav_router, WebDavConfig};
 use x_disk_spec::export_driver_schemas_json;
@@ -58,6 +59,10 @@ struct ServeArgs {
     /// Enable HTTP 302 direct links for WebDAV GET/HEAD when supported by the driver.
     #[arg(long, default_value_t = false)]
     enable_direct_link: bool,
+
+    /// Optional path to an encrypted redb credential vault (requires X_DISK_MASTER_KEY env var).
+    #[arg(long, value_name = "PATH")]
+    vault: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -116,6 +121,19 @@ fn init_tracing() {
 }
 
 async fn run_serve(args: ServeArgs) -> Result<(), String> {
+    if let Some(vault_path) = &args.vault {
+        let passphrase = std::env::var("X_DISK_MASTER_KEY").map_err(|_| {
+            "X_DISK_MASTER_KEY environment variable must be set when --vault is specified"
+                .to_string()
+        })?;
+        if passphrase.is_empty() {
+            return Err("X_DISK_MASTER_KEY must not be empty".to_string());
+        }
+        let _vault = CredentialVault::open(vault_path, derive_master_key(&passphrase))
+            .map_err(|e| e.to_string())?;
+        info!(vault = %vault_path.display(), "opened encrypted credential vault");
+    }
+
     let vfs = Arc::new(VfsService::new());
 
     if args.mounts.is_empty() {
@@ -140,6 +158,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     let api_state = ApiState {
         vfs: Arc::clone(&vfs),
         driver_schemas: builtin_driver_schema_descriptors(),
+        driver_factory: Some(Arc::new(BuiltinDriverFactory)),
     };
     let webdav_cfg = WebDavConfig {
         mount_prefix: "/dav".to_string(),

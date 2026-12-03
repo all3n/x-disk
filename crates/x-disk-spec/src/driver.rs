@@ -119,6 +119,29 @@ pub struct GDriveDriverConfig {
     pub root_folder_id: Option<String>,
 }
 
+/// Tagged runtime configuration union passed to `DriverFactory` and `POST /api/v1/mounts`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DriverConfig {
+    Memory(MemoryDriverConfig),
+    Local(LocalDriverConfig),
+    S3(S3DriverConfig),
+    #[serde(rename = "g_drive")]
+    GDrive(GDriveDriverConfig),
+}
+
+impl DriverConfig {
+    /// Returns the `DriverKind` corresponding to this configuration variant.
+    pub fn kind(&self) -> DriverKind {
+        match self {
+            Self::Memory(_) => DriverKind::Memory,
+            Self::Local(_) => DriverKind::Local,
+            Self::S3(_) => DriverKind::S3,
+            Self::GDrive(_) => DriverKind::GDrive,
+        }
+    }
+}
+
 /// Dynamic driver descriptor consumed by the React + Ant Design form generator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct DriverSchemaDescriptor {

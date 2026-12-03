@@ -10,9 +10,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use bytes::Bytes;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use tracing::{debug, instrument};
 use x_disk_core::{VfsPath, VfsService};
-use x_disk_spec::{EntryKind, EntryMeta, ReadRange, ReadRoute, VfsError};
+use x_disk_spec::{EntryKind, EntryMeta, ReadRange, ReadRoute, VfsError, VfsResult};
+
+const SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 /// Configuration for the WebDAV protocol gateway.
 #[derive(Debug, Clone)]
@@ -39,7 +46,7 @@ struct WebDavState {
 }
 
 /// Builds an Axum [`Router`] exposing WebDAV methods (`OPTIONS`, `PROPFIND`, `GET`, `HEAD`,
-/// `PUT`, `MKCOL`, `DELETE`) backed by [`VfsService`].
+/// `PUT`, `MKCOL`, `DELETE`, `COPY`, `MOVE`) backed by [`VfsService`].
 pub fn webdav_router(vfs: Arc<VfsService>, config: WebDavConfig) -> Router {
     let state = WebDavState { vfs, config };
     Router::new()
@@ -51,8 +58,7 @@ pub fn webdav_router(vfs: Arc<VfsService>, config: WebDavConfig) -> Router {
 #[instrument(skip(state, req), fields(method = %req.method(), uri = %req.uri().path()))]
 async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> Response {
     let method = req.method().clone();
-    let raw_path = req.uri().path().to_string();
-    let vfs_path = match VfsPath::parse(&raw_path) {
+    let vfs_path = match decode_vfs_path(req.uri().path()) {
         Ok(p) => p,
         Err(err) => return vfs_error_response(&err),
     };
@@ -63,7 +69,7 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
             .header("DAV", "1, 2")
             .header(
                 header::ALLOW,
-                "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND",
+                "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, COPY, MOVE",
             )
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
@@ -88,6 +94,8 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
             Err(err) => vfs_error_response(&err),
         },
+        "COPY" => handle_copy_or_move(&state, &vfs_path, req.headers(), false).await,
+        "MOVE" => handle_copy_or_move(&state, &vfs_path, req.headers(), true).await,
         other if other == Method::POST.as_str() => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
@@ -152,6 +160,9 @@ async fn handle_get_or_head(
     }
 
     let total = meta.size;
+    let content_type = detect_content_type(&meta);
+    let etag_header = meta.etag.as_ref().map(|e| format!("\"{e}\""));
+
     if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         let Some((start, end)) = parse_byte_range(range_hdr, total) else {
             return Response::builder()
@@ -174,14 +185,19 @@ async fn handle_get_or_head(
             }
         };
 
-        return Response::builder()
+        let mut builder = Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_TYPE, &content_type)
             .header(
                 header::CONTENT_RANGE,
                 format!("bytes {start}-{end}/{total}"),
             )
-            .header(header::CONTENT_LENGTH, length.to_string())
+            .header(header::CONTENT_LENGTH, length.to_string());
+        if let Some(etag) = &etag_header {
+            builder = builder.header(header::ETAG, etag);
+        }
+        return builder
             .body(Body::from(data))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
@@ -195,12 +211,111 @@ async fn handle_get_or_head(
         }
     };
 
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, total.to_string())
+        .header(header::CONTENT_TYPE, &content_type)
+        .header(header::CONTENT_LENGTH, total.to_string());
+    if let Some(etag) = &etag_header {
+        builder = builder.header(header::ETAG, etag);
+    }
+    builder
         .body(Body::from(data))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn handle_copy_or_move(
+    state: &WebDavState,
+    src_path: &VfsPath,
+    headers: &HeaderMap,
+    is_move: bool,
+) -> Response {
+    let Some(dest_raw) = headers.get("Destination").and_then(|v| v.to_str().ok()) else {
+        return (StatusCode::BAD_REQUEST, "missing Destination header").into_response();
+    };
+    let dest_path = match parse_destination_header(dest_raw, &state.config.mount_prefix) {
+        Ok(p) => p,
+        Err(err) => return vfs_error_response(&err),
+    };
+
+    let overwrite = headers
+        .get("Overwrite")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| !v.eq_ignore_ascii_case("F"))
+        .unwrap_or(true);
+
+    let src_meta = match state.vfs.stat(src_path).await {
+        Ok(m) => m,
+        Err(err) => return vfs_error_response(&err),
+    };
+    if src_meta.kind == EntryKind::Directory {
+        return vfs_error_response(&VfsError::Unsupported(
+            "recursive directory COPY/MOVE is not supported yet".to_string(),
+        ));
+    }
+
+    let dest_existed = state.vfs.stat(&dest_path).await.is_ok();
+    if dest_existed && !overwrite {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+
+    let data = match state.vfs.read_range(src_path, ReadRange::full()).await {
+        Ok(b) => b,
+        Err(err) => return vfs_error_response(&err),
+    };
+    if let Err(err) = state.vfs.write(&dest_path, data).await {
+        return vfs_error_response(&err);
+    }
+
+    if is_move && src_path != &dest_path {
+        if let Err(err) = state.vfs.delete(src_path).await {
+            return vfs_error_response(&err);
+        }
+    }
+
+    if dest_existed {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        StatusCode::CREATED.into_response()
+    }
+}
+
+fn decode_vfs_path(raw: &str) -> VfsResult<VfsPath> {
+    let decoded = percent_decode_str(raw)
+        .decode_utf8()
+        .map_err(|_| VfsError::InvalidPath(raw.to_string()))?;
+    VfsPath::parse(&decoded)
+}
+
+fn parse_destination_header(raw: &str, mount_prefix: &str) -> VfsResult<VfsPath> {
+    let path_part = if let Some(rest) = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+    {
+        let idx = rest.find('/').unwrap_or(rest.len());
+        &rest[idx..]
+    } else {
+        raw
+    };
+    let without_query = path_part.split(['?', '#']).next().unwrap_or(path_part);
+    let prefix = mount_prefix.trim_end_matches('/');
+    let stripped = if !prefix.is_empty() {
+        without_query.strip_prefix(prefix).unwrap_or(without_query)
+    } else {
+        without_query
+    };
+    let normalized_raw = if stripped.is_empty() { "/" } else { stripped };
+    decode_vfs_path(normalized_raw)
+}
+
+fn detect_content_type(meta: &EntryMeta) -> String {
+    if let Some(mime) = &meta.mime_type {
+        return mime.clone();
+    }
+    mime_guess::from_path(&meta.name)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string()
 }
 
 fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
@@ -247,11 +362,22 @@ fn render_multistatus_xml(mount_prefix: &str, entries: &[EntryMeta]) -> String {
                 out.push_str("        <D:resourcetype><D:collection/></D:resourcetype>\n");
             }
             EntryKind::File => {
+                let ctype = detect_content_type(entry);
                 out.push_str("        <D:resourcetype/>\n");
                 out.push_str(&format!(
                     "        <D:getcontentlength>{}</D:getcontentlength>\n",
                     entry.size
                 ));
+                out.push_str(&format!(
+                    "        <D:getcontenttype>{}</D:getcontenttype>\n",
+                    escape_xml(&ctype)
+                ));
+                if let Some(etag) = &entry.etag {
+                    out.push_str(&format!(
+                        "        <D:getetag>\"{}\"</D:getetag>\n",
+                        escape_xml(etag)
+                    ));
+                }
             }
         }
         out.push_str(
@@ -264,7 +390,7 @@ fn render_multistatus_xml(mount_prefix: &str, entries: &[EntryMeta]) -> String {
 }
 
 fn format_href(prefix: &str, entry: &EntryMeta) -> String {
-    let base = if entry.path == "/" {
+    let raw_full = if entry.path == "/" {
         if prefix.is_empty() {
             "/".to_string()
         } else {
@@ -276,10 +402,18 @@ fn format_href(prefix: &str, entry: &EntryMeta) -> String {
         format!("{prefix}{}", entry.path)
     };
 
-    if entry.kind == EntryKind::Directory && !base.ends_with('/') {
-        format!("{base}/")
+    let encoded_segments: Vec<String> = raw_full
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| utf8_percent_encode(seg, SEGMENT_ENCODE_SET).to_string())
+        .collect();
+
+    if encoded_segments.is_empty() {
+        "/".to_string()
+    } else if entry.kind == EntryKind::Directory {
+        format!("/{}/", encoded_segments.join("/"))
     } else {
-        base
+        format!("/{}", encoded_segments.join("/"))
     }
 }
 
@@ -319,14 +453,16 @@ mod tests {
 
     struct MockDriver {
         nodes: RwLock<BTreeMap<String, Node>>,
+        direct_url: Option<String>,
     }
 
     impl MockDriver {
-        fn new() -> Self {
+        fn new(direct_url: Option<String>) -> Self {
             let mut nodes = BTreeMap::new();
             nodes.insert("/".to_string(), Node::Dir);
             Self {
                 nodes: RwLock::new(nodes),
+                direct_url,
             }
         }
     }
@@ -343,7 +479,7 @@ mod tests {
 
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
-                supports_direct_link: false,
+                supports_direct_link: self.direct_url.is_some(),
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
@@ -370,7 +506,7 @@ mod tests {
                     name: path.file_name().unwrap_or("/").to_string(),
                     kind: EntryKind::File,
                     size: data.len() as u64,
-                    etag: None,
+                    etag: Some(format!("etag-{}", data.len())),
                     mime_type: None,
                     modified_at_ms: None,
                 },
@@ -401,7 +537,7 @@ mod tests {
                             name: p.file_name().unwrap_or("/").to_string(),
                             kind: EntryKind::File,
                             size: data.len() as u64,
-                            etag: None,
+                            etag: Some(format!("etag-{}", data.len())),
                             mime_type: None,
                             modified_at_ms: None,
                         },
@@ -424,6 +560,10 @@ mod tests {
             Ok(data.slice(start..end))
         }
 
+        async fn direct_link(&self, _path: &VfsPath) -> VfsResult<Option<String>> {
+            Ok(self.direct_url.clone())
+        }
+
         async fn write(&self, path: &VfsPath, data: Bytes) -> VfsResult<EntryMeta> {
             let mut guard = self.nodes.write().await;
             guard.insert(path.as_str().to_string(), Node::File(data.clone()));
@@ -432,7 +572,7 @@ mod tests {
                 name: path.file_name().unwrap_or("/").to_string(),
                 kind: EntryKind::File,
                 size: data.len() as u64,
-                etag: None,
+                etag: Some(format!("etag-{}", data.len())),
                 mime_type: None,
                 modified_at_ms: None,
             })
@@ -469,7 +609,7 @@ mod tests {
         let vfs = Arc::new(VfsService::new());
         vfs.mount(
             VfsPath::parse("/demo").unwrap(),
-            Arc::new(MockDriver::new()),
+            Arc::new(MockDriver::new(None)),
         )
         .unwrap();
 
@@ -498,6 +638,13 @@ mod tests {
             .unwrap();
         assert_eq!(opt_res.status(), StatusCode::OK);
         assert_eq!(opt_res.headers().get("DAV").unwrap(), "1, 2");
+        assert!(opt_res
+            .headers()
+            .get(header::ALLOW)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("COPY"));
 
         // MKCOL
         let mkcol_res = app
@@ -544,8 +691,9 @@ mod tests {
         let xml_bytes = propfind_res.into_body().collect().await.unwrap().to_bytes();
         let xml_text = String::from_utf8(xml_bytes.to_vec()).unwrap();
         assert!(xml_text.contains("/dav/demo/docs/hello.txt"));
+        assert!(xml_text.contains("text/plain"));
 
-        // GET full
+        // GET full + Content-Type + ETag
         let get_res = app
             .clone()
             .oneshot(
@@ -558,6 +706,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(get_res.status(), StatusCode::OK);
+        assert_eq!(
+            get_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/plain"
+        );
+        assert_eq!(get_res.headers().get(header::ETAG).unwrap(), "\"etag-10\"");
         let full_bytes = get_res.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(full_bytes.as_ref(), b"0123456789");
 
@@ -581,6 +734,90 @@ mod tests {
         );
         let slice_bytes = range_res.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(slice_bytes.as_ref(), b"2345");
+
+        // UTF-8 + spaces percent encoding/decoding + COPY + MOVE
+        let encoded_dir = "/dav/demo/%E4%B8%AD%E6%96%87%20%E7%9B%AE%E5%BD%95";
+        let mk_utf8 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("MKCOL")
+                    .uri(encoded_dir)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mk_utf8.status(), StatusCode::CREATED);
+
+        let copy_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("COPY")
+                    .uri("/dav/demo/docs/hello.txt")
+                    .header(
+                        "Destination",
+                        format!("http://localhost{encoded_dir}/hello%20world.txt"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(copy_res.status(), StatusCode::CREATED);
+
+        let pf_utf8 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PROPFIND")
+                    .uri(encoded_dir)
+                    .header("Depth", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let pf_utf8_xml = String::from_utf8(
+            pf_utf8
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(pf_utf8_xml
+            .contains("/dav/demo/%E4%B8%AD%E6%96%87%20%E7%9B%AE%E5%BD%95/hello%20world.txt"));
+
+        let move_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("MOVE")
+                    .uri(format!("{encoded_dir}/hello%20world.txt"))
+                    .header("Destination", "/dav/demo/docs/moved.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(move_res.status(), StatusCode::CREATED);
+
+        let moved_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/dav/demo/docs/moved.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved_get.status(), StatusCode::OK);
 
         // OS metadata noise returns 404
         let noise_res = app
@@ -608,5 +845,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn webdav_302_direct_link_when_enabled() {
+        let vfs = Arc::new(VfsService::new());
+        let driver = Arc::new(MockDriver::new(Some(
+            "https://cdn.example.com/presigned/video.mp4".to_string(),
+        )));
+        driver
+            .write(
+                &VfsPath::parse("/video.mp4").unwrap(),
+                Bytes::from_static(b"mp4"),
+            )
+            .await
+            .unwrap();
+        vfs.mount(VfsPath::parse("/r2").unwrap(), driver).unwrap();
+
+        let app = Router::new().nest_service(
+            "/dav",
+            webdav_router(
+                vfs,
+                WebDavConfig {
+                    mount_prefix: "/dav".to_string(),
+                    allow_direct_link: true,
+                },
+            ),
+        );
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/dav/r2/video.mp4")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FOUND);
+        assert_eq!(
+            res.headers().get(header::LOCATION).unwrap(),
+            "https://cdn.example.com/presigned/video.mp4"
+        );
     }
 }

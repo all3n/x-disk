@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use bytes::Bytes;
-use x_disk_spec::{DriverCapabilities, DriverKind, EntryMeta, ReadRange, VfsResult};
+use x_disk_spec::{DriverCapabilities, DriverConfig, DriverKind, EntryMeta, ReadRange, VfsResult};
 
 use crate::path::VfsPath;
 
@@ -39,4 +41,11 @@ pub trait StorageDriver: Send + Sync {
 
     /// Deletes a file or directory at `path`.
     async fn delete(&self, path: &VfsPath) -> VfsResult<()>;
+}
+
+/// Abstract factory invoked by the control plane (`x-disk-api`) to instantiate
+/// concrete storage drivers without depending on `x-disk-drivers`.
+pub trait DriverFactory: Send + Sync {
+    /// Builds a [`StorageDriver`] instance from a typed [`DriverConfig`].
+    fn build(&self, driver_id: &str, config: &DriverConfig) -> VfsResult<Arc<dyn StorageDriver>>;
 }

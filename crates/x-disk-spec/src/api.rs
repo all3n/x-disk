@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
-use crate::driver::{DriverKind, DriverSchemaDescriptor};
+use crate::driver::{DriverConfig, DriverKind, DriverSchemaDescriptor};
 use crate::vfs::{DriverCapabilities, EntryMeta};
 
 /// Health check response for `GET /api/v1/health`.
@@ -47,4 +47,19 @@ pub struct MetricsSnapshot {
     pub timestamp_ms: u64,
     pub active_mounts: usize,
     pub cache_entry_count: u64,
+}
+
+/// Request payload for `POST /api/v1/mounts` to dynamically mount a storage driver.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateMountRequest {
+    pub mount_path: String,
+    pub driver_id: Option<String>,
+    pub config: DriverConfig,
+}
+
+/// Query parameters for `DELETE /api/v1/mounts`.
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+pub struct UnmountQuery {
+    /// Canonical virtual mount path to unmount (e.g. `/s3`).
+    pub path: String,
 }

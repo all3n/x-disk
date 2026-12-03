@@ -15,11 +15,12 @@ use futures::stream::{self, Stream};
 use futures::StreamExt;
 use tower_http::trace::TraceLayer;
 use utoipa::OpenApi;
-use x_disk_core::{VfsPath, VfsService};
+use x_disk_core::{DriverFactory, VfsPath, VfsService};
 use x_disk_spec::{
-    ApiError, DriverCapabilities, DriverKind, DriverSchemaDescriptor, DriverSchemasResponse,
-    EntryKind, EntryMeta, HealthResponse, ListEntriesQuery, ListEntriesResponse, MetricsSnapshot,
-    MountInfo, VfsError,
+    ApiError, CreateMountRequest, DriverCapabilities, DriverConfig, DriverKind,
+    DriverSchemaDescriptor, DriverSchemasResponse, EntryKind, EntryMeta, GDriveDriverConfig,
+    HealthResponse, ListEntriesQuery, ListEntriesResponse, LocalDriverConfig, MemoryDriverConfig,
+    MetricsSnapshot, MountInfo, S3DriverConfig, UnmountQuery, VfsError,
 };
 
 /// Shared runtime state injected into control-plane handlers.
@@ -27,6 +28,7 @@ use x_disk_spec::{
 pub struct ApiState {
     pub vfs: Arc<VfsService>,
     pub driver_schemas: Vec<DriverSchemaDescriptor>,
+    pub driver_factory: Option<Arc<dyn DriverFactory>>,
 }
 
 /// Compile-time derived OpenAPI 3.1 specification for the `x-disk` control plane.
@@ -41,7 +43,10 @@ pub struct ApiState {
         get_health,
         get_driver_schemas,
         get_mounts,
+        create_mount,
+        delete_mount,
         list_fs_entries,
+        stat_fs_entry,
         get_openapi_json,
         stream_metrics
     ),
@@ -51,6 +56,12 @@ pub struct ApiState {
         DriverSchemaDescriptor,
         DriverKind,
         DriverCapabilities,
+        DriverConfig,
+        MemoryDriverConfig,
+        LocalDriverConfig,
+        S3DriverConfig,
+        GDriveDriverConfig,
+        CreateMountRequest,
         MountInfo,
         ListEntriesResponse,
         EntryMeta,
@@ -94,8 +105,12 @@ pub fn api_router(state: ApiState) -> Router {
     Router::new()
         .route("/api/v1/health", get(get_health))
         .route("/api/v1/drivers/schemas", get(get_driver_schemas))
-        .route("/api/v1/mounts", get(get_mounts))
+        .route(
+            "/api/v1/mounts",
+            get(get_mounts).post(create_mount).delete(delete_mount),
+        )
         .route("/api/v1/fs/list", get(list_fs_entries))
+        .route("/api/v1/fs/stat", get(stat_fs_entry))
         .route("/api/v1/openapi.json", get(get_openapi_json))
         .route("/api/v1/metrics/stream", get(stream_metrics))
         .layer(trace_layer)
@@ -142,6 +157,86 @@ async fn get_mounts(State(state): State<ApiState>) -> Json<Vec<MountInfo>> {
 }
 
 #[utoipa::path(
+    post,
+    path = "/api/v1/mounts",
+    request_body = CreateMountRequest,
+    responses(
+        (status = 201, description = "Mount point created", body = MountInfo),
+        (status = 400, description = "Invalid mount path or driver config", body = ApiError),
+        (status = 409, description = "Mount path already exists", body = ApiError),
+        (status = 501, description = "Driver factory unavailable", body = ApiError)
+    )
+)]
+async fn create_mount(
+    State(state): State<ApiState>,
+    Json(req): Json<CreateMountRequest>,
+) -> Response {
+    let mount_path = match VfsPath::parse(&req.mount_path) {
+        Ok(p) => p,
+        Err(err) => return api_error_response(&err),
+    };
+
+    let Some(factory) = &state.driver_factory else {
+        return api_error_response(&VfsError::Unsupported(
+            "dynamic driver mounting is not enabled".to_string(),
+        ));
+    };
+
+    let driver_id = req.driver_id.unwrap_or_else(|| {
+        let suffix = mount_path
+            .as_str()
+            .trim_start_matches('/')
+            .replace('/', "-");
+        if suffix.is_empty() {
+            format!("{:?}-root", req.config.kind()).to_lowercase()
+        } else {
+            format!("{:?}-{suffix}", req.config.kind()).to_lowercase()
+        }
+    });
+
+    let driver = match factory.build(&driver_id, &req.config) {
+        Ok(d) => d,
+        Err(err) => return api_error_response(&err),
+    };
+
+    let info = MountInfo {
+        mount_path: mount_path.as_str().to_string(),
+        driver_kind: driver.driver_kind(),
+        driver_id: driver.driver_id().to_string(),
+        capabilities: driver.capabilities(),
+    };
+
+    match state.vfs.mount(mount_path, driver) {
+        Ok(()) => (StatusCode::CREATED, Json(info)).into_response(),
+        Err(err) => api_error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/mounts",
+    params(UnmountQuery),
+    responses(
+        (status = 204, description = "Mount point removed"),
+        (status = 400, description = "Invalid mount path", body = ApiError),
+        (status = 404, description = "Mount point not found", body = ApiError)
+    )
+)]
+async fn delete_mount(
+    State(state): State<ApiState>,
+    Query(query): Query<UnmountQuery>,
+) -> Response {
+    let mount_path = match VfsPath::parse(&query.path) {
+        Ok(p) => p,
+        Err(err) => return api_error_response(&err),
+    };
+    match state.vfs.unmount(&mount_path) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => api_error_response(&err),
+    }
+}
+
+#[utoipa::path(
     get,
     path = "/api/v1/fs/list",
     params(ListEntriesQuery),
@@ -167,6 +262,32 @@ async fn list_fs_entries(
             entries,
         })
         .into_response(),
+        Err(err) => api_error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/fs/stat",
+    params(ListEntriesQuery),
+    responses(
+        (status = 200, description = "Metadata for virtual path", body = EntryMeta),
+        (status = 400, description = "Invalid virtual path", body = ApiError),
+        (status = 404, description = "Path not found", body = ApiError)
+    )
+)]
+async fn stat_fs_entry(
+    State(state): State<ApiState>,
+    Query(query): Query<ListEntriesQuery>,
+) -> Response {
+    let raw_path = query.path.unwrap_or_else(|| "/".to_string());
+    let vfs_path = match VfsPath::parse(&raw_path) {
+        Ok(p) => p,
+        Err(err) => return api_error_response(&err),
+    };
+
+    match state.vfs.stat(&vfs_path).await {
+        Ok(meta) => Json(meta).into_response(),
         Err(err) => api_error_response(&err),
     }
 }
@@ -228,19 +349,87 @@ fn api_error_response(err: &VfsError) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
     use axum::body::Body;
-    use axum::http::Request;
+    use axum::http::{header, Request};
+    use bytes::Bytes;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-    use x_disk_spec::builtin_driver_schema_descriptors;
+    use x_disk_core::StorageDriver;
+    use x_disk_spec::{builtin_driver_schema_descriptors, ReadRange, VfsResult};
 
     use super::*;
 
+    struct StubEmptyDriver(String);
+
+    #[async_trait]
+    impl StorageDriver for StubEmptyDriver {
+        fn driver_id(&self) -> &str {
+            &self.0
+        }
+
+        fn driver_kind(&self) -> DriverKind {
+            DriverKind::Memory
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+
+        async fn stat(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
+            if path.is_root() {
+                return Ok(EntryMeta {
+                    path: "/".to_string(),
+                    name: "/".to_string(),
+                    kind: EntryKind::Directory,
+                    size: 0,
+                    etag: None,
+                    mime_type: None,
+                    modified_at_ms: None,
+                });
+            }
+            Err(VfsError::NotFound(path.to_string()))
+        }
+
+        async fn list(&self, _path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
+            Ok(vec![])
+        }
+
+        async fn read_range(&self, path: &VfsPath, _range: ReadRange) -> VfsResult<Bytes> {
+            Err(VfsError::NotFound(path.to_string()))
+        }
+
+        async fn write(&self, path: &VfsPath, _data: Bytes) -> VfsResult<EntryMeta> {
+            Err(VfsError::PermissionDenied(path.to_string()))
+        }
+
+        async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
+            Err(VfsError::PermissionDenied(path.to_string()))
+        }
+
+        async fn delete(&self, path: &VfsPath) -> VfsResult<()> {
+            Err(VfsError::PermissionDenied(path.to_string()))
+        }
+    }
+
+    struct StubFactory;
+
+    impl DriverFactory for StubFactory {
+        fn build(
+            &self,
+            driver_id: &str,
+            _config: &DriverConfig,
+        ) -> VfsResult<Arc<dyn StorageDriver>> {
+            Ok(Arc::new(StubEmptyDriver(driver_id.to_string())))
+        }
+    }
+
     #[tokio::test]
-    async fn control_plane_endpoints_and_openapi_export() {
+    async fn control_plane_endpoints_dynamic_mounts_and_openapi_export() {
         let state = ApiState {
             vfs: Arc::new(VfsService::new()),
             driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: Some(Arc::new(StubFactory)),
         };
         let app = api_router(state);
 
@@ -274,6 +463,26 @@ mod tests {
         let schemas_val: serde_json::Value = serde_json::from_slice(&schemas_body).unwrap();
         assert_eq!(schemas_val["drivers"].as_array().unwrap().len(), 4);
 
+        // Dynamic mount POST -> GET /mounts -> GET /fs/stat -> DELETE /mounts -> 404
+        let create_body = serde_json::json!({
+            "mount_path": "/dynamic",
+            "driver_id": "stub-1",
+            "config": { "kind": "memory", "readonly": true }
+        });
+        let post_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/mounts")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(create_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_res.status(), StatusCode::CREATED);
+
         let mounts_res = app
             .clone()
             .oneshot(
@@ -285,6 +494,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mounts_res.status(), StatusCode::OK);
+        let mounts_body = mounts_res.into_body().collect().await.unwrap().to_bytes();
+        let mounts: Vec<MountInfo> = serde_json::from_slice(&mounts_body).unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].mount_path, "/dynamic");
+
+        let stat_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/fs/stat?path=/dynamic")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stat_res.status(), StatusCode::OK);
+
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/mounts?path=/dynamic")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+
+        let del_again = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/mounts?path=/dynamic")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
 
         let openapi_res = app
             .oneshot(
@@ -299,6 +550,7 @@ mod tests {
 
         let yaml = export_openapi_yaml().expect("openapi yaml export");
         assert!(yaml.contains("/api/v1/health"));
-        assert!(yaml.contains("/api/v1/drivers/schemas"));
+        assert!(yaml.contains("/api/v1/mounts"));
+        assert!(yaml.contains("/api/v1/fs/stat"));
     }
 }

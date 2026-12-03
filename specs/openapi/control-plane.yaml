@@ -50,6 +50,38 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+  /api/v1/fs/stat:
+    get:
+      tags: []
+      operationId: stat_fs_entry
+      parameters:
+      - name: path
+        in: query
+        description: Virtual path to list (defaults to `/`).
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      responses:
+        '200':
+          description: Metadata for virtual path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryMeta'
+        '400':
+          description: Invalid virtual path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Path not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/health:
     get:
       tags: []
@@ -85,6 +117,65 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/MountInfo'
+    post:
+      tags: []
+      operationId: create_mount
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMountRequest'
+        required: true
+      responses:
+        '201':
+          description: Mount point created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MountInfo'
+        '400':
+          description: Invalid mount path or driver config
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Mount path already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '501':
+          description: Driver factory unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+    delete:
+      tags: []
+      operationId: delete_mount
+      parameters:
+      - name: path
+        in: query
+        description: Canonical virtual mount path to unmount (e.g. `/s3`).
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: Mount point removed
+        '400':
+          description: Invalid mount path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Mount point not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/openapi.json:
     get:
       tags: []
@@ -109,6 +200,21 @@ components:
           type:
           - string
           - 'null'
+    CreateMountRequest:
+      type: object
+      description: Request payload for `POST /api/v1/mounts` to dynamically mount a storage driver.
+      required:
+      - mount_path
+      - config
+      properties:
+        config:
+          $ref: '#/components/schemas/DriverConfig'
+        driver_id:
+          type:
+          - string
+          - 'null'
+        mount_path:
+          type: string
     DriverCapabilities:
       type: object
       description: Capability flags advertised by each storage driver instance.
@@ -126,6 +232,49 @@ components:
           type: boolean
         supports_write:
           type: boolean
+    DriverConfig:
+      oneOf:
+      - allOf:
+        - $ref: '#/components/schemas/MemoryDriverConfig'
+        - type: object
+          required:
+          - kind
+          properties:
+            kind:
+              type: string
+              enum:
+              - memory
+      - allOf:
+        - $ref: '#/components/schemas/LocalDriverConfig'
+        - type: object
+          required:
+          - kind
+          properties:
+            kind:
+              type: string
+              enum:
+              - local
+      - allOf:
+        - $ref: '#/components/schemas/S3DriverConfig'
+        - type: object
+          required:
+          - kind
+          properties:
+            kind:
+              type: string
+              enum:
+              - s3
+      - allOf:
+        - $ref: '#/components/schemas/GDriveDriverConfig'
+        - type: object
+          required:
+          - kind
+          properties:
+            kind:
+              type: string
+              enum:
+              - g_drive
+      description: Tagged runtime configuration union passed to `DriverFactory` and `POST /api/v1/mounts`.
     DriverKind:
       type: string
       description: Supported built-in and planned storage driver kinds.
@@ -205,6 +354,24 @@ components:
           type: integer
           format: int64
           minimum: 0
+    GDriveDriverConfig:
+      type: object
+      description: Configuration schema for Google Drive OAuth 2.0 backends.
+      required:
+      - client_id
+      - client_secret
+      - refresh_token
+      properties:
+        client_id:
+          type: string
+        client_secret:
+          type: string
+        refresh_token:
+          type: string
+        root_folder_id:
+          type:
+          - string
+          - 'null'
     HealthResponse:
       type: object
       description: Health check response for `GET /api/v1/health`.
@@ -233,6 +400,22 @@ components:
             $ref: '#/components/schemas/EntryMeta'
         path:
           type: string
+    LocalDriverConfig:
+      type: object
+      description: Configuration schema for the local filesystem driver.
+      required:
+      - root_dir
+      properties:
+        readonly:
+          type: boolean
+        root_dir:
+          type: string
+    MemoryDriverConfig:
+      type: object
+      description: Configuration schema for the in-memory driver.
+      properties:
+        readonly:
+          type: boolean
     MetricsSnapshot:
       type: object
       description: Real-time telemetry snapshot emitted by `GET /api/v1/metrics/stream`.
@@ -268,4 +451,30 @@ components:
         driver_kind:
           $ref: '#/components/schemas/DriverKind'
         mount_path:
+          type: string
+    S3DriverConfig:
+      type: object
+      description: Configuration schema for S3-compatible / Cloudflare R2 backends.
+      required:
+      - endpoint
+      - bucket
+      - region
+      - access_key_id
+      - secret_access_key
+      properties:
+        access_key_id:
+          type: string
+        bucket:
+          type: string
+        enable_direct_link:
+          type: boolean
+        endpoint:
+          type: string
+        prefix:
+          type:
+          - string
+          - 'null'
+        region:
+          type: string
+        secret_access_key:
           type: string

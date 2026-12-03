@@ -7,11 +7,11 @@ pub mod error;
 pub mod vfs;
 
 pub use api::{
-    DriverSchemasResponse, HealthResponse, ListEntriesQuery, ListEntriesResponse, MetricsSnapshot,
-    MountInfo,
+    CreateMountRequest, DriverSchemasResponse, HealthResponse, ListEntriesQuery,
+    ListEntriesResponse, MetricsSnapshot, MountInfo, UnmountQuery,
 };
 pub use driver::{
-    builtin_driver_schema_descriptors, export_driver_schemas_json, DriverKind,
+    builtin_driver_schema_descriptors, export_driver_schemas_json, DriverConfig, DriverKind,
     DriverSchemaDescriptor, GDriveDriverConfig, LocalDriverConfig, MemoryDriverConfig,
     S3DriverConfig, SecretString,
 };
@@ -50,5 +50,31 @@ mod tests {
             .expect("gdrive driver schema");
         let gdrive_serialized = serde_json::to_string(gdrive).expect("serialize gdrive schema");
         assert!(gdrive_serialized.contains("\"format\":\"password\""));
+    }
+
+    #[test]
+    fn create_mount_request_redacts_s3_secret_on_debug_and_serialize() {
+        let req = CreateMountRequest {
+            mount_path: "/r2".to_string(),
+            driver_id: Some("r2-main".to_string()),
+            config: DriverConfig::S3(S3DriverConfig {
+                endpoint: "https://example.r2.cloudflarestorage.com".to_string(),
+                bucket: "media".to_string(),
+                region: "auto".to_string(),
+                access_key_id: "ak-public".to_string(),
+                secret_access_key: SecretString::new("top-secret-s3-key"),
+                prefix: None,
+                enable_direct_link: true,
+            }),
+        };
+
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("top-secret-s3-key"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let json = serde_json::to_string(&req).expect("serialize request");
+        assert!(!json.contains("top-secret-s3-key"));
+        assert!(json.contains("[REDACTED]"));
+        assert_eq!(req.config.kind(), DriverKind::S3);
     }
 }
