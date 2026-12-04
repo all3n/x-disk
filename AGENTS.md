@@ -92,4 +92,5 @@ x-disk/
   - Rust 工作区：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含 `vfs-conformance`；若本地安装 `cargo-nextest`，可运行 `cargo nextest run`）。
   - 契约同步：涉及 `specs/` 变更时，运行 `cargo run -p x-disk-cli -- spec export --out-dir specs` 同步 OpenAPI / JSON Schema，并核对 WIT 与文档一致。
   - 前端工程（`web/`）：`pnpm --dir web run typecheck` 与 `pnpm --dir web run build`（或运行 `./manager web-check` / `./manager check`）。
+- **阶段性提交**：每完成一个可验证的阶段性成果并通过上述验证门禁后立即提交代码，不把多个阶段的改动堆在工作区。
 - **文档边界**：严格遵守单向解耦与最小变更原则；未明确要求时，不修改与当前任务无关的注释、契约或设计文档（如 `x_disk.html`）。
