@@ -34,6 +34,7 @@ hex.workspace = true
 x-disk-core = { path = "../x-disk-core", features = ["conformance"] }
 tempfile.workspace = true
 axum.workspace = true
+http.workspace = true
 
 [lints]
 workspace = true

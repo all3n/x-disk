@@ -169,9 +169,17 @@ paths:
           type:
           - string
           - 'null'
+      - name: refresh
+        in: query
+        description: When `true`, bypasses the VFS metadata cache and revalidates against the storage backend.
+        required: false
+        schema:
+          type:
+          - boolean
+          - 'null'
       responses:
         '200':
-          description: Directory listing at virtual path
+          description: Directory listing at virtual path (served from the VFS metadata cache unless `refresh=true`)
           content:
             application/json:
               schema:
@@ -201,9 +209,17 @@ paths:
           type:
           - string
           - 'null'
+      - name: refresh
+        in: query
+        description: When `true`, bypasses the VFS metadata cache and revalidates against the storage backend.
+        required: false
+        schema:
+          type:
+          - boolean
+          - 'null'
       responses:
         '200':
-          description: Metadata for virtual path
+          description: Metadata for virtual path (served from the VFS metadata cache unless `refresh=true`)
           content:
             application/json:
               schema:

@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use utoipa::OpenApi;
-use x_disk_core::{DriverFactory, SecretStore, VfsPath, VfsService};
+use x_disk_core::{CacheMode, DriverFactory, SecretStore, VfsPath, VfsService};
 use x_disk_spec::{
     parse_google_oauth_json, ApiError, AuthLoginRequest, AuthStatusResponse, BaiduDriverConfig,
     CreateMountRequest, DatabaseKind, DriverCapabilities, DriverConfig, DriverCredentialImport,
@@ -1212,7 +1212,7 @@ async fn delete_proxy(
     path = "/api/v1/fs/list",
     params(ListEntriesQuery),
     responses(
-        (status = 200, description = "Directory listing at virtual path", body = ListEntriesResponse),
+        (status = 200, description = "Directory listing at virtual path (served from the VFS metadata cache unless `refresh=true`)", body = ListEntriesResponse),
         (status = 400, description = "Invalid virtual path", body = ApiError),
         (status = 404, description = "Path not found", body = ApiError)
     )
@@ -1227,7 +1227,11 @@ async fn list_fs_entries(
         Err(err) => return api_error_response(&err),
     };
 
-    match state.vfs.list(&vfs_path).await {
+    match state
+        .vfs
+        .list_with(&vfs_path, cache_mode(query.refresh))
+        .await
+    {
         Ok(entries) => Json(ListEntriesResponse {
             path: vfs_path.as_str().to_string(),
             entries,
@@ -1242,7 +1246,7 @@ async fn list_fs_entries(
     path = "/api/v1/fs/stat",
     params(ListEntriesQuery),
     responses(
-        (status = 200, description = "Metadata for virtual path", body = EntryMeta),
+        (status = 200, description = "Metadata for virtual path (served from the VFS metadata cache unless `refresh=true`)", body = EntryMeta),
         (status = 400, description = "Invalid virtual path", body = ApiError),
         (status = 404, description = "Path not found", body = ApiError)
     )
@@ -1257,9 +1261,22 @@ async fn stat_fs_entry(
         Err(err) => return api_error_response(&err),
     };
 
-    match state.vfs.stat(&vfs_path).await {
+    match state
+        .vfs
+        .stat_with(&vfs_path, cache_mode(query.refresh))
+        .await
+    {
         Ok(meta) => Json(meta).into_response(),
         Err(err) => api_error_response(&err),
+    }
+}
+
+/// Maps the `refresh` query flag onto the VFS cache mode.
+fn cache_mode(refresh: Option<bool>) -> CacheMode {
+    if refresh.unwrap_or(false) {
+        CacheMode::Bypass
+    } else {
+        CacheMode::Use
     }
 }
 

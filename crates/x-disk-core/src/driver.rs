@@ -43,6 +43,10 @@ pub trait StorageDriver: Send + Sync {
 
     /// Deletes a file or directory at `path`.
     async fn delete(&self, path: &VfsPath) -> VfsResult<()>;
+
+    /// Drops any internal metadata / identity caches so subsequent operations revalidate against
+    /// the backend. Invoked by the VFS forced-refresh path; stateless drivers may keep the default.
+    async fn invalidate_cache(&self) {}
 }
 
 /// Abstract factory invoked by the control plane (`x-disk-api`) to instantiate

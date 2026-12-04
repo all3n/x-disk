@@ -23,6 +23,12 @@ const DEFAULT_QUARK_REFERER: &str = "https://pan.quark.cn/";
 const DEFAULT_QUARK_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 1800;
+/// Page size for Quark's `file/sort` endpoint.
+const QUARK_PAGE_SIZE: usize = 200;
+/// Safety cap in case a misbehaving upstream keeps returning full pages.
+const MAX_LIST_PAGES: usize = 500;
+/// Freshness window for path -> `fid` / metadata entries, matching the VFS metadata TTL.
+const ENTRY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone)]
 struct QuarkEntry {
@@ -228,7 +234,7 @@ impl QuarkDriver {
             http,
             entry_cache: Cache::builder()
                 .max_capacity(20_000)
-                .time_to_live(Duration::from_secs(60))
+                .time_to_live(ENTRY_CACHE_TTL)
                 .build(),
             cookie_alive,
             heartbeat_handle,
@@ -262,61 +268,70 @@ impl QuarkDriver {
             .header(USER_AGENT, &self.user_agent)
     }
 
+    /// Lists `dir_fid` page by page; a page shorter than the requested size ends the listing.
     async fn list_by_fid(&self, dir_path: &VfsPath, dir_fid: &str) -> VfsResult<Vec<EntryMeta>> {
         let url = format!("{}/1/clouddrive/file/sort", self.api_base);
-        let resp = self
-            .apply_quark_headers(self.http.get(&url))
-            .query(&[
-                ("pr", "ucpro"),
-                ("fr", "pc"),
-                ("pdir_fid", dir_fid),
-                ("_page", "1"),
-                ("_size", "200"),
-                ("_sort", "file_type:asc,file_name:asc"),
-            ])
-            .send()
-            .await
-            .map_err(|e| VfsError::Backend(format!("quark list failed: {e}")))?;
+        let mut out = Vec::new();
+        for page in 1..=MAX_LIST_PAGES {
+            let page_str = page.to_string();
+            let resp = self
+                .apply_quark_headers(self.http.get(&url))
+                .query(&[
+                    ("pr", "ucpro"),
+                    ("fr", "pc"),
+                    ("pdir_fid", dir_fid),
+                    ("_page", page_str.as_str()),
+                    ("_size", QUARK_PAGE_SIZE.to_string().as_str()),
+                    ("_sort", "file_type:asc,file_name:asc"),
+                ])
+                .send()
+                .await
+                .map_err(|e| VfsError::Backend(format!("quark list failed: {e}")))?;
 
-        let status = resp.status();
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            self.mark_expired();
-            return Err(VfsError::AuthExpired(format!(
-                "quark list rejected with HTTP {status}"
-            )));
-        }
-        if !status.is_success() {
-            return Err(VfsError::Backend(format!(
-                "quark list returned HTTP {status}"
-            )));
-        }
-
-        let parsed: QuarkSortResp = resp
-            .json()
-            .await
-            .map_err(|e| VfsError::Backend(format!("quark list JSON invalid: {e}")))?;
-        if let Err(err) = check_quark_status(parsed.code, parsed.status, parsed.message.as_deref())
-        {
-            if matches!(err, VfsError::AuthExpired(_)) {
+            let status = resp.status();
+            if status.as_u16() == 401 || status.as_u16() == 403 {
                 self.mark_expired();
+                return Err(VfsError::AuthExpired(format!(
+                    "quark list rejected with HTTP {status}"
+                )));
             }
-            return Err(err);
-        }
+            if !status.is_success() {
+                return Err(VfsError::Backend(format!(
+                    "quark list returned HTTP {status}"
+                )));
+            }
 
-        let items = parsed.data.map(|d| d.list).unwrap_or_default();
-        let mut out = Vec::with_capacity(items.len());
-        for raw in items {
-            let child_path = dir_path.join(&raw.file_name)?;
-            let entry = QuarkEntry {
-                fid: raw.fid,
-                size: if raw.dir { 0 } else { raw.size },
-                is_dir: raw.dir,
-                updated_at_ms: raw.updated_at,
-            };
-            self.entry_cache
-                .insert(child_path.as_str().to_string(), entry.clone())
-                .await;
-            out.push(entry_to_meta(&child_path, &entry));
+            let parsed: QuarkSortResp = resp
+                .json()
+                .await
+                .map_err(|e| VfsError::Backend(format!("quark list JSON invalid: {e}")))?;
+            if let Err(err) =
+                check_quark_status(parsed.code, parsed.status, parsed.message.as_deref())
+            {
+                if matches!(err, VfsError::AuthExpired(_)) {
+                    self.mark_expired();
+                }
+                return Err(err);
+            }
+
+            let items = parsed.data.map(|d| d.list).unwrap_or_default();
+            let page_len = items.len();
+            for raw in items {
+                let child_path = dir_path.join(&raw.file_name)?;
+                let entry = QuarkEntry {
+                    fid: raw.fid,
+                    size: if raw.dir { 0 } else { raw.size },
+                    is_dir: raw.dir,
+                    updated_at_ms: raw.updated_at,
+                };
+                self.entry_cache
+                    .insert(child_path.as_str().to_string(), entry.clone())
+                    .await;
+                out.push(entry_to_meta(&child_path, &entry));
+            }
+            if page_len < QUARK_PAGE_SIZE {
+                break;
+            }
         }
         Ok(out)
     }
@@ -355,6 +370,22 @@ impl QuarkDriver {
             .get(path.as_str())
             .await
             .ok_or_else(|| VfsError::NotFound(path.to_string()))
+    }
+
+    /// Drops the cached entry of `path` and, because removing a directory removes its children
+    /// as well, every cached descendant.
+    async fn invalidate_entry_tree(&self, path: &VfsPath) {
+        self.entry_cache.invalidate(path.as_str()).await;
+        let prefix = format!("{}/", path.as_str());
+        let descendants: Vec<String> = self
+            .entry_cache
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, _)| key.to_string())
+            .collect();
+        for key in descendants {
+            self.entry_cache.invalidate(&key).await;
+        }
     }
 
     fn mark_expired(&self) {
@@ -696,8 +727,16 @@ impl StorageDriver for QuarkDriver {
             )));
         }
 
-        self.entry_cache.invalidate(path.as_str()).await;
+        if entry.is_dir {
+            self.invalidate_entry_tree(path).await;
+        } else {
+            self.entry_cache.invalidate(path.as_str()).await;
+        }
         Ok(())
+    }
+
+    async fn invalidate_cache(&self) {
+        self.entry_cache.invalidate_all();
     }
 }
 
@@ -791,9 +830,10 @@ fn entry_to_meta(path: &VfsPath, entry: &QuarkEntry) -> EntryMeta {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
 
-    use axum::extract::State;
+    use axum::extract::{Query, State};
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{get, post};
     use axum::{Json, Router};
@@ -993,5 +1033,66 @@ mod tests {
         assert!(!driver.is_cookie_alive());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn quark_list_follows_pagination_beyond_the_first_page() {
+        let seen_pages = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorder = Arc::clone(&seen_pages);
+        let app = Router::new().route(
+            "/1/clouddrive/file/sort",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let recorder = Arc::clone(&recorder);
+                async move {
+                    let page: usize = q.get("_page").and_then(|v| v.parse().ok()).unwrap_or(1);
+                    let size: usize = q.get("_size").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    recorder
+                        .lock()
+                        .await
+                        .push(q.get("_page").cloned().unwrap_or_default());
+                    // Two full pages followed by a short one.
+                    let (start, len) = match page {
+                        1 => (0, size),
+                        2 => (size, size),
+                        _ => (2 * size, 7),
+                    };
+                    let list = (start..start + len)
+                        .map(|i| {
+                            serde_json::json!({
+                                "fid": format!("fid-{i}"),
+                                "file_name": format!("file-{i:05}.txt"),
+                                "size": 1,
+                                "dir": false,
+                                "updated_at": 1700000000000_i64
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    Json(serde_json::json!({ "status": 200, "code": 0, "data": { "list": list } }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = QuarkDriverConfig {
+            cookie: SecretString::new("__pus=page-test"),
+            root_fid: Some("0".to_string()),
+            referer: None,
+            user_agent: None,
+            heartbeat_interval_secs: Some(0),
+        };
+        let driver =
+            QuarkDriver::with_api_base("quark-page-test", &cfg, format!("http://{addr}")).unwrap();
+
+        let entries = driver.list(&VfsPath::root()).await.unwrap();
+        assert_eq!(entries.len(), 2 * QUARK_PAGE_SIZE + 7);
+        let mut names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), entries.len(), "entries must be unique");
+        assert_eq!(*seen_pages.lock().await, vec!["1", "2", "3"]);
     }
 }

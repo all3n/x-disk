@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CodeOutlined,
   DeleteOutlined,
@@ -38,6 +38,7 @@ import {
   Upload,
   message,
 } from "antd";
+import type { ColumnsType } from "antd/es/table";
 import type { UploadProps } from "antd";
 import {
   ApiClientError,
@@ -47,7 +48,7 @@ import {
   davUploadFile,
   listFs,
 } from "../api/client";
-import type { EntryMeta } from "../api/types";
+import type { EntryMeta, ListEntriesResponse } from "../api/types";
 import { FilePreviewModal } from "../components/FilePreviewModal";
 import { formatBytes, formatTimestampMs } from "../utils/format";
 import {
@@ -96,7 +97,39 @@ function renderFileIcon(category: PreviewCategory) {
   }
 }
 
-export function FilesPage() {
+const nameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+/** Directories first, then files, both in natural (number-aware) name order. */
+function compareEntries(a: EntryMeta, b: EntryMeta): number {
+  if (a.kind !== b.kind) {
+    return a.kind === "directory" ? -1 : 1;
+  }
+  return nameCollator.compare(a.name, b.name);
+}
+
+/** A listing fetched this recently is reused as-is; older ones render instantly, then revalidate. */
+const FRESH_LISTING_MS = 30_000;
+/** Resting on a directory row for this long fetches its listing before the click arrives. */
+const PREFETCH_HOVER_DELAY_MS = 120;
+
+interface CachedListing {
+  entries: EntryMeta[];
+  fetchedAt: number;
+}
+
+/**
+ * Drops every cached listing below `dir` (a forced refresh invalidates the whole subtree).
+ */
+function dropCachedDescendants(cache: Map<string, CachedListing>, dir: string): void {
+  const prefix = dir === "/" ? "/" : `${dir}/`;
+  for (const key of [...cache.keys()]) {
+    if (key !== dir && key.startsWith(prefix)) {
+      cache.delete(key);
+    }
+  }
+}
+
+export function FilesPage({ active = true }: { active?: boolean }) {
   const [currentPath, setCurrentPath] = useState("/");
   const [entries, setEntries] = useState<EntryMeta[]>([]);
   const [loading, setLoading] = useState(false);
@@ -110,20 +143,68 @@ export function FilesPage() {
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilterGroup>("all");
   const [previewEntry, setPreviewEntry] = useState<EntryMeta | null>(null);
 
-  const loadEntries = useCallback(async (targetPath: string) => {
-    setLoading(true);
-    setErrorMsg(null);
-    try {
-      const res = await listFs(targetPath);
-      setCurrentPath(res.path);
-      setEntries(res.entries);
-    } catch (err) {
-      const msg = err instanceof ApiClientError ? err.message : String(err);
-      setErrorMsg(msg);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  // Last known listing per directory: revisits render instantly, then revalidate.
+  const dirCache = useRef(new Map<string, CachedListing>());
+  // Listings being fetched right now; a navigation joins a prefetch already in flight.
+  const inflight = useRef(new Map<string, Promise<ListEntriesResponse>>());
+  // Hover timers that have not fired yet, keyed by directory.
+  const prefetchTimers = useRef(new Map<string, number>());
+  // Directories whose prefetch failed recently, with the time until which it is not retried.
+  const prefetchBackoff = useRef(new Map<string, number>());
+  // Sequence number of the newest navigation; responses of superseded requests are dropped.
+  const requestSeq = useRef(0);
+
+  const fetchListing = useCallback(
+    (targetPath: string, refresh: boolean): Promise<ListEntriesResponse> => {
+      const pending = refresh ? undefined : inflight.current.get(targetPath);
+      if (pending) {
+        return pending;
+      }
+      const request: Promise<ListEntriesResponse> = listFs(targetPath, { refresh })
+        .then((res) => {
+          dirCache.current.set(res.path, { entries: res.entries, fetchedAt: Date.now() });
+          return res;
+        })
+        .finally(() => {
+          if (inflight.current.get(targetPath) === request) {
+            inflight.current.delete(targetPath);
+          }
+        });
+      inflight.current.set(targetPath, request);
+      return request;
+    },
+    []
+  );
+
+  const loadEntries = useCallback(
+    async (targetPath: string, options?: { refresh?: boolean }) => {
+      const seq = ++requestSeq.current;
+      const cached = options?.refresh ? undefined : dirCache.current.get(targetPath);
+      setErrorMsg(null);
+      if (cached) {
+        setEntries(cached.entries);
+        setLoading(false);
+        if (Date.now() - cached.fetchedAt < FRESH_LISTING_MS) {
+          return;
+        }
+      } else {
+        setLoading(true);
+      }
+
+      try {
+        const res = await fetchListing(targetPath, Boolean(options?.refresh));
+        if (seq !== requestSeq.current) return;
+        setCurrentPath(res.path);
+        setEntries(res.entries);
+      } catch (err) {
+        if (seq !== requestSeq.current) return;
+        setErrorMsg(err instanceof ApiClientError ? err.message : String(err));
+      } finally {
+        if (seq === requestSeq.current) setLoading(false);
+      }
+    },
+    [fetchListing]
+  );
 
   useEffect(() => {
     setSearchQuery("");
@@ -131,11 +212,72 @@ export function FilesPage() {
     void loadEntries(currentPath);
   }, [loadEntries, currentPath]);
 
+  // The page stays mounted while other tabs are open: close any preview when hidden and
+  // revalidate the current directory when the user comes back.
+  const wasActive = useRef(active);
+  useEffect(() => {
+    if (active === wasActive.current) return;
+    wasActive.current = active;
+    setPreviewEntry(null);
+    if (active) {
+      void loadEntries(currentPath);
+    }
+  }, [active, loadEntries, currentPath]);
+
+  const cancelPrefetch = useCallback((path: string) => {
+    const timer = prefetchTimers.current.get(path);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      prefetchTimers.current.delete(path);
+    }
+  }, []);
+
+  // Fetches a directory before it is opened. On cloud mounts the first visit costs a round
+  // trip per directory, so resting on a row for a moment is enough to hide it.
+  const schedulePrefetch = useCallback(
+    (path: string) => {
+      if (
+        prefetchTimers.current.has(path) ||
+        inflight.current.has(path) ||
+        Date.now() < (prefetchBackoff.current.get(path) ?? 0)
+      ) {
+        return;
+      }
+      const cached = dirCache.current.get(path);
+      if (cached && Date.now() - cached.fetchedAt < FRESH_LISTING_MS) {
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        prefetchTimers.current.delete(path);
+        void fetchListing(path, false).catch(() => {
+          // A directory that keeps failing is not retried on every hover.
+          prefetchBackoff.current.set(path, Date.now() + FRESH_LISTING_MS);
+        });
+      }, PREFETCH_HOVER_DELAY_MS);
+      prefetchTimers.current.set(path, timer);
+    },
+    [fetchListing]
+  );
+
+  useEffect(
+    () => () => {
+      for (const timer of prefetchTimers.current.values()) {
+        window.clearTimeout(timer);
+      }
+      prefetchTimers.current.clear();
+    },
+    []
+  );
+
   const segments = currentPath.split("/").filter(Boolean);
+
+  // Sorted once per listing; `filter` below keeps this order, so typing in the
+  // filter box never re-sorts.
+  const sortedEntries = useMemo(() => [...entries].sort(compareEntries), [entries]);
 
   const filteredEntries = useMemo(() => {
     const keyword = searchQuery.trim().toLowerCase();
-    return entries.filter((item) => {
+    return sortedEntries.filter((item) => {
       if (keyword && !item.name.toLowerCase().includes(keyword)) {
         return false;
       }
@@ -148,7 +290,7 @@ export function FilesPage() {
       const meta = classifyFile(item.name, item.mime_type);
       return matchesCategoryGroup(meta.category, categoryFilter);
     });
-  }, [categoryFilter, entries, searchQuery]);
+  }, [categoryFilter, sortedEntries, searchQuery]);
 
   const previewableEntries = useMemo(
     () =>
@@ -172,6 +314,7 @@ export function FilesPage() {
       message.success(`已创建文件夹 ${trimmed}`);
       setMkdirOpen(false);
       setFolderName("");
+      dirCache.current.delete(currentPath);
       await loadEntries(currentPath);
     } catch (err) {
       message.error(err instanceof Error ? err.message : "创建文件夹失败");
@@ -180,15 +323,21 @@ export function FilesPage() {
     }
   };
 
-  const handleDelete = async (entry: EntryMeta) => {
-    try {
-      await davDelete(entry.path);
-      message.success(`已删除 ${entry.name}`);
-      await loadEntries(currentPath);
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : "删除失败");
-    }
-  };
+  const handleDelete = useCallback(
+    async (entry: EntryMeta) => {
+      try {
+        await davDelete(entry.path);
+        message.success(`已删除 ${entry.name}`);
+        // Drop the row immediately instead of waiting for the revalidated listing.
+        const remaining = entries.filter((item) => item.path !== entry.path);
+        dirCache.current.set(currentPath, { entries: remaining, fetchedAt: 0 });
+        void loadEntries(currentPath);
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : "删除失败");
+      }
+    },
+    [currentPath, entries, loadEntries]
+  );
 
   const uploadProps: UploadProps = {
     showUploadList: false,
@@ -200,6 +349,7 @@ export function FilesPage() {
         await davUploadFile(target, blob);
         message.success(`已上传 ${blob.name}`);
         onSuccess?.("ok");
+        dirCache.current.delete(currentPath);
         await loadEntries(currentPath);
       } catch (err) {
         const errObj = err instanceof Error ? err : new Error("上传失败");
@@ -209,6 +359,120 @@ export function FilesPage() {
     },
   };
 
+  // Stable column definitions: filtering by keyword no longer re-creates every column.
+  const columns = useMemo<ColumnsType<EntryMeta>>(
+    () => [
+      {
+        title: "名称",
+        dataIndex: "name",
+        render: (name: string, record) => {
+          if (record.kind === "directory") {
+            return (
+              <Button
+                type="link"
+                style={{ paddingInline: 0 }}
+                icon={<FolderOutlined style={{ color: "#0F766E" }} />}
+                onClick={() => setCurrentPath(record.path)}
+                onFocus={() => schedulePrefetch(record.path)}
+                onBlur={() => cancelPrefetch(record.path)}
+              >
+                {name}
+              </Button>
+            );
+          }
+          const meta = classifyFile(name, record.mime_type);
+          const icon = renderFileIcon(meta.category);
+          if (meta.previewable) {
+            return (
+              <Button
+                type="link"
+                style={{ paddingInline: 0, textAlign: "start" }}
+                icon={icon}
+                onClick={() => setPreviewEntry(record)}
+              >
+                <span className="xd-mono">{name}</span>
+              </Button>
+            );
+          }
+          return (
+            <Space>
+              {icon}
+              <Typography.Text className="xd-mono">{name}</Typography.Text>
+            </Space>
+          );
+        },
+      },
+      {
+        title: "类型",
+        dataIndex: "kind",
+        width: 110,
+        render: (kind: EntryMeta["kind"], record) => {
+          if (kind === "directory") {
+            return <Tag color="cyan">目录</Tag>;
+          }
+          const meta = classifyFile(record.name, record.mime_type);
+          return <Tag color={meta.tagColor}>{meta.label}</Tag>;
+        },
+      },
+      {
+        title: "大小",
+        dataIndex: "size",
+        width: 120,
+        render: (size: number, record) =>
+          record.kind === "directory" ? "-" : formatBytes(size),
+      },
+      {
+        title: "修改时间",
+        dataIndex: "modified_at_ms",
+        width: 185,
+        render: (ms: number | null) => formatTimestampMs(ms),
+      },
+      {
+        title: "操作",
+        key: "actions",
+        width: 220,
+        render: (_, record) => {
+          const meta =
+            record.kind === "file"
+              ? classifyFile(record.name, record.mime_type)
+              : null;
+          return (
+            <Space size="small">
+              {record.kind === "file" && meta?.previewable && (
+                <Button
+                  size="small"
+                  icon={<EyeOutlined />}
+                  onClick={() => setPreviewEntry(record)}
+                >
+                  预览
+                </Button>
+              )}
+              {record.kind === "file" && (
+                <Button
+                  size="small"
+                  icon={<DownloadOutlined />}
+                  href={davDownloadUrl(record.path)}
+                  download={record.name}
+                >
+                  下载
+                </Button>
+              )}
+              {currentPath !== "/" && (
+                <Popconfirm
+                  title={`确认删除 ${record.name}？`}
+                  onConfirm={() => void handleDelete(record)}
+                >
+                  <Button size="small" danger icon={<DeleteOutlined />} />
+                </Popconfirm>
+              )}
+            </Space>
+          );
+        },
+      }
+    ],
+    [currentPath, handleDelete, schedulePrefetch, cancelPrefetch]
+  );
+
   return (
     <section aria-label="多云统一文件浏览器">
       <Card
@@ -217,7 +481,10 @@ export function FilesPage() {
           <Space wrap>
             <Button
               icon={<ReloadOutlined />}
-              onClick={() => void loadEntries(currentPath)}
+              onClick={() => {
+                dropCachedDescendants(dirCache.current, currentPath);
+                void loadEntries(currentPath, { refresh: true });
+              }}
               loading={loading}
             >
               刷新
@@ -316,117 +583,21 @@ export function FilesPage() {
         </Space>
 
         <Table<EntryMeta>
+          key={currentPath}
           rowKey="path"
-          loading={loading}
+          // Listings that arrive within the delay never flash a spinner.
+          loading={{ spinning: loading, delay: 120 }}
           dataSource={filteredEntries}
           pagination={{ pageSize: 20, showSizeChanger: true }}
-          columns={[
-            {
-              title: "名称",
-              dataIndex: "name",
-              render: (name: string, record) => {
-                if (record.kind === "directory") {
-                  return (
-                    <Button
-                      type="link"
-                      style={{ paddingInline: 0 }}
-                      icon={<FolderOutlined style={{ color: "#0F766E" }} />}
-                      onClick={() => setCurrentPath(record.path)}
-                    >
-                      {name}
-                    </Button>
-                  );
+          columns={columns}
+          onRow={(record) =>
+            record.kind === "directory"
+              ? {
+                  onMouseEnter: () => schedulePrefetch(record.path),
+                  onMouseLeave: () => cancelPrefetch(record.path),
                 }
-                const meta = classifyFile(name, record.mime_type);
-                const icon = renderFileIcon(meta.category);
-                if (meta.previewable) {
-                  return (
-                    <Button
-                      type="link"
-                      style={{ paddingInline: 0, textAlign: "start" }}
-                      icon={icon}
-                      onClick={() => setPreviewEntry(record)}
-                    >
-                      <span className="xd-mono">{name}</span>
-                    </Button>
-                  );
-                }
-                return (
-                  <Space>
-                    {icon}
-                    <Typography.Text className="xd-mono">{name}</Typography.Text>
-                  </Space>
-                );
-              },
-            },
-            {
-              title: "类型",
-              dataIndex: "kind",
-              width: 110,
-              render: (kind: EntryMeta["kind"], record) => {
-                if (kind === "directory") {
-                  return <Tag color="cyan">目录</Tag>;
-                }
-                const meta = classifyFile(record.name, record.mime_type);
-                return <Tag color={meta.tagColor}>{meta.label}</Tag>;
-              },
-            },
-            {
-              title: "大小",
-              dataIndex: "size",
-              width: 120,
-              render: (size: number, record) =>
-                record.kind === "directory" ? "-" : formatBytes(size),
-            },
-            {
-              title: "修改时间",
-              dataIndex: "modified_at_ms",
-              width: 185,
-              render: (ms: number | null) => formatTimestampMs(ms),
-            },
-            {
-              title: "操作",
-              key: "actions",
-              width: 220,
-              render: (_, record) => {
-                const meta =
-                  record.kind === "file"
-                    ? classifyFile(record.name, record.mime_type)
-                    : null;
-                return (
-                  <Space size="small">
-                    {record.kind === "file" && meta?.previewable && (
-                      <Button
-                        size="small"
-                        icon={<EyeOutlined />}
-                        onClick={() => setPreviewEntry(record)}
-                      >
-                        预览
-                      </Button>
-                    )}
-                    {record.kind === "file" && (
-                      <Button
-                        size="small"
-                        icon={<DownloadOutlined />}
-                        href={davDownloadUrl(record.path)}
-                        download={record.name}
-                      >
-                        下载
-                      </Button>
-                    )}
-                    {currentPath !== "/" && (
-                      <Popconfirm
-                        title={`确认删除 ${record.name}？`}
-                        onConfirm={() => void handleDelete(record)}
-                      >
-                        <Button size="small" danger icon={<DeleteOutlined />} />
-                      </Popconfirm>
-                    )}
-                  </Space>
-                );
-              },
-            },
-          ]}
+              : {}
+          }
         />
       </Card>
 

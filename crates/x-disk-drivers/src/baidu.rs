@@ -23,6 +23,12 @@ const DEFAULT_BAIDU_API_BASE: &str = "https://pan.baidu.com";
 const DEFAULT_BAIDU_UPLOAD_BASE: &str = "https://d.pcs.baidu.com";
 const DEFAULT_BAIDU_USER_AGENT: &str = "pan.baidu.com";
 const DEFAULT_CHUNK_SIZE_BYTES: u64 = 4 * 1024 * 1024;
+/// Page size for Baidu's `xpan/file?method=list` endpoint.
+const BAIDU_PAGE_SIZE: usize = 1000;
+/// Safety cap in case a misbehaving upstream keeps returning full pages.
+const BAIDU_MAX_PAGES: usize = 100;
+/// Freshness window for path -> entry metadata, matching the VFS metadata TTL.
+const BAIDU_ENTRY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_CONCURRENCY: usize = 4;
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
@@ -330,7 +336,7 @@ impl BaiduDriver {
             token_manager: BaiduTokenManager::with_endpoint_and_client(cfg, oauth_endpoint, http),
             entry_cache: Cache::builder()
                 .max_capacity(20_000)
-                .time_to_live(Duration::from_secs(60))
+                .time_to_live(BAIDU_ENTRY_CACHE_TTL)
                 .build(),
         })
     }
@@ -349,58 +355,70 @@ impl BaiduDriver {
         }
     }
 
+    /// Lists `path` page by page; a page shorter than the requested limit ends the listing.
     async fn list_remote(&self, path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
         let token = self.token_manager.access_token().await?;
         let dir = self.remote_path(path);
         let url = format!("{}/rest/2.0/xpan/file", self.api_base);
+        let limit = BAIDU_PAGE_SIZE.to_string();
 
-        let resp = self
-            .http
-            .get(&url)
-            .header(USER_AGENT, &self.user_agent)
-            .query(&[
-                ("method", "list"),
-                ("dir", dir.as_str()),
-                ("order", "name"),
-                ("limit", "1000"),
-                ("access_token", token.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|e| VfsError::Backend(format!("baidu list failed: {e}")))?;
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        for _ in 0..BAIDU_MAX_PAGES {
+            let start_str = start.to_string();
+            let resp = self
+                .http
+                .get(&url)
+                .header(USER_AGENT, &self.user_agent)
+                .query(&[
+                    ("method", "list"),
+                    ("dir", dir.as_str()),
+                    ("order", "name"),
+                    ("start", start_str.as_str()),
+                    ("limit", limit.as_str()),
+                    ("access_token", token.as_str()),
+                ])
+                .send()
+                .await
+                .map_err(|e| VfsError::Backend(format!("baidu list failed: {e}")))?;
 
-        let status = resp.status();
-        if status.as_u16() == 401 {
-            self.token_manager.invalidate().await;
-            return Err(VfsError::AuthExpired("baidu HTTP 401".to_string()));
-        }
-        if !status.is_success() {
-            return Err(VfsError::Backend(format!(
-                "baidu list returned HTTP {status}"
-            )));
-        }
+            let status = resp.status();
+            if status.as_u16() == 401 {
+                self.token_manager.invalidate().await;
+                return Err(VfsError::AuthExpired("baidu HTTP 401".to_string()));
+            }
+            if !status.is_success() {
+                return Err(VfsError::Backend(format!(
+                    "baidu list returned HTTP {status}"
+                )));
+            }
 
-        let parsed: BaiduListResp = resp
-            .json()
-            .await
-            .map_err(|e| VfsError::Backend(format!("baidu list JSON invalid: {e}")))?;
-        map_baidu_errno(parsed.errno, path.as_str())?;
+            let parsed: BaiduListResp = resp
+                .json()
+                .await
+                .map_err(|e| VfsError::Backend(format!("baidu list JSON invalid: {e}")))?;
+            map_baidu_errno(parsed.errno, path.as_str())?;
 
-        let mut out = Vec::with_capacity(parsed.list.len());
-        for raw in parsed.list {
-            let child_path = path.join(&raw.server_filename)?;
-            let is_dir = raw.isdir == 1;
-            let entry = BaiduEntry {
-                fs_id: raw.fs_id,
-                size: if is_dir { 0 } else { raw.size },
-                is_dir,
-                mtime_secs: raw.server_mtime,
-                md5: raw.md5.clone(),
-            };
-            self.entry_cache
-                .insert(child_path.as_str().to_string(), entry.clone())
-                .await;
-            out.push(entry_to_meta(&child_path, &entry));
+            let page_len = parsed.list.len();
+            for raw in parsed.list {
+                let child_path = path.join(&raw.server_filename)?;
+                let is_dir = raw.isdir == 1;
+                let entry = BaiduEntry {
+                    fs_id: raw.fs_id,
+                    size: if is_dir { 0 } else { raw.size },
+                    is_dir,
+                    mtime_secs: raw.server_mtime,
+                    md5: raw.md5.clone(),
+                };
+                self.entry_cache
+                    .insert(child_path.as_str().to_string(), entry.clone())
+                    .await;
+                out.push(entry_to_meta(&child_path, &entry));
+            }
+            if page_len < BAIDU_PAGE_SIZE {
+                break;
+            }
+            start += BAIDU_PAGE_SIZE;
         }
         Ok(out)
     }
@@ -566,13 +584,22 @@ impl StorageDriver for BaiduDriver {
     }
 
     async fn list(&self, path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
-        if !path.is_root() {
-            let entry = self.resolve_entry(path).await?;
-            if !entry.is_dir {
-                return Err(VfsError::NotADirectory(path.to_string()));
+        let direct = self.list_remote(path).await;
+        // Only a failed or empty listing is ambiguous: tell a genuinely empty directory
+        // apart from a file or a missing path by consulting the parent listing.
+        let ambiguous = match &direct {
+            Err(VfsError::NotFound(_)) => true,
+            Ok(entries) => entries.is_empty(),
+            _ => false,
+        };
+        if ambiguous && !path.is_root() {
+            match self.resolve_entry(path).await {
+                Ok(entry) if entry.is_dir => {}
+                Ok(_) => return Err(VfsError::NotADirectory(path.to_string())),
+                Err(err) => return Err(err),
             }
         }
-        self.list_remote(path).await
+        direct
     }
 
     async fn read_range(&self, path: &VfsPath, range: ReadRange) -> VfsResult<Bytes> {
@@ -789,7 +816,7 @@ impl StorageDriver for BaiduDriver {
         if path.is_root() {
             return Err(VfsError::PermissionDenied(path.to_string()));
         }
-        let _ = self.resolve_entry(path).await?;
+        let entry = self.resolve_entry(path).await?;
 
         let token = self.token_manager.access_token().await?;
         let remote = self.remote_path(path);
@@ -817,8 +844,34 @@ impl StorageDriver for BaiduDriver {
             .map_err(|e| VfsError::Backend(format!("baidu delete JSON invalid: {e}")))?;
         map_baidu_errno(parsed.errno, path.as_str())?;
 
-        self.entry_cache.invalidate(path.as_str()).await;
+        if entry.is_dir {
+            self.invalidate_entry_tree(path).await;
+        } else {
+            self.entry_cache.invalidate(path.as_str()).await;
+        }
         Ok(())
+    }
+
+    async fn invalidate_cache(&self) {
+        self.entry_cache.invalidate_all();
+    }
+}
+
+impl BaiduDriver {
+    /// Drops the cached entry of `path` and, because removing a directory removes its children
+    /// as well, every cached descendant.
+    async fn invalidate_entry_tree(&self, path: &VfsPath) {
+        self.entry_cache.invalidate(path.as_str()).await;
+        let prefix = format!("{}/", path.as_str());
+        let descendants: Vec<String> = self
+            .entry_cache
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, _)| key.to_string())
+            .collect();
+        for key in descendants {
+            self.entry_cache.invalidate(&key).await;
+        }
     }
 }
 
@@ -870,6 +923,7 @@ fn map_baidu_errno(errno: i64, ctx: &str) -> VfsResult<()> {
 mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     use axum::extract::{Query, State};
     use axum::http::{HeaderMap, StatusCode};
@@ -1093,5 +1147,132 @@ mod tests {
         assert!(matches!(auth_err, VfsError::AuthExpired(_)));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn baidu_list_paginates_and_classifies_unlistable_paths() {
+        // Records `(dir, start)` of every `method=list` request.
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+
+        let app = Router::new()
+            .route(
+                "/oauth/token",
+                get(|| async {
+                    Json(serde_json::json!({ "access_token": "bd-tok", "expires_in": 3600 }))
+                }),
+            )
+            .route(
+                "/rest/2.0/xpan/file",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let recorder = Arc::clone(&recorder);
+                    async move {
+                        let dir = q.get("dir").cloned().unwrap_or_default();
+                        let start = q.get("start").cloned().unwrap_or_default();
+                        recorder.lock().await.push((dir.clone(), start.clone()));
+                        let entry = |name: &str, fs_id: u64, isdir: u8| {
+                            serde_json::json!({
+                                "fs_id": fs_id,
+                                "server_filename": name,
+                                "size": 10,
+                                "isdir": isdir,
+                                "server_mtime": 1700000000,
+                                "md5": "abc"
+                            })
+                        };
+                        match (dir.as_str(), start.as_str()) {
+                            ("/apps/x-disk", _) => Json(serde_json::json!({
+                                "errno": 0,
+                                "list": [
+                                    entry("big", 1, 1),
+                                    entry("empty", 2, 1),
+                                    entry("file.txt", 3, 0)
+                                ]
+                            })),
+                            // 1300 children: one full page plus a short one.
+                            ("/apps/x-disk/big", "0") => {
+                                let list = (0..BAIDU_PAGE_SIZE)
+                                    .map(|i| entry(&format!("item-{i:05}.bin"), i as u64, 0))
+                                    .collect::<Vec<_>>();
+                                Json(serde_json::json!({ "errno": 0, "list": list }))
+                            }
+                            ("/apps/x-disk/big", _) => {
+                                let list = (0..300)
+                                    .map(|i| entry(&format!("tail-{i:05}.bin"), i as u64, 0))
+                                    .collect::<Vec<_>>();
+                                Json(serde_json::json!({ "errno": 0, "list": list }))
+                            }
+                            ("/apps/x-disk/empty", "0") => {
+                                Json(serde_json::json!({ "errno": 0, "list": [] }))
+                            }
+                            _ => Json(serde_json::json!({ "errno": -9 })),
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = BaiduDriverConfig {
+            app_key: "ak".to_string(),
+            secret_key: SecretString::new("sk"),
+            refresh_token: SecretString::new("rt"),
+            root_path: Some("/apps/x-disk".to_string()),
+            user_agent: None,
+            chunk_size_bytes: None,
+            concurrency: None,
+        };
+        let driver = BaiduDriver::with_endpoints(
+            "baidu-list-test",
+            &cfg,
+            format!("http://{addr}/oauth/token"),
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+        )
+        .unwrap();
+
+        // Pagination: a directory larger than one page is returned complete.
+        let big = driver.list(&VfsPath::parse("/big").unwrap()).await.unwrap();
+        assert_eq!(big.len(), BAIDU_PAGE_SIZE + 300);
+        assert_eq!(
+            *seen.lock().await,
+            vec![
+                ("/apps/x-disk/big".to_string(), "0".to_string()),
+                ("/apps/x-disk/big".to_string(), BAIDU_PAGE_SIZE.to_string()),
+            ]
+        );
+
+        seen.lock().await.clear();
+        let error = driver
+            .list(&VfsPath::parse("/file.txt").unwrap())
+            .await
+            .expect_err("listing a file must fail");
+        assert!(matches!(error, VfsError::NotADirectory(_)));
+
+        seen.lock().await.clear();
+        let error = driver
+            .list(&VfsPath::parse("/missing").unwrap())
+            .await
+            .expect_err("listing a missing path must fail");
+        assert!(matches!(error, VfsError::NotFound(_)));
+
+        seen.lock().await.clear();
+        let empty = driver
+            .list(&VfsPath::parse("/empty").unwrap())
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // A healthy non-root directory never triggers a parent pre-resolve: every
+        // request targets the listed directory itself.
+        seen.lock().await.clear();
+        driver.list(&VfsPath::parse("/big").unwrap()).await.unwrap();
+        let requests = seen.lock().await.clone();
+        assert_eq!(requests.len(), 2, "one request per page, nothing else");
+        assert!(requests.iter().all(|(dir, _)| dir == "/apps/x-disk/big"));
     }
 }

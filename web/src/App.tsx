@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import {
   CloudServerOutlined,
   DashboardOutlined,
@@ -15,6 +15,7 @@ import {
   Input,
   Modal,
   Space,
+  Spin,
   Tag,
   Typography,
   message,
@@ -35,12 +36,19 @@ import type {
   MountInfo,
 } from "./api/types";
 import type { TelemetryPoint } from "./components/MetricsChart";
-import { AnalyticsPage } from "./pages/AnalyticsPage";
 import { FilesPage } from "./pages/FilesPage";
 import { MountsPage } from "./pages/MountsPage";
-import { OverviewPage } from "./pages/OverviewPage";
 import { ProxiesPage } from "./pages/ProxiesPage";
 import { SecretsPage } from "./pages/SecretsPage";
+
+// The chart bundles (AntV G2/S2) are only needed on these two pages: load them on demand so
+// the file browser does not pay for them on first paint.
+const OverviewPage = lazy(() =>
+  import("./pages/OverviewPage").then((module) => ({ default: module.OverviewPage }))
+);
+const AnalyticsPage = lazy(() =>
+  import("./pages/AnalyticsPage").then((module) => ({ default: module.AnalyticsPage }))
+);
 
 type TabKey = "overview" | "files" | "mounts" | "proxies" | "secrets" | "analytics";
 
@@ -68,6 +76,8 @@ export function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authRevision, setAuthRevision] = useState(0);
+  // FilesPage keeps its directory position and listing cache once opened.
+  const [filesVisited, setFilesVisited] = useState(false);
 
   const refreshAuth = useCallback(async () => {
     try {
@@ -181,7 +191,12 @@ export function App() {
                 type="button"
                 className="xd-nav-btn"
                 aria-current={activeTab === item.key ? "page" : undefined}
-                onClick={() => setActiveTab(item.key)}
+                onClick={() => {
+                  setActiveTab(item.key);
+                  if (item.key === "files") {
+                    setFilesVisited(true);
+                  }
+                }}
               >
                 {item.icon}
                 <span>{item.label}</span>
@@ -236,15 +251,21 @@ export function App() {
 
         <main className="xd-main">
           {activeTab === "overview" && (
-            <OverviewPage
-              health={health}
-              mounts={mounts}
-              latestMetric={latestMetric}
-              telemetryPoints={telemetryPoints}
-              sseConnected={sseConnected}
-            />
+            <Suspense fallback={<Spin />}>
+              <OverviewPage
+                health={health}
+                mounts={mounts}
+                latestMetric={latestMetric}
+                telemetryPoints={telemetryPoints}
+                sseConnected={sseConnected}
+              />
+            </Suspense>
           )}
-          {activeTab === "files" && <FilesPage />}
+          {filesVisited && (
+            <div hidden={activeTab !== "files"}>
+              <FilesPage active={activeTab === "files"} />
+            </div>
+          )}
           {activeTab === "mounts" && (
             <MountsPage
               key={`mounts-${authRevision}`}
@@ -258,7 +279,11 @@ export function App() {
           {activeTab === "secrets" && (
             <SecretsPage key={`secrets-${authRevision}`} />
           )}
-          {activeTab === "analytics" && <AnalyticsPage mounts={mounts} />}
+          {activeTab === "analytics" && (
+            <Suspense fallback={<Spin />}>
+              <AnalyticsPage mounts={mounts} />
+            </Suspense>
+          )}
         </main>
       </div>
 

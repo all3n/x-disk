@@ -34,6 +34,8 @@ pub struct MountInfo {
 pub struct ListEntriesQuery {
     /// Virtual path to list (defaults to `/`).
     pub path: Option<String>,
+    /// When `true`, bypasses the VFS metadata cache and revalidates against the storage backend.
+    pub refresh: Option<bool>,
 }
 
 /// Directory listing payload for `GET /api/v1/fs/list`.

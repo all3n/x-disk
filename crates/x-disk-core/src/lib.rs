@@ -11,7 +11,7 @@ pub mod conformance;
 
 pub use driver::{DriverFactory, StorageDriver};
 pub use path::VfsPath;
-pub use router::VfsService;
+pub use router::{CacheMode, VfsService};
 pub use store::{detect_database_kind, PersistedMount, SecretStore, SqlSecretStore};
 pub use vault::{derive_master_key, CredentialVault};
 

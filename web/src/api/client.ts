@@ -222,14 +222,37 @@ export function deleteProxy(id: string): Promise<void> {
   });
 }
 
-export function listFs(path: string): Promise<ListEntriesResponse> {
-  const params = new URLSearchParams({ path });
-  return apiFetch<ListEntriesResponse>(`/api/v1/fs/list?${params.toString()}`);
+export interface FsReadOptions {
+  /** Bypass the server-side VFS metadata cache and revalidate against the backend. */
+  refresh?: boolean;
 }
 
-export function statFs(path: string): Promise<EntryMeta> {
+export function listFs(
+  path: string,
+  options?: FsReadOptions
+): Promise<ListEntriesResponse> {
   const params = new URLSearchParams({ path });
-  return apiFetch<EntryMeta>(`/api/v1/fs/stat?${params.toString()}`);
+  if (options?.refresh) {
+    params.set("refresh", "true");
+  }
+  return apiFetch<ListEntriesResponse>(
+    `/api/v1/fs/list?${params.toString()}`,
+    // Never let the browser HTTP cache serve a stale listing.
+    { cache: "no-store" }
+  );
+}
+
+export function statFs(
+  path: string,
+  options?: FsReadOptions
+): Promise<EntryMeta> {
+  const params = new URLSearchParams({ path });
+  if (options?.refresh) {
+    params.set("refresh", "true");
+  }
+  return apiFetch<EntryMeta>(`/api/v1/fs/stat?${params.toString()}`, {
+    cache: "no-store",
+  });
 }
 
 export function encodeDavPath(vfsPath: string): string {

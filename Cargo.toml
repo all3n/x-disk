@@ -25,7 +25,7 @@ x-disk-api = { path = "crates/x-disk-api" }
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace", "cors"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"] }
 http = "1"
 http-body-util = "0.1"
 utoipa = { version = "5", features = ["axum_extras", "yaml"] }

@@ -111,21 +111,13 @@ impl StorageDriver for LocalDriver {
 
     async fn list(&self, path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
         let real = self.resolve_existing(path)?;
-        let metadata = fs::metadata(&real).await.map_err(map_io_err)?;
-        if !metadata.is_dir() {
-            return Err(VfsError::NotADirectory(path.to_string()));
-        }
-
-        let mut dir = fs::read_dir(&real).await.map_err(map_io_err)?;
-        let mut entries = Vec::new();
-        while let Some(item) = dir.next_entry().await.map_err(map_io_err)? {
-            let name = item.file_name().to_string_lossy().to_string();
-            let child_vfs = path.join(&name)?;
-            let item_meta = item.metadata().await.map_err(map_io_err)?;
-            entries.push(fs_meta_to_entry(&child_vfs, &item_meta));
-        }
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(entries)
+        let vfs_path = path.clone();
+        // Walk the whole directory on a single blocking task: awaiting
+        // `tokio::fs::DirEntry::metadata` per entry dispatches one blocking-pool job each,
+        // which dominates the cost of large directories.
+        tokio::task::spawn_blocking(move || list_directory(&real, &vfs_path))
+            .await
+            .map_err(|err| VfsError::Internal(format!("directory listing task failed: {err}")))?
     }
 
     async fn read_range(&self, path: &VfsPath, range: ReadRange) -> VfsResult<Bytes> {
@@ -219,6 +211,24 @@ impl StorageDriver for LocalDriver {
         }
         Ok(())
     }
+}
+
+fn list_directory(real: &Path, vfs_path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
+    let metadata = std::fs::metadata(real).map_err(map_io_err)?;
+    if !metadata.is_dir() {
+        return Err(VfsError::NotADirectory(vfs_path.to_string()));
+    }
+
+    let mut entries = Vec::new();
+    for item in std::fs::read_dir(real).map_err(map_io_err)? {
+        let item = item.map_err(map_io_err)?;
+        let name = item.file_name().to_string_lossy().to_string();
+        let child_vfs = vfs_path.join(&name)?;
+        let item_meta = item.metadata().map_err(map_io_err)?;
+        entries.push(fs_meta_to_entry(&child_vfs, &item_meta));
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
 }
 
 fn fs_meta_to_entry(path: &VfsPath, metadata: &std::fs::Metadata) -> EntryMeta {

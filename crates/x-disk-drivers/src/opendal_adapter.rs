@@ -113,14 +113,11 @@ impl StorageDriver for OpenDalDriver {
     }
 
     async fn list(&self, path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
-        let target_meta = self.stat_raw(path).await?;
-        if target_meta.kind != EntryKind::Directory {
-            return Err(VfsError::NotADirectory(path.to_string()));
-        }
-
         let rel_dir = to_rel_dir(path);
         let raw_entries = self.op.list(&rel_dir).await.map_err(map_opendal_err)?;
-        let mut entries = Vec::new();
+
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        let mut saw_directory_itself = path.is_root();
         for entry in raw_entries {
             let trimmed = entry.path().trim_matches('/');
             let normalized = if trimmed.is_empty() {
@@ -130,10 +127,21 @@ impl StorageDriver for OpenDalDriver {
             };
             // OpenDAL may return the queried directory itself as an entry.
             if normalized == *path {
+                saw_directory_itself = true;
                 continue;
             }
             entries.push(metadata_to_entry(&normalized, entry.metadata()));
         }
+
+        // Returned children prove `path` is a directory, so the stat round trip is only
+        // needed to tell an empty directory apart from a file or a missing path.
+        if entries.is_empty() && !saw_directory_itself {
+            let target_meta = self.stat_raw(path).await?;
+            if target_meta.kind != EntryKind::Directory {
+                return Err(VfsError::NotADirectory(path.to_string()));
+            }
+        }
+
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
     }
@@ -223,6 +231,14 @@ impl StorageDriver for OpenDalDriver {
     }
 
     async fn delete(&self, path: &VfsPath) -> VfsResult<()> {
+        self.delete_entry(path).await.map(|_| ())
+    }
+}
+
+impl OpenDalDriver {
+    /// Deletes `path` and reports the kind of the removed entry so callers can drop cached
+    /// descendants when a directory was removed recursively.
+    pub(crate) async fn delete_entry(&self, path: &VfsPath) -> VfsResult<EntryKind> {
         if !self.capabilities.supports_write {
             return Err(VfsError::PermissionDenied(path.to_string()));
         }
@@ -241,7 +257,7 @@ impl StorageDriver for OpenDalDriver {
             let rel = to_rel_file(path);
             self.op.delete(&rel).await.map_err(map_opendal_err)?;
         }
-        Ok(())
+        Ok(meta.kind)
     }
 }
 
@@ -292,5 +308,218 @@ pub(crate) fn map_opendal_err(err: opendal::Error) -> VfsError {
         ErrorKind::Unsupported => VfsError::Unsupported(msg),
         ErrorKind::ConfigInvalid => VfsError::InvalidPath(msg),
         _ => VfsError::Backend(msg),
+    }
+}
+
+#[cfg(all(test, feature = "s3"))]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use axum::body::Body;
+    use axum::extract::{Query, Request, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::{any, get};
+    use axum::Router;
+    use http::{header, HeaderValue, Response};
+    use opendal::raw::HttpClient;
+    use opendal::services::S3;
+    use opendal::Operator;
+
+    use super::*;
+
+    /// Forwards every request untouched while recording `METHOD path?query`.
+    #[derive(Clone)]
+    struct RecordingFetcher {
+        inner: reqwest::Client,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl opendal::raw::HttpFetch for RecordingFetcher {
+        async fn fetch(
+            &self,
+            req: http::Request<opendal::Buffer>,
+        ) -> opendal::Result<http::Response<opendal::raw::HttpBody>> {
+            let method = req.method().clone();
+            let target = req
+                .uri()
+                .path_and_query()
+                .map(|value| value.as_str().to_string())
+                .unwrap_or_default();
+            self.log.lock().unwrap().push(format!("{method} {target}"));
+            self.inner.fetch(req).await
+        }
+    }
+
+    #[derive(Default, Clone)]
+    struct MockBucket {
+        keys: Arc<Mutex<Vec<(String, u64)>>>,
+    }
+
+    async fn list_objects(
+        State(bucket): State<MockBucket>,
+        Query(q): Query<HashMap<String, String>>,
+    ) -> impl IntoResponse {
+        let prefix = q.get("prefix").cloned().unwrap_or_default();
+        let delimiter = q.contains_key("delimiter");
+        let keys = bucket.keys.lock().unwrap().clone();
+
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>bucket</Name><IsTruncated>false</IsTruncated>"#,
+        );
+        let mut prefixes: Vec<String> = Vec::new();
+        for (key, size) in keys {
+            let Some(rest) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if delimiter && rest.contains('/') {
+                let head = format!("{prefix}{}/", rest.split('/').next().unwrap_or_default());
+                if !prefixes.contains(&head) {
+                    prefixes.push(head);
+                }
+                continue;
+            }
+            xml.push_str(&format!(
+                "<Contents><Key>{key}</Key><Size>{size}</Size><ETag>&quot;etag&quot;</ETag>\
+                 <LastModified>2023-11-14T22:10:00.000Z</LastModified></Contents>"
+            ));
+        }
+        for item in prefixes {
+            xml.push_str(&format!(
+                "<CommonPrefixes><Prefix>{item}</Prefix></CommonPrefixes>"
+            ));
+        }
+        xml.push_str("</ListBucketResult>");
+        ([(header::CONTENT_TYPE, "application/xml")], xml)
+    }
+
+    async fn head_object(State(bucket): State<MockBucket>, request: Request) -> impl IntoResponse {
+        let key = request.uri().path().trim_start_matches("/bucket/");
+        let found = bucket
+            .keys
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, size)| *size);
+        match found {
+            Some(size) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, size)
+                .header(header::ETAG, HeaderValue::from_static("\"etag\""))
+                .header(
+                    header::LAST_MODIFIED,
+                    HeaderValue::from_static("Tue, 14 Nov 2023 22:10:00 GMT"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    async fn mock_s3_driver(keys: &[(&str, u64)]) -> (OpenDalDriver, Arc<Mutex<Vec<String>>>) {
+        let bucket = MockBucket {
+            keys: Arc::new(Mutex::new(
+                keys.iter().map(|(k, s)| ((*k).to_string(), *s)).collect(),
+            )),
+        };
+        let app = Router::new()
+            .route("/bucket", get(list_objects))
+            .route("/bucket/{*key}", any(head_object))
+            .with_state(bucket);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let endpoint = format!("http://{addr}");
+        let builder = S3::default()
+            .endpoint(&endpoint)
+            .bucket("bucket")
+            .region("auto")
+            .access_key_id("test-ak")
+            .secret_access_key("test-sk");
+        let op = Operator::new(builder)
+            .map_err(map_opendal_err)
+            .unwrap()
+            .finish();
+        op.update_http_client(|_| {
+            HttpClient::with(RecordingFetcher {
+                inner: reqwest::Client::new(),
+                log: Arc::clone(&log),
+            })
+        });
+        (
+            OpenDalDriver::new(
+                "s3-test",
+                DriverKind::S3,
+                op,
+                DriverCapabilities {
+                    supports_direct_link: false,
+                    supports_write: true,
+                    supports_range_read: true,
+                    case_insensitive: false,
+                },
+            ),
+            log,
+        )
+    }
+
+    fn names(entries: &[EntryMeta]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.name.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn s3_directory_listing_costs_a_single_list_request() {
+        let (driver, log) = mock_s3_driver(&[
+            ("docs/a.txt", 11),
+            ("docs/b/c.txt", 22),
+            ("photos/p.jpg", 33),
+        ])
+        .await;
+
+        // Marker-less prefixes are directories: one LIST, no HEAD probes.
+        let docs = VfsPath::parse("/docs").unwrap();
+        let entries = driver.list(&docs).await.unwrap();
+        assert_eq!(names(&entries), vec!["a.txt", "b"]);
+        assert_eq!(
+            log.lock().unwrap().len(),
+            1,
+            "no HEAD probes for a non-empty prefix"
+        );
+        assert!(log.lock().unwrap()[0].starts_with("GET /bucket?"));
+
+        log.lock().unwrap().clear();
+        let nested = driver
+            .list(&VfsPath::parse("/docs/b").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(names(&nested), vec!["c.txt"]);
+        assert_eq!(log.lock().unwrap().len(), 1);
+
+        log.lock().unwrap().clear();
+        let root = driver.list(&VfsPath::root()).await.unwrap();
+        assert_eq!(names(&root), vec!["docs", "photos"]);
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn s3_listing_keeps_error_semantics_for_files_and_missing_paths() {
+        let (driver, _log) = mock_s3_driver(&[("docs/a.txt", 11), ("docs/b/c.txt", 22)]).await;
+
+        let error = driver
+            .list(&VfsPath::parse("/docs/a.txt").unwrap())
+            .await
+            .expect_err("listing a file must fail");
+        assert!(matches!(error, VfsError::NotADirectory(_)));
+
+        let error = driver
+            .list(&VfsPath::parse("/missing").unwrap())
+            .await
+            .expect_err("listing a missing path must fail");
+        assert!(matches!(error, VfsError::NotFound(_)));
     }
 }

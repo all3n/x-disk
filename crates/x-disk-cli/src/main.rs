@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{header, StatusCode as AxumStatusCode, Uri};
+use axum::http::{header, Extensions, HeaderMap, StatusCode as AxumStatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use clap::{Args, Parser, Subcommand};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
+use tower_http::compression::predicate::{Predicate, SizeAbove};
+use tower_http::compression::CompressionLayer;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use x_disk_api::{
@@ -461,15 +463,22 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         allow_direct_link: args.enable_direct_link,
     };
 
-    let mut app = Router::new()
-        .merge(api_router(api_state))
-        .nest_service("/dav", webdav_router(vfs, webdav_cfg));
-
     let resolved_web_dir = resolve_web_dir(args.web_dir.as_deref())?;
+    let mut console = Router::new().merge(api_router(api_state));
     if let Some(web_root) = &resolved_web_dir {
         let web_state = Arc::new(web_root.clone());
-        app = app.fallback(move |uri: Uri| serve_web_static(State(Arc::clone(&web_state)), uri));
+        console =
+            console.fallback(move |uri: Uri| serve_web_static(State(Arc::clone(&web_state)), uri));
     }
+
+    // Control-plane JSON and console assets are gzipped, while WebDAV only gzips its protocol
+    // metadata so file payloads keep flowing byte-exact.
+    let app = Router::new()
+        .merge(console.layer(compression_layer()))
+        .nest_service(
+            "/dav",
+            webdav_router(vfs, webdav_cfg).layer(webdav_compression_layer()),
+        );
 
     let listener = tokio::net::TcpListener::bind(&args.bind)
         .await
@@ -488,6 +497,89 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     axum::serve(listener, app)
         .await
         .map_err(|e| format!("server exited with error: {e}"))
+}
+
+/// Gzip framing costs roughly 26 bytes, so smaller bodies rarely shrink and often grow; they are
+/// sent as-is, which also spares the CPU on chatty small calls such as `fs/stat`.
+const MIN_COMPRESSIBLE_BYTES: u16 = 1024;
+
+/// Gzip for textual payloads (API JSON, console assets) when the client advertises support.
+/// Binary media, byte-range responses and the SSE metrics stream are left untouched.
+fn compression_layer() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().compress_when(console_predicate())
+}
+
+fn console_predicate() -> impl Predicate {
+    is_compressible.and(SizeAbove::new(MIN_COMPRESSIBLE_BYTES))
+}
+
+/// WebDAV gzips protocol metadata only. File payloads can share the console's content types (a
+/// `.json` or `.html` file answers `application/json` / `text/html` alike), so the discriminator
+/// is the status: `207 Multi-Status` bodies are directory listings, never file content. Leaving
+/// files raw keeps downloads from being throttled to gzip throughput on fast links.
+fn webdav_compression_layer() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().compress_when(webdav_predicate())
+}
+
+fn webdav_predicate() -> impl Predicate {
+    is_webdav_metadata.and(SizeAbove::new(MIN_COMPRESSIBLE_BYTES))
+}
+
+fn is_webdav_metadata(
+    status: AxumStatusCode,
+    _version: Version,
+    _headers: &HeaderMap,
+    _extensions: &Extensions,
+) -> bool {
+    status == AxumStatusCode::MULTI_STATUS
+}
+
+fn is_compressible(
+    status: AxumStatusCode,
+    _version: Version,
+    headers: &HeaderMap,
+    _extensions: &Extensions,
+) -> bool {
+    // Bodies that carry none, or implement byte-range semantics, must stay byte-exact.
+    if matches!(
+        status,
+        AxumStatusCode::PARTIAL_CONTENT | AxumStatusCode::NO_CONTENT | AxumStatusCode::NOT_MODIFIED
+    ) || headers.contains_key(header::CONTENT_RANGE)
+    {
+        return false;
+    }
+
+    let Some(content_type) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    // Compressing an event stream buffers frames until the buffer fills, stalling live metrics.
+    if essence == "text/event-stream" {
+        return false;
+    }
+    essence.starts_with("text/")
+        || essence.starts_with("font/")
+        || essence.ends_with("+json")
+        || essence.ends_with("+xml")
+        || matches!(
+            essence.as_str(),
+            "application/json"
+                | "application/javascript"
+                | "application/xml"
+                | "application/wasm"
+                | "application/x-yaml"
+                | "application/yaml"
+                | "application/manifest+json"
+                | "image/svg+xml"
+        )
 }
 
 fn resolve_web_dir(explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
@@ -1114,4 +1206,129 @@ fn run_mount(target: &str) -> Result<(), String> {
         "You can run the zero-dependency WebDAV and Control-Plane gateway today via: x-disk serve"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+
+    const LARGE: &[u8] = &[b' '; 4096];
+
+    fn response(status: AxumStatusCode, headers: &[(&'static str, &str)], body: Bytes) -> Response {
+        let mut response = Response::builder()
+            .status(status)
+            .body(Body::from(body))
+            .expect("valid response");
+        for (name, value) in headers {
+            response
+                .headers_mut()
+                .insert(*name, value.parse().expect("valid header value"));
+        }
+        response
+    }
+
+    fn compressible_with(status: AxumStatusCode, content_type: Option<&str>) -> bool {
+        let headers: Vec<_> = content_type
+            .map(|content_type| ("content-type", content_type))
+            .into_iter()
+            .collect();
+        console_predicate().should_compress(&response(status, &headers, Bytes::from_static(LARGE)))
+    }
+
+    #[test]
+    fn textual_payloads_are_compressed() {
+        for content_type in [
+            "application/json",
+            "application/xml; charset=utf-8",
+            "text/javascript",
+            "text/css",
+            "text/html; charset=utf-8",
+            "application/wasm",
+            "image/svg+xml",
+            "application/problem+json",
+        ] {
+            assert!(
+                compressible_with(AxumStatusCode::OK, Some(content_type)),
+                "{content_type} must be compressed"
+            );
+        }
+    }
+
+    #[test]
+    fn binary_media_event_streams_and_byte_ranges_are_untouched() {
+        for content_type in [
+            "text/event-stream",
+            "video/mp4",
+            "image/jpeg",
+            "application/octet-stream",
+            "application/pdf",
+        ] {
+            assert!(
+                !compressible_with(AxumStatusCode::OK, Some(content_type)),
+                "{content_type} must not be compressed"
+            );
+        }
+        assert!(!compressible_with(AxumStatusCode::OK, None));
+
+        let ranged = response(
+            AxumStatusCode::PARTIAL_CONTENT,
+            &[
+                ("content-type", "text/plain"),
+                ("content-range", "bytes 0-4/10"),
+            ],
+            Bytes::from_static(LARGE),
+        );
+        assert!(!console_predicate().should_compress(&ranged));
+    }
+
+    #[test]
+    fn small_bodies_are_sent_as_is() {
+        let mut body = vec![b'x'; MIN_COMPRESSIBLE_BYTES as usize - 1];
+        let below = response(
+            AxumStatusCode::OK,
+            &[("content-type", "application/json")],
+            Bytes::from(body.clone()),
+        );
+        assert!(!console_predicate().should_compress(&below));
+
+        body.push(b'x');
+        let at_threshold = response(
+            AxumStatusCode::OK,
+            &[("content-type", "application/json")],
+            Bytes::from(body),
+        );
+        assert!(console_predicate().should_compress(&at_threshold));
+    }
+
+    #[test]
+    fn webdav_compresses_listings_but_never_file_payloads() {
+        let xml = [("content-type", "application/xml; charset=utf-8")];
+        let listing = response(
+            AxumStatusCode::MULTI_STATUS,
+            &xml,
+            Bytes::from_static(LARGE),
+        );
+        assert!(webdav_predicate().should_compress(&listing));
+
+        // Files share the console's content types, so only the status tells them apart.
+        for content_type in ["application/json", "text/html", "text/plain"] {
+            let file = response(
+                AxumStatusCode::OK,
+                &[("content-type", content_type)],
+                Bytes::from_static(LARGE),
+            );
+            assert!(
+                !webdav_predicate().should_compress(&file),
+                "a {content_type} file payload must stay byte-exact"
+            );
+        }
+
+        let tiny_listing = response(
+            AxumStatusCode::MULTI_STATUS,
+            &xml,
+            Bytes::from_static(b"<D:multistatus/>"),
+        );
+        assert!(!webdav_predicate().should_compress(&tiny_listing));
+    }
 }

@@ -62,3 +62,16 @@
 - **动态挂载/卸载与持久化**：控制面支持运行时 `POST /api/v1/mounts` 与 `DELETE /api/v1/mounts?path=...` 动态挂载或卸载驱动实例，并持久化到服务端配置的数据库（支持 **SQLite** 默认本地库、**PostgreSQL** 与 **MySQL**）。挂载表变更后立即清空元数据缓存，且挂载路径冲突必须返回 `VfsError::AlreadyExists`（HTTP `409`）。
 - **服务端统一凭据管理与静态加密**：控制面提供 `/api/v1/secrets`（`GET` / `PUT` / `DELETE`）管理命名凭据，支持在驱动配置中通过 `secret://<key>` 引用服务端凭据；所有敏感凭据与持久化挂载配置在写入 SQLite / PostgreSQL / MySQL 前，必须使用 `XChaCha20Poly1305` 配合独立随机 24 字节 `XNonce` 加密后落盘，严禁明文写入磁盘或在日志/API 响应中回显。
 - **控制面鉴权**：当服务端配置 `--api-token` / `X_DISK_API_TOKEN` 时，凭据管理与动态挂载变更接口必须校验 `Authorization: Bearer <token>`，未授权返回 `401 Unauthorized`。
+
+## 8. 元数据缓存与刷新语义 (Metadata Caching & Refresh)
+
+`VfsService` 在驱动之上维护 `stat` 与 `list` 两级 TTL 元数据缓存，所有协议入口（控制面 API、WebDAV、后续 FUSE / SMB3）共享同一份缓存：
+
+- **新鲜窗口**：`stat` 与 `list` 共用 5 分钟 TTL（与 rclone 默认 `dir-cache-ttl` 对齐）。窗口内的重复访问（如浏览器前进/后退、WebDAV 客户端重复 `PROPFIND`）不得穿透到云端。
+- **并发合并 (Single-Flight)**：同一虚拟路径上的并发冷请求必须合并为**一次**驱动调用；不同路径之间不得相互阻塞。
+- **父目录列表回填**：对已缓存目录的直接子项执行 `stat` 时，直接复用该列表中的元数据（并继承列表的获取时间），不得额外触发驱动 `stat`。
+- **失效与一致性**：
+  - `write` / `mkdir` / `delete` 以及挂载表变更后，受影响条目（自身、父目录列表；目录删除时还包括其全部后代缓存）必须立即失效。
+  - 任何在失效/变更之前发起、却在之后才返回的驱动请求，其结果**不得**写回缓存（epoch 守卫），避免把过期列表重新缓存。
+- **强制刷新**：`GET /api/v1/fs/list?path=...&refresh=true` 与 `GET /api/v1/fs/stat?...&refresh=true` 必须绕过 VFS 缓存重新向后端校验；`list` 的刷新同时失效该目录整棵子树缓存。即便此刻已有同路径的普通请求在途，强制刷新也必须发起新的驱动调用，不得复用在途结果。
+- **驱动缓存钩子**：强制刷新会调用驱动的 `StorageDriver::invalidate_cache()`（默认空实现），持有内部身份/元数据缓存（如网盘 `FileID ↔ Path` 映射）的驱动必须实现该钩子，保证刷新可以穿透到底层缓存。
