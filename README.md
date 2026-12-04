@@ -101,8 +101,11 @@ cp .env.example .env
 ./manager mounts list
 ./manager drivers
 
-# 契约导出与全量质量门禁（fmt + clippy -D warnings + test + 依赖红线检查）
+# 契约导出、前端控制台与全量质量门禁（fmt + clippy -D warnings + test + deps-check + web-check）
 ./manager spec
+./manager web-install   # 安装 web/ 依赖 (React + Ant Design + AntV G2/S2)
+./manager web-build     # 构建前端静态资源到 web/dist（x-disk serve 自动托管）
+./manager web-dev       # 启动 Vite 热更新开发服务器
 ./manager check
 ./manager clean
 ```

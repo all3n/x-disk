@@ -1,16 +1,29 @@
 use std::sync::Arc;
 
+use opendal::raw::HttpClient;
 use opendal::services::S3;
 use opendal::Operator;
 use x_disk_core::StorageDriver;
-use x_disk_spec::{DriverCapabilities, DriverKind, S3DriverConfig, VfsError, VfsResult};
+use x_disk_spec::{
+    DriverCapabilities, DriverKind, ProxyProfile, S3DriverConfig, VfsError, VfsResult,
+};
 
 use crate::opendal_adapter::{map_opendal_err, OpenDalDriver};
+use crate::proxy::build_http_client;
 
 /// Builds a Cloudflare R2 / S3-compatible storage driver backed by Apache OpenDAL.
 pub fn build_s3_driver(
     id: impl Into<String>,
     cfg: &S3DriverConfig,
+) -> VfsResult<Arc<dyn StorageDriver>> {
+    build_s3_driver_with_proxy(id, cfg, None)
+}
+
+/// Builds a Cloudflare R2 / S3-compatible storage driver with an optional outbound proxy.
+pub fn build_s3_driver_with_proxy(
+    id: impl Into<String>,
+    cfg: &S3DriverConfig,
+    proxy: Option<&ProxyProfile>,
 ) -> VfsResult<Arc<dyn StorageDriver>> {
     if cfg.endpoint.trim().is_empty() || cfg.bucket.trim().is_empty() {
         return Err(VfsError::InvalidPath(
@@ -33,6 +46,10 @@ pub fn build_s3_driver(
     }
 
     let op = Operator::new(builder).map_err(map_opendal_err)?.finish();
+    if proxy.is_some() {
+        let http = build_http_client(proxy)?;
+        op.update_http_client(|_| HttpClient::with(http));
+    }
     Ok(Arc::new(OpenDalDriver::new(
         id,
         DriverKind::S3,

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use moka::future::Cache;
+use opendal::raw::HttpClient;
 use opendal::services::Gdrive;
 use opendal::Operator;
 use reqwest::Client;
@@ -11,11 +12,12 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use x_disk_core::{StorageDriver, VfsPath};
 use x_disk_spec::{
-    DriverCapabilities, DriverKind, EntryMeta, GDriveDriverConfig, ReadRange, SecretString,
-    VfsError, VfsResult,
+    DriverCapabilities, DriverKind, EntryMeta, GDriveDriverConfig, ProxyProfile, ReadRange,
+    SecretString, VfsError, VfsResult,
 };
 
 use crate::opendal_adapter::{map_opendal_err, OpenDalDriver};
+use crate::proxy::build_http_client;
 
 const DEFAULT_GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
@@ -61,12 +63,21 @@ impl OAuthTokenManager {
 
     /// Creates a token manager targeting a custom OAuth 2.0 token endpoint (useful for tests).
     pub fn with_endpoint(cfg: &GDriveDriverConfig, token_endpoint: impl Into<String>) -> Self {
+        Self::with_endpoint_and_client(cfg, token_endpoint, Client::new())
+    }
+
+    /// Creates a token manager targeting `token_endpoint` using an explicit `reqwest::Client`.
+    pub fn with_endpoint_and_client(
+        cfg: &GDriveDriverConfig,
+        token_endpoint: impl Into<String>,
+        http: Client,
+    ) -> Self {
         Self {
             client_id: cfg.client_id.clone(),
             client_secret: cfg.client_secret.clone(),
             refresh_token: cfg.refresh_token.clone(),
             token_endpoint: token_endpoint.into(),
-            http: Client::new(),
+            http,
             cached: RwLock::new(None),
         }
     }
@@ -150,6 +161,7 @@ impl OAuthTokenManager {
 pub struct GDriveDriver {
     id: String,
     root_folder_id: Option<String>,
+    http: Client,
     token_manager: OAuthTokenManager,
     #[allow(dead_code)]
     path_id_cache: Cache<String, String>,
@@ -158,6 +170,15 @@ pub struct GDriveDriver {
 impl GDriveDriver {
     /// Creates a new `GDriveDriver` from validated configuration.
     pub fn new(id: impl Into<String>, cfg: &GDriveDriverConfig) -> VfsResult<Self> {
+        Self::new_with_proxy(id, cfg, None)
+    }
+
+    /// Creates a Google Drive driver with an optional HTTP/SOCKS5 outbound proxy.
+    pub fn new_with_proxy(
+        id: impl Into<String>,
+        cfg: &GDriveDriverConfig,
+        proxy: Option<&ProxyProfile>,
+    ) -> VfsResult<Self> {
         if cfg.client_id.trim().is_empty()
             || cfg.client_secret.expose_secret().trim().is_empty()
             || cfg.refresh_token.expose_secret().trim().is_empty()
@@ -168,10 +189,18 @@ impl GDriveDriver {
             ));
         }
 
+        let http = build_http_client(proxy)?;
+        let token_manager = OAuthTokenManager::with_endpoint_and_client(
+            cfg,
+            DEFAULT_GOOGLE_TOKEN_ENDPOINT,
+            http.clone(),
+        );
+
         Ok(Self {
             id: id.into(),
             root_folder_id: cfg.root_folder_id.clone(),
-            token_manager: OAuthTokenManager::from_config(cfg),
+            http,
+            token_manager,
             path_id_cache: Cache::builder()
                 .max_capacity(20_000)
                 .time_to_live(Duration::from_secs(120))
@@ -193,6 +222,7 @@ impl GDriveDriver {
             }
         }
         let op = Operator::new(builder).map_err(map_opendal_err)?.finish();
+        op.update_http_client(|_| HttpClient::with(self.http.clone()));
         Ok(OpenDalDriver::new(
             self.id.clone(),
             DriverKind::GDrive,
@@ -224,7 +254,16 @@ pub fn build_gdrive_driver(
     id: impl Into<String>,
     cfg: &GDriveDriverConfig,
 ) -> VfsResult<Arc<dyn StorageDriver>> {
-    Ok(Arc::new(GDriveDriver::new(id, cfg)?))
+    build_gdrive_driver_with_proxy(id, cfg, None)
+}
+
+/// Instantiates a [`GDriveDriver`] configured with an optional outbound proxy.
+pub fn build_gdrive_driver_with_proxy(
+    id: impl Into<String>,
+    cfg: &GDriveDriverConfig,
+    proxy: Option<&ProxyProfile>,
+) -> VfsResult<Arc<dyn StorageDriver>> {
+    Ok(Arc::new(GDriveDriver::new_with_proxy(id, cfg, proxy)?))
 }
 
 #[async_trait]

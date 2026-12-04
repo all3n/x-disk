@@ -15,10 +15,15 @@ const LIST_CACHE_CAPACITY: u64 = 2_000;
 const STAT_CACHE_TTL: Duration = Duration::from_secs(30);
 const LIST_CACHE_TTL: Duration = Duration::from_secs(15);
 
+struct MountEntry {
+    driver: Arc<dyn StorageDriver>,
+    proxy_id: Option<String>,
+}
+
 /// Path-first virtual filesystem router with mount table, OS metadata noise interception,
 /// and TTL metadata caching.
 pub struct VfsService {
-    mounts: RwLock<BTreeMap<String, Arc<dyn StorageDriver>>>,
+    mounts: RwLock<BTreeMap<String, MountEntry>>,
     stat_cache: Cache<String, EntryMeta>,
     list_cache: Cache<String, Vec<EntryMeta>>,
 }
@@ -47,6 +52,16 @@ impl VfsService {
 
     /// Mounts `driver` at canonical `mount_path`. Rejects duplicate mount points.
     pub fn mount(&self, mount_path: VfsPath, driver: Arc<dyn StorageDriver>) -> VfsResult<()> {
+        self.mount_with_proxy(mount_path, driver, None)
+    }
+
+    /// Mounts `driver` at canonical `mount_path` with an optional bound `proxy_id`.
+    pub fn mount_with_proxy(
+        &self,
+        mount_path: VfsPath,
+        driver: Arc<dyn StorageDriver>,
+        proxy_id: Option<String>,
+    ) -> VfsResult<()> {
         let mut guard = self
             .mounts
             .write()
@@ -55,7 +70,29 @@ impl VfsService {
         if guard.contains_key(&key) {
             return Err(VfsError::AlreadyExists(key));
         }
-        guard.insert(key, driver);
+        guard.insert(key, MountEntry { driver, proxy_id });
+        drop(guard);
+
+        self.stat_cache.invalidate_all();
+        self.list_cache.invalidate_all();
+        Ok(())
+    }
+
+    /// Atomically replaces (or inserts) the driver and proxy binding at canonical `mount_path`.
+    pub fn remount_with_proxy(
+        &self,
+        mount_path: VfsPath,
+        driver: Arc<dyn StorageDriver>,
+        proxy_id: Option<String>,
+    ) -> VfsResult<()> {
+        let mut guard = self
+            .mounts
+            .write()
+            .map_err(|_| VfsError::Internal("mount table lock poisoned".to_string()))?;
+        guard.insert(
+            mount_path.as_str().to_string(),
+            MountEntry { driver, proxy_id },
+        );
         drop(guard);
 
         self.stat_cache.invalidate_all();
@@ -87,11 +124,12 @@ impl VfsService {
         };
         guard
             .iter()
-            .map(|(mount_path, driver)| MountInfo {
+            .map(|(mount_path, entry)| MountInfo {
                 mount_path: mount_path.clone(),
-                driver_kind: driver.driver_kind(),
-                driver_id: driver.driver_id().to_string(),
-                capabilities: driver.capabilities(),
+                driver_kind: entry.driver.driver_kind(),
+                driver_id: entry.driver.driver_id().to_string(),
+                proxy_id: entry.proxy_id.clone(),
+                capabilities: entry.driver.capabilities(),
             })
             .collect()
     }
@@ -271,7 +309,7 @@ impl VfsService {
             .map_err(|_| VfsError::Internal("mount table lock poisoned".to_string()))?;
 
         let mut best: Option<(VfsPath, VfsPath, Arc<dyn StorageDriver>)> = None;
-        for (mount_str, driver) in guard.iter() {
+        for (mount_str, entry) in guard.iter() {
             let mount_prefix = VfsPath::parse(mount_str)?;
             if let Some(rel) = path.strip_prefix(&mount_prefix) {
                 let replace = match &best {
@@ -279,7 +317,7 @@ impl VfsService {
                     Some((prev, _, _)) => mount_prefix.as_str().len() > prev.as_str().len(),
                 };
                 if replace {
-                    best = Some((mount_prefix, rel, Arc::clone(driver)));
+                    best = Some((mount_prefix, rel, Arc::clone(&entry.driver)));
                 }
             }
         }

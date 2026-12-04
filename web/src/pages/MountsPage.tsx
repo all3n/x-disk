@@ -1,0 +1,554 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  BookOutlined,
+  DeleteOutlined,
+  EditOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+} from "@ant-design/icons";
+import {
+  Alert,
+  Button,
+  Card,
+  Collapse,
+  Form,
+  Input,
+  Modal,
+  Popconfirm,
+  Select,
+  Space,
+  Table,
+  Tag,
+  Typography,
+  message,
+} from "antd";
+import {
+  ApiClientError,
+  createMount,
+  deleteMount,
+  fetchDriverSchemas,
+  fetchMountConfig,
+  fetchProxies,
+  fetchSecrets,
+  updateMount,
+} from "../api/client";
+import type {
+  DriverCapabilities,
+  DriverKind,
+  DriverSchemaDescriptor,
+  DriverSetupGuide,
+  MountInfo,
+  ProxySummary,
+  SecretSummary,
+} from "../api/types";
+import { CredentialImportBox } from "../components/CredentialImportBox";
+import { SchemaDriverForm } from "../components/SchemaDriverForm";
+
+interface MountsPageProps {
+  mounts: MountInfo[];
+  onRefreshMounts: () => Promise<void>;
+}
+
+interface MountFormValues {
+  mount_path: string;
+  driver_id?: string;
+  proxy_id?: string;
+  kind: DriverKind;
+  config?: Record<string, unknown>;
+}
+
+function CapabilityTags({ caps }: { caps: DriverCapabilities }) {
+  return (
+    <Space wrap size={4}>
+      {caps.supports_write && <Tag color="green">可写</Tag>}
+      {caps.supports_range_read && <Tag color="cyan">Range 读</Tag>}
+      {caps.supports_direct_link && <Tag color="purple">302 直链</Tag>}
+      {caps.case_insensitive && <Tag color="orange">忽略大小写</Tag>}
+    </Space>
+  );
+}
+
+function SetupGuidePanel({ guide }: { guide: DriverSetupGuide }) {
+  return (
+    <Space direction="vertical" size={8} style={{ inlineSize: "100%" }}>
+      <Typography.Text>{guide.summary}</Typography.Text>
+      <ol style={{ margin: 0, paddingInlineStart: 20 }}>
+        {guide.steps.map((step, idx) => (
+          <li key={idx} style={{ marginBlockEnd: 4 }}>
+            <Typography.Text>{step}</Typography.Text>
+          </li>
+        ))}
+      </ol>
+      {guide.doc_url && (
+        <Typography.Link
+          href={guide.doc_url}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          查看官方参考文档
+        </Typography.Link>
+      )}
+      {guide.warning && (
+        <Alert type="warning" showIcon message={guide.warning} />
+      )}
+    </Space>
+  );
+}
+
+export function MountsPage({ mounts, onRefreshMounts }: MountsPageProps) {
+  const [schemas, setSchemas] = useState<DriverSchemaDescriptor[]>([]);
+  const [secrets, setSecrets] = useState<SecretSummary[]>([]);
+  const [proxies, setProxies] = useState<ProxySummary[]>([]);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingMountPath, setEditingMountPath] = useState<string | null>(null);
+  const [preservedSecretFields, setPreservedSecretFields] = useState<string[]>([]);
+  const [loadingEditPath, setLoadingEditPath] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [schemaError, setSchemaError] = useState<string | null>(null);
+  const [selectedKind, setSelectedKind] = useState<DriverKind>("s3");
+  const [form] = Form.useForm<MountFormValues>();
+
+  const loadSchemas = useCallback(async () => {
+    setSchemaError(null);
+    try {
+      const res = await fetchDriverSchemas();
+      setSchemas(res.drivers);
+      if (res.drivers.length > 0) {
+        const preferred =
+          res.drivers.find((d) => d.kind === "s3")?.kind ?? res.drivers[0].kind;
+        setSelectedKind(preferred);
+      }
+    } catch (err) {
+      setSchemaError(err instanceof Error ? err.message : "加载驱动 Schema 失败");
+    }
+  }, []);
+
+  const loadSecretsForPicker = useCallback(async () => {
+    try {
+      const res = await fetchSecrets();
+      setSecrets(res.secrets);
+    } catch {
+      // Secret store may be disabled or unauthenticated; picker simply stays empty.
+      setSecrets([]);
+    }
+  }, []);
+
+  const loadProxiesForPicker = useCallback(async () => {
+    try {
+      const res = await fetchProxies();
+      setProxies(res.proxies);
+    } catch {
+      setProxies([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSchemas();
+  }, [loadSchemas]);
+
+  const activeSchema = useMemo(
+    () => schemas.find((d) => d.kind === selectedKind) ?? null,
+    [schemas, selectedKind]
+  );
+
+  const reusableMount = useMemo(
+    () =>
+      editingMountPath
+        ? null
+        : (mounts.find((m) => m.driver_kind === selectedKind) ?? null),
+    [editingMountPath, mounts, selectedKind]
+  );
+
+  const openCreateModal = (kindOverride?: DriverKind) => {
+    const targetKind = kindOverride ?? selectedKind;
+    setEditingMountPath(null);
+    setPreservedSecretFields([]);
+    setSelectedKind(targetKind);
+    form.resetFields();
+    form.setFieldsValue({
+      kind: targetKind,
+      mount_path: kindOverride ? `/${kindOverride}` : "/cloud",
+      config: {},
+    });
+    void loadSecretsForPicker();
+    void loadProxiesForPicker();
+    setModalOpen(true);
+  };
+
+  const openEditModal = async (mountPath: string) => {
+    setLoadingEditPath(mountPath);
+    try {
+      const snapshot = await fetchMountConfig(mountPath);
+      const { kind: _ignoredKind, ...restConfig } = snapshot.config;
+      const prefillConfig: Record<string, string | number | boolean | undefined> = {};
+      for (const [k, v] of Object.entries(restConfig)) {
+        if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+          prefillConfig[k] = v;
+        }
+      }
+      setEditingMountPath(snapshot.mount_path);
+      setSelectedKind(snapshot.driver_kind);
+      setPreservedSecretFields(snapshot.redacted_secret_fields);
+      form.resetFields();
+      form.setFieldsValue({
+        mount_path: snapshot.mount_path,
+        driver_id: snapshot.driver_id,
+        kind: snapshot.driver_kind,
+        proxy_id: snapshot.proxy_id ?? undefined,
+        config: prefillConfig,
+      });
+      void loadSecretsForPicker();
+      void loadProxiesForPicker();
+      setModalOpen(true);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        message.error("控制面未登录（HTTP 401）：请先点击右上角「登录控制面」");
+      } else {
+        const msg = err instanceof ApiClientError ? err.message : String(err);
+        message.error(`加载已有配置失败: ${msg}`);
+      }
+    } finally {
+      setLoadingEditPath(null);
+    }
+  };
+
+  const handleKindChange = (kind: DriverKind) => {
+    setSelectedKind(kind);
+    setPreservedSecretFields([]);
+    form.setFieldValue("config", {});
+    const nextSchema = schemas.find((d) => d.kind === kind);
+    if (!nextSchema?.supports_proxy) {
+      form.setFieldValue("proxy_id", undefined);
+    }
+  };
+
+  const handleSubmit = async () => {
+    try {
+      const values = await form.validateFields();
+      setSubmitting(true);
+      const configPayload: Record<string, unknown> & { kind: DriverKind } = {
+        ...(values.config ?? {}),
+        kind: values.kind,
+      };
+      if (editingMountPath) {
+        for (const secretField of preservedSecretFields) {
+          if (configPayload[secretField] === undefined || configPayload[secretField] === null) {
+            configPayload[secretField] = "";
+          }
+        }
+      }
+      const payload = {
+        mount_path: values.mount_path.trim(),
+        driver_id: values.driver_id?.trim() ? values.driver_id.trim() : null,
+        proxy_id: values.proxy_id?.trim() ? values.proxy_id.trim() : null,
+        config: configPayload,
+      };
+
+      if (editingMountPath) {
+        await updateMount(payload);
+        message.success(`已更新并热重载挂载 ${values.mount_path}`);
+      } else {
+        await createMount(payload);
+        message.success(`已挂载 ${values.mount_path}`);
+      }
+      setModalOpen(false);
+      await onRefreshMounts();
+    } catch (err) {
+      if (err && typeof err === "object" && "errorFields" in err) {
+        return;
+      }
+      const msg = err instanceof ApiClientError ? err.message : String(err);
+      message.error(msg);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleUnmount = async (mountPath: string) => {
+    try {
+      await deleteMount(mountPath);
+      message.success(`已卸载 ${mountPath}`);
+      await onRefreshMounts();
+    } catch (err) {
+      message.error(err instanceof ApiClientError ? err.message : "卸载失败");
+    }
+  };
+
+  return (
+    <section aria-label="存储挂载管理">
+      <Card
+        title="挂载源路由表 (Mount Router)"
+        style={{ marginBlockEnd: 20 }}
+        extra={
+          <Space>
+            <Button icon={<ReloadOutlined />} onClick={() => void onRefreshMounts()}>
+              刷新
+            </Button>
+            <Button
+              type="primary"
+              icon={<PlusOutlined />}
+              onClick={() => openCreateModal()}
+              disabled={schemas.length === 0}
+            >
+              新增挂载
+            </Button>
+          </Space>
+        }
+      >
+        {schemaError && (
+          <Alert
+            type="error"
+            showIcon
+            message={schemaError}
+            style={{ marginBlockEnd: 16 }}
+          />
+        )}
+
+        <Table<MountInfo>
+          rowKey="mount_path"
+          dataSource={mounts}
+          pagination={false}
+          columns={[
+            {
+              title: "挂载路径",
+              dataIndex: "mount_path",
+              render: (p: string) => (
+                <Typography.Text className="xd-mono">{p}</Typography.Text>
+              ),
+            },
+            {
+              title: "驱动类型",
+              dataIndex: "driver_kind",
+              width: 120,
+              render: (k: DriverKind) => <Tag color="blue">{k}</Tag>,
+            },
+            {
+              title: "驱动实例 ID",
+              dataIndex: "driver_id",
+              render: (id: string) => (
+                <Typography.Text className="xd-mono">{id}</Typography.Text>
+              ),
+            },
+            {
+              title: "网络代理",
+              dataIndex: "proxy_id",
+              width: 140,
+              render: (proxyId?: string | null) =>
+                proxyId ? (
+                  <Tag color="purple" className="xd-mono">
+                    {proxyId}
+                  </Tag>
+                ) : (
+                  <Tag>直连</Tag>
+                ),
+            },
+            {
+              title: "能力矩阵",
+              dataIndex: "capabilities",
+              render: (caps: MountInfo["capabilities"]) => (
+                <CapabilityTags caps={caps} />
+              ),
+            },
+            {
+              title: "操作",
+              key: "actions",
+              width: 195,
+              render: (_, record) => (
+                <Space size="small">
+                  <Button
+                    size="small"
+                    icon={<EditOutlined />}
+                    loading={loadingEditPath === record.mount_path}
+                    onClick={() => void openEditModal(record.mount_path)}
+                  >
+                    编辑配置
+                  </Button>
+                  <Popconfirm
+                    title={`确认卸载 ${record.mount_path}？（将同步从服务端持久化配置移除）`}
+                    onConfirm={() => void handleUnmount(record.mount_path)}
+                  >
+                    <Button size="small" danger icon={<DeleteOutlined />}>
+                      卸载
+                    </Button>
+                  </Popconfirm>
+                </Space>
+              ),
+            },
+          ]}
+        />
+      </Card>
+
+      {schemas.length > 0 && (
+        <Card
+          title={
+            <Space>
+              <BookOutlined style={{ color: "#0F766E" }} />
+              <span>驱动接入指引与参数说明</span>
+            </Space>
+          }
+        >
+          <Typography.Paragraph type="secondary" style={{ marginBlockEnd: 12 }}>
+            所有接入步骤均由后端契约（<code className="xd-mono">GET /api/v1/drivers/schemas</code>
+            ）实时下发，涵盖百度网盘、夸克网盘、Cloudflare R2/S3、Google Drive 与本地目录。
+          </Typography.Paragraph>
+          <Collapse
+            items={schemas.map((schema) => ({
+              key: schema.kind,
+              label: (
+                <Space wrap>
+                  <Typography.Text strong>{schema.display_name}</Typography.Text>
+                  <Tag color="blue">{schema.kind}</Tag>
+                  <CapabilityTags caps={schema.capabilities} />
+                </Space>
+              ),
+              extra: (
+                <Button
+                  size="small"
+                  type="link"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openCreateModal(schema.kind);
+                  }}
+                >
+                  使用此驱动挂载
+                </Button>
+              ),
+              children: schema.setup_guide ? (
+                <SetupGuidePanel guide={schema.setup_guide} />
+              ) : (
+                <Typography.Text type="secondary">
+                  {schema.description}
+                </Typography.Text>
+              ),
+            }))}
+          />
+        </Card>
+      )}
+
+      <Modal
+        title={
+          editingMountPath
+            ? `重新配置挂载: ${editingMountPath} (自动填充已有配置)`
+            : "新增存储挂载 (Schema 动态表单)"
+        }
+        open={modalOpen}
+        confirmLoading={submitting}
+        okText={editingMountPath ? "保存并重载挂载" : "确认挂载"}
+        width={640}
+        onOk={() => void handleSubmit()}
+        onCancel={() => setModalOpen(false)}
+      >
+        <Form form={form} layout="vertical">
+          {reusableMount && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBlockEnd: 14 }}
+              message={`检测到已存在 ${reusableMount.driver_kind} 挂载（${reusableMount.mount_path}）`}
+              action={
+                <Button
+                  size="small"
+                  type="primary"
+                  ghost
+                  loading={loadingEditPath === reusableMount.mount_path}
+                  onClick={() => void openEditModal(reusableMount.mount_path)}
+                >
+                  重新配置 {reusableMount.mount_path}（自动填充已有配置）
+                </Button>
+              }
+            />
+          )}
+
+          <Form.Item
+            name="mount_path"
+            label="虚拟挂载路径"
+            rules={[
+              { required: true, message: "请输入挂载路径，例如 /r2" },
+              { pattern: /^\/.+/, message: "必须以 / 开头且不能为根路径 /" },
+            ]}
+          >
+            <Input placeholder="/r2" disabled={Boolean(editingMountPath)} />
+          </Form.Item>
+
+          <Form.Item name="driver_id" label="驱动实例 ID（可选）">
+            <Input placeholder="留空则由服务端自动生成" />
+          </Form.Item>
+
+          <Form.Item
+            name="kind"
+            label="存储驱动类型"
+            rules={[{ required: true }]}
+          >
+            <Select
+              onChange={handleKindChange}
+              options={schemas.map((s) => ({
+                label: `${s.display_name} (${s.kind})`,
+                value: s.kind,
+              }))}
+            />
+          </Form.Item>
+
+          {activeSchema && (
+            <>
+              {activeSchema.supports_proxy && (
+                <Form.Item
+                  name="proxy_id"
+                  label="网络代理（可选，留空直连）"
+                  extra="可在「代理配置」页预先新增 HTTP / HTTPS / SOCKS5 / SOCKS5h 代理，仅对该存储源生效。"
+                >
+                  <Select
+                    allowClear
+                    placeholder="直连（不使用代理）"
+                    options={proxies.map((p) => ({
+                      label: `${p.name} (${p.id}) — ${p.endpoint}`,
+                      value: p.id,
+                    }))}
+                  />
+                </Form.Item>
+              )}
+              <Alert
+                type="info"
+                showIcon
+                message={activeSchema.description}
+                style={{ marginBlockEnd: 12 }}
+              />
+              {activeSchema.setup_guide && (
+                <Collapse
+                  key={`guide-${editingMountPath ?? "new"}`}
+                  size="small"
+                  defaultActiveKey={editingMountPath ? [] : ["guide"]}
+                  style={{ marginBlockEnd: 16 }}
+                  items={[
+                    {
+                      key: "guide",
+                      label: "配置引导（获取鉴权参数与最佳实践）",
+                      children: (
+                        <SetupGuidePanel guide={activeSchema.setup_guide} />
+                      ),
+                    },
+                  ]}
+                />
+              )}
+              {activeSchema.credential_import && (
+                <CredentialImportBox
+                  key={`${activeSchema.kind}-${String(modalOpen)}`}
+                  spec={activeSchema.credential_import}
+                  form={form}
+                  driverKey={activeSchema.kind}
+                />
+              )}
+              <SchemaDriverForm
+                schema={activeSchema.config_schema}
+                form={form}
+                secrets={secrets}
+                preservedSecretFields={preservedSecretFields}
+                oauthFlow={activeSchema.oauth_flow}
+                driverKey={activeSchema.kind}
+              />
+            </>
+          )}
+        </Form>
+      </Modal>
+    </section>
+  );
+}

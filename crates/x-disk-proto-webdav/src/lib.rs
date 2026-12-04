@@ -58,6 +58,9 @@ pub fn webdav_router(vfs: Arc<VfsService>, config: WebDavConfig) -> Router {
 #[instrument(skip(state, req), fields(method = %req.method(), uri = %req.uri().path()))]
 async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> Response {
     let method = req.method().clone();
+    let query_str = req.uri().query().unwrap_or("");
+    let force_proxy = query_has_truthy_flag(query_str, "proxy");
+    let force_download = query_has_truthy_flag(query_str, "download");
     let vfs_path = match decode_vfs_path(req.uri().path()) {
         Ok(p) => p,
         Err(err) => return vfs_error_response(&err),
@@ -74,8 +77,28 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         "PROPFIND" => handle_propfind(&state, &vfs_path, req.headers()).await,
-        "GET" => handle_get_or_head(&state, &vfs_path, req.headers(), false).await,
-        "HEAD" => handle_get_or_head(&state, &vfs_path, req.headers(), true).await,
+        "GET" => {
+            handle_get_or_head(
+                &state,
+                &vfs_path,
+                req.headers(),
+                false,
+                force_proxy,
+                force_download,
+            )
+            .await
+        }
+        "HEAD" => {
+            handle_get_or_head(
+                &state,
+                &vfs_path,
+                req.headers(),
+                true,
+                force_proxy,
+                force_download,
+            )
+            .await
+        }
         "PUT" => {
             let body_bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
                 Ok(b) => b,
@@ -133,12 +156,11 @@ async fn handle_get_or_head(
     vfs_path: &VfsPath,
     headers: &HeaderMap,
     head_only: bool,
+    force_proxy: bool,
+    force_download: bool,
 ) -> Response {
-    match state
-        .vfs
-        .resolve_read_route(vfs_path, state.config.allow_direct_link)
-        .await
-    {
+    let allow_direct = state.config.allow_direct_link && !force_proxy;
+    match state.vfs.resolve_read_route(vfs_path, allow_direct).await {
         Ok(ReadRoute::DirectUrl { url, .. }) => {
             debug!(path = %vfs_path, "returning 302 direct link redirect");
             return Response::builder()
@@ -162,6 +184,7 @@ async fn handle_get_or_head(
     let total = meta.size;
     let content_type = detect_content_type(&meta);
     let etag_header = meta.etag.as_ref().map(|e| format!("\"{e}\""));
+    let content_disposition = force_download.then(|| build_attachment_disposition(&meta.name));
 
     if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         let Some((start, end)) = parse_byte_range(range_hdr, total) else {
@@ -197,6 +220,9 @@ async fn handle_get_or_head(
         if let Some(etag) = &etag_header {
             builder = builder.header(header::ETAG, etag);
         }
+        if let Some(disp) = &content_disposition {
+            builder = builder.header(header::CONTENT_DISPOSITION, disp);
+        }
         return builder
             .body(Body::from(data))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
@@ -218,6 +244,9 @@ async fn handle_get_or_head(
         .header(header::CONTENT_LENGTH, total.to_string());
     if let Some(etag) = &etag_header {
         builder = builder.header(header::ETAG, etag);
+    }
+    if let Some(disp) = &content_disposition {
+        builder = builder.header(header::CONTENT_DISPOSITION, disp);
     }
     builder
         .body(Body::from(data))
@@ -308,9 +337,73 @@ fn parse_destination_header(raw: &str, mount_prefix: &str) -> VfsResult<VfsPath>
     decode_vfs_path(normalized_raw)
 }
 
+fn query_has_truthy_flag(query: &str, key: &str) -> bool {
+    query.split('&').any(|pair| {
+        let Some((k, v)) = pair.split_once('=') else {
+            return false;
+        };
+        k == key && (v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+fn build_attachment_disposition(file_name: &str) -> String {
+    let ascii_fallback: String = file_name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii() && !ch.is_ascii_control() && ch != '"' && ch != '\\' && ch != '/' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fallback = if ascii_fallback.trim().is_empty() {
+        "download".to_string()
+    } else {
+        ascii_fallback
+    };
+    let encoded = utf8_percent_encode(file_name, SEGMENT_ENCODE_SET).to_string();
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
 fn detect_content_type(meta: &EntryMeta) -> String {
     if let Some(mime) = &meta.mime_type {
         return mime.clone();
+    }
+    if let Some((_, ext)) = meta.name.rsplit_once('.') {
+        let lower = ext.to_ascii_lowercase();
+        let explicit = match lower.as_str() {
+            "webp" => Some("image/webp"),
+            "avif" => Some("image/avif"),
+            "svg" => Some("image/svg+xml"),
+            "mp4" | "m4v" => Some("video/mp4"),
+            "webm" => Some("video/webm"),
+            "mov" => Some("video/quicktime"),
+            "mkv" => Some("video/x-matroska"),
+            "mp3" => Some("audio/mpeg"),
+            "m4a" => Some("audio/mp4"),
+            "flac" => Some("audio/flac"),
+            "ogg" | "oga" => Some("audio/ogg"),
+            "wav" => Some("audio/wav"),
+            "opus" => Some("audio/opus"),
+            "pdf" => Some("application/pdf"),
+            "md" | "markdown" => Some("text/markdown"),
+            "docx" => {
+                Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            }
+            "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            "pptx" => {
+                Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")
+            }
+            "doc" => Some("application/msword"),
+            "xls" => Some("application/vnd.ms-excel"),
+            "ppt" => Some("application/vnd.ms-powerpoint"),
+            "ts" | "tsx" | "rs" | "toml" | "yaml" | "yml" | "log" => Some("text/plain"),
+            _ => None,
+        };
+        if let Some(mime) = explicit {
+            return mime.to_string();
+        }
     }
     mime_guess::from_path(&meta.name)
         .first_or_octet_stream()
@@ -325,7 +418,11 @@ fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
     }
     let (start_s, end_s) = spec.split_once('-')?;
     if start_s.is_empty() {
-        return None;
+        let suffix_len: u64 = end_s.parse().ok()?;
+        if suffix_len == 0 {
+            return None;
+        }
+        return Some((total.saturating_sub(suffix_len), total - 1));
     }
     let start: u64 = start_s.parse().ok()?;
     if start >= total {
@@ -874,6 +971,7 @@ mod tests {
         );
 
         let res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -888,5 +986,96 @@ mod tests {
             res.headers().get(header::LOCATION).unwrap(),
             "https://cdn.example.com/presigned/video.mp4"
         );
+
+        // ?proxy=1 bypasses 302 direct link so browser JS fetch works same-origin
+        let proxy_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/dav/r2/video.mp4?proxy=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proxy_res.status(), StatusCode::OK);
+        assert_eq!(
+            proxy_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "video/mp4"
+        );
+        let body = proxy_res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"mp4");
+    }
+
+    #[tokio::test]
+    async fn webdav_suffix_range_and_download_disposition() {
+        let vfs = Arc::new(VfsService::new());
+        let driver = Arc::new(MockDriver::new(None));
+        driver
+            .write(
+                &VfsPath::parse("/测试文档.pdf").unwrap(),
+                Bytes::from_static(b"0123456789"),
+            )
+            .await
+            .unwrap();
+        vfs.mount(VfsPath::parse("/docs").unwrap(), driver).unwrap();
+
+        let app = Router::new().nest_service(
+            "/dav",
+            webdav_router(
+                vfs,
+                WebDavConfig {
+                    mount_prefix: "/dav".to_string(),
+                    allow_direct_link: false,
+                },
+            ),
+        );
+
+        // Suffix byte range (bytes=-4 on 10 bytes -> bytes 6-9/10)
+        let suffix_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/dav/docs/%E6%B5%8B%E8%AF%95%E6%96%87%E6%A1%A3.pdf")
+                    .header(header::RANGE, "bytes=-4")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(suffix_res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            suffix_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/pdf"
+        );
+        assert_eq!(
+            suffix_res.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 6-9/10"
+        );
+        let suffix_bytes = suffix_res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(suffix_bytes.as_ref(), b"6789");
+
+        // ?download=1 attaches Content-Disposition: attachment
+        let dl_res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/dav/docs/%E6%B5%8B%E8%AF%95%E6%96%87%E6%A1%A3.pdf?download=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_res.status(), StatusCode::OK);
+        let disp = dl_res
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(disp.starts_with("attachment;"));
+        assert!(disp.contains("filename*=UTF-8''%E6%B5%8B%E8%AF%95%E6%96%87%E6%A1%A3.pdf"));
     }
 }

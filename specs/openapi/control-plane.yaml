@@ -7,6 +7,144 @@ info:
     identifier: Apache-2.0
   version: 0.1.0
 paths:
+  /api/v1/auth/login:
+    post:
+      tags: []
+      operationId: login_auth
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthLoginRequest'
+        required: true
+      responses:
+        '200':
+          description: Authenticated; issues 30-day HttpOnly SameSite=Lax session cookie
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthStatusResponse'
+        '401':
+          description: Invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/auth/logout:
+    post:
+      tags: []
+      operationId: logout_auth
+      responses:
+        '200':
+          description: Clears HttpOnly browser session cookie
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthStatusResponse'
+  /api/v1/auth/status:
+    get:
+      tags: []
+      operationId: get_auth_status
+      responses:
+        '200':
+          description: Current authentication status via Bearer header or HttpOnly session cookie
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthStatusResponse'
+  /api/v1/drivers/baidu/exchange-code:
+    post:
+      tags: []
+      operationId: exchange_baidu_oauth_code
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExchangeBaiduOAuthCodeRequest'
+        required: true
+      responses:
+        '200':
+          description: Exchanged Baidu Netdisk authorization code for refresh_token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExchangeBaiduOAuthCodeResponse'
+        '400':
+          description: Invalid parameters, disallowed token_uri, or missing refresh_token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid Bearer token / session cookie
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '502':
+          description: Baidu OAuth token endpoint rejected the exchange request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/drivers/g_drive/exchange-code:
+    post:
+      tags: []
+      operationId: exchange_google_oauth_code
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExchangeGoogleOAuthCodeRequest'
+        required: true
+      responses:
+        '200':
+          description: Exchanged authorization code for Google Drive refresh_token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExchangeGoogleOAuthCodeResponse'
+        '400':
+          description: Invalid parameters, disallowed token_uri, or missing refresh_token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '502':
+          description: Google OAuth token endpoint rejected the exchange request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/drivers/g_drive/parse-oauth-json:
+    post:
+      tags: []
+      operationId: parse_google_oauth_json_handler
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ParseCredentialFileRequest'
+        required: true
+      responses:
+        '200':
+          description: Recognized Google OAuth / ADC JSON fields and optional consent URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParseCredentialFileResponse'
+        '400':
+          description: Invalid or unsupported JSON credential file
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/drivers/schemas:
     get:
       tags: []
@@ -117,6 +255,46 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/MountInfo'
+    put:
+      tags: []
+      operationId: update_mount
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMountRequest'
+        required: true
+      responses:
+        '200':
+          description: Mount point updated and hot-reloaded in-place (empty secret fields preserve existing encrypted secrets)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MountInfo'
+        '400':
+          description: Invalid mount path or driver config
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid Bearer token / session cookie
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Referenced secret key or proxy not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '501':
+          description: Driver factory unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
     post:
       tags: []
       operationId: create_mount
@@ -194,6 +372,48 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+  /api/v1/mounts/config:
+    get:
+      tags: []
+      operationId: get_mount_config
+      parameters:
+      - name: path
+        in: query
+        description: Canonical virtual mount path to unmount (e.g. `/s3`).
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Sanitized persisted mount configuration for form pre-filling (raw secrets redacted)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MountConfigSnapshot'
+        '400':
+          description: Invalid mount path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid Bearer token / session cookie
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Persisted mount configuration not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '501':
+          description: Server secret store is not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/openapi.json:
     get:
       tags: []
@@ -201,6 +421,114 @@ paths:
       responses:
         '200':
           description: OpenAPI 3.1 JSON contract
+  /api/v1/proxies:
+    get:
+      tags: []
+      operationId: list_proxies
+      responses:
+        '200':
+          description: List global proxy profiles (passwords redacted)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProxyListResponse'
+        '401':
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '501':
+          description: Server secret/proxy store is not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/proxies/{id}:
+    put:
+      tags: []
+      operationId: put_proxy
+      parameters:
+      - name: id
+        in: path
+        description: Global proxy profile identifier
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PutProxyRequest'
+        required: true
+      responses:
+        '200':
+          description: Proxy profile encrypted and saved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProxySummary'
+        '400':
+          description: Invalid proxy id, host, or port
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '501':
+          description: Server secret/proxy store is not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+    delete:
+      tags: []
+      operationId: delete_proxy
+      parameters:
+      - name: id
+        in: path
+        description: Global proxy profile identifier
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: Proxy profile deleted
+        '400':
+          description: Invalid proxy identifier
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Proxy profile not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Proxy profile is currently in use by an active mount
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '501':
+          description: Server secret/proxy store is not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/secrets:
     get:
       tags: []
@@ -320,6 +648,69 @@ components:
           type:
           - string
           - 'null'
+    AuthLoginRequest:
+      type: object
+      description: Request payload for `POST /api/v1/auth/login` to issue a browser `HttpOnly` session cookie.
+      required:
+      - token
+      properties:
+        token:
+          type: string
+    AuthStatusResponse:
+      type: object
+      description: Authentication status returned by `GET /api/v1/auth/status`, `POST /api/v1/auth/login`, and `POST /api/v1/auth/logout`.
+      required:
+      - auth_required
+      - authenticated
+      properties:
+        auth_method:
+          type:
+          - string
+          - 'null'
+        auth_required:
+          type: boolean
+        authenticated:
+          type: boolean
+    BaiduDriverConfig:
+      type: object
+      description: Configuration schema for Baidu Netdisk (xpan OAuth 2.0 + concurrent Range proxy).
+      required:
+      - app_key
+      - secret_key
+      - refresh_token
+      properties:
+        app_key:
+          type: string
+          description: 百度网盘开放平台应用 AppKey
+        chunk_size_bytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: 分块并发拉取块大小（字节，建议 4–8 MB，默认 4194304）
+          minimum: 0
+        concurrency:
+          type:
+          - integer
+          - 'null'
+          description: 单文件 Range 并发拉取数（默认 4）
+          minimum: 0
+        refresh_token:
+          type: string
+          description: OAuth 2.0 Refresh Token（百度控制台不直接提供，可通过界面内置 OAuth 助手一键扫码换取，或通过 secret://<key> 引用）
+        root_path:
+          type:
+          - string
+          - 'null'
+          description: 网盘挂载根目录（例如 /apps/x-disk，留空默认为 /）
+        secret_key:
+          type: string
+          description: 百度网盘开放平台应用 SecretKey（建议通过 secret://<key> 引用）
+        user_agent:
+          type:
+          - string
+          - 'null'
+          description: 代理拉取固定 User-Agent（默认 pan.baidu.com）
     CreateMountRequest:
       type: object
       description: Request payload for `POST /api/v1/mounts` to dynamically mount a storage driver.
@@ -335,6 +726,10 @@ components:
           - 'null'
         mount_path:
           type: string
+        proxy_id:
+          type:
+          - string
+          - 'null'
     DatabaseKind:
       type: string
       description: Supported database backends for server-managed secrets and persisted mounts.
@@ -401,7 +796,55 @@ components:
               type: string
               enum:
               - g_drive
+      - allOf:
+        - $ref: '#/components/schemas/BaiduDriverConfig'
+        - type: object
+          required:
+          - kind
+          properties:
+            kind:
+              type: string
+              enum:
+              - baidu
+      - allOf:
+        - $ref: '#/components/schemas/QuarkDriverConfig'
+        - type: object
+          required:
+          - kind
+          properties:
+            kind:
+              type: string
+              enum:
+              - quark
       description: Tagged runtime configuration union passed to `DriverFactory` and `POST /api/v1/mounts`.
+    DriverCredentialImport:
+      type: object
+      description: Optional credential file import capability exposed by a driver schema descriptor.
+      required:
+      - label
+      - description
+      - accept
+      - parse_endpoint
+      - supports_auth_code_exchange
+      properties:
+        accept:
+          type: string
+        auth_tips:
+          type: array
+          items:
+            type: string
+        description:
+          type: string
+        exchange_endpoint:
+          type:
+          - string
+          - 'null'
+        label:
+          type: string
+        parse_endpoint:
+          type: string
+        supports_auth_code_exchange:
+          type: boolean
     DriverKind:
       type: string
       description: Supported built-in and planned storage driver kinds.
@@ -413,6 +856,45 @@ components:
       - baidu
       - quark
       - wasm
+    DriverOAuthFlow:
+      type: object
+      description: Spec-driven OAuth 2.0 authorization & code-exchange descriptor rendered dynamically by Web UI.
+      required:
+      - label
+      - description
+      - authorize_url_template
+      - default_redirect_uri
+      - client_id_field
+      - client_secret_field
+      - target_field
+      - exchange_endpoint
+      - authorize_button_label
+      - code_placeholder
+      properties:
+        auth_tips:
+          type: array
+          items:
+            type: string
+        authorize_button_label:
+          type: string
+        authorize_url_template:
+          type: string
+        client_id_field:
+          type: string
+        client_secret_field:
+          type: string
+        code_placeholder:
+          type: string
+        default_redirect_uri:
+          type: string
+        description:
+          type: string
+        exchange_endpoint:
+          type: string
+        label:
+          type: string
+        target_field:
+          type: string
     DriverSchemaDescriptor:
       type: object
       description: Dynamic driver descriptor consumed by the React + Ant Design form generator.
@@ -427,12 +909,26 @@ components:
           $ref: '#/components/schemas/DriverCapabilities'
         config_schema:
           type: object
+        credential_import:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/DriverCredentialImport'
         description:
           type: string
         display_name:
           type: string
         kind:
           $ref: '#/components/schemas/DriverKind'
+        oauth_flow:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/DriverOAuthFlow'
+        setup_guide:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/DriverSetupGuide'
+        supports_proxy:
+          type: boolean
     DriverSchemasResponse:
       type: object
       description: Schema catalog payload for `GET /api/v1/drivers/schemas`.
@@ -443,6 +939,27 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DriverSchemaDescriptor'
+    DriverSetupGuide:
+      type: object
+      description: Step-by-step setup guidance surfaced dynamically in CLI (`x-disk driver guide`) and Web UI.
+      required:
+      - summary
+      - steps
+      properties:
+        doc_url:
+          type:
+          - string
+          - 'null'
+        steps:
+          type: array
+          items:
+            type: string
+        summary:
+          type: string
+        warning:
+          type:
+          - string
+          - 'null'
     EntryKind:
       type: string
       description: Discriminator between regular files and directories inside the VFS.
@@ -481,6 +998,116 @@ components:
           type: integer
           format: int64
           minimum: 0
+    ExchangeBaiduOAuthCodeRequest:
+      type: object
+      description: Request payload for exchanging a Baidu Netdisk OAuth 2.0 authorization code for a refresh token.
+      required:
+      - client_id
+      - client_secret
+      - code
+      properties:
+        client_id:
+          type: string
+        client_secret:
+          type: string
+        code:
+          type: string
+        proxy_id:
+          type:
+          - string
+          - 'null'
+        redirect_uri:
+          type:
+          - string
+          - 'null'
+        token_uri:
+          type:
+          - string
+          - 'null'
+    ExchangeBaiduOAuthCodeResponse:
+      type: object
+      description: Response payload containing the exchanged Baidu Netdisk `refresh_token` and form fields.
+      required:
+      - refresh_token
+      - fields
+      properties:
+        expires_in:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
+        fields:
+          type: object
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        refresh_token:
+          type: string
+        scope:
+          type:
+          - string
+          - 'null'
+        token_type:
+          type:
+          - string
+          - 'null'
+    ExchangeGoogleOAuthCodeRequest:
+      type: object
+      description: Request payload for exchanging a Google OAuth authorization code for a refresh token.
+      required:
+      - client_id
+      - client_secret
+      - code
+      properties:
+        client_id:
+          type: string
+        client_secret:
+          type: string
+        code:
+          type: string
+        proxy_id:
+          type:
+          - string
+          - 'null'
+        redirect_uri:
+          type:
+          - string
+          - 'null'
+        token_uri:
+          type:
+          - string
+          - 'null'
+    ExchangeGoogleOAuthCodeResponse:
+      type: object
+      description: Response payload containing the exchanged `refresh_token` and form fields.
+      required:
+      - refresh_token
+      - fields
+      properties:
+        expires_in:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
+        fields:
+          type: object
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        refresh_token:
+          type: string
+        scope:
+          type:
+          - string
+          - 'null'
+        token_type:
+          type:
+          - string
+          - 'null'
     GDriveDriverConfig:
       type: object
       description: Configuration schema for Google Drive OAuth 2.0 backends.
@@ -491,14 +1118,18 @@ components:
       properties:
         client_id:
           type: string
+          description: Google Cloud Console 创建的 OAuth 2.0 Client ID
         client_secret:
           type: string
+          description: OAuth 2.0 Client Secret（建议填写 secret://<key>）
         refresh_token:
           type: string
+          description: 具备 Drive 读写权限的 Refresh Token（建议填写 secret://<key>）
         root_folder_id:
           type:
           - string
           - 'null'
+          description: 可选专用文件夹 Folder ID，用于隔离测试根目录
     HealthResponse:
       type: object
       description: Health check response for `GET /api/v1/health`.
@@ -539,14 +1170,17 @@ components:
       properties:
         readonly:
           type: boolean
+          description: 是否设为只读模式（防止误删宿主机文件）
         root_dir:
           type: string
+          description: 宿主机本地目录绝对路径或相对路径
     MemoryDriverConfig:
       type: object
       description: Configuration schema for the in-memory driver.
       properties:
         readonly:
           type: boolean
+          description: 是否设为只读模式（开启后禁止写入与删除）
     MetricsSnapshot:
       type: object
       description: Real-time telemetry snapshot emitted by `GET /api/v1/metrics/stream`.
@@ -566,6 +1200,31 @@ components:
           type: integer
           format: int64
           minimum: 0
+    MountConfigSnapshot:
+      type: object
+      description: Sanitized persisted mount configuration snapshot returned for form pre-filling (`GET /api/v1/mounts/config`).
+      required:
+      - mount_path
+      - driver_id
+      - driver_kind
+      - config
+      properties:
+        config:
+          type: object
+        driver_id:
+          type: string
+        driver_kind:
+          $ref: '#/components/schemas/DriverKind'
+        mount_path:
+          type: string
+        proxy_id:
+          type:
+          - string
+          - 'null'
+        redacted_secret_fields:
+          type: array
+          items:
+            type: string
     MountInfo:
       type: object
       description: Runtime metadata describing an active mount point in the VFS mount router.
@@ -583,6 +1242,165 @@ components:
           $ref: '#/components/schemas/DriverKind'
         mount_path:
           type: string
+        proxy_id:
+          type:
+          - string
+          - 'null'
+    ParseCredentialFileRequest:
+      type: object
+      description: Request payload for parsing a Google OAuth / ADC JSON credential file.
+      required:
+      - raw_json
+      properties:
+        raw_json:
+          type: string
+    ParseCredentialFileResponse:
+      type: object
+      description: Parsed fields and OAuth guidance returned after analyzing a credential JSON file.
+      required:
+      - detected_format
+      - fields
+      - missing_fields
+      - warnings
+      properties:
+        auth_uri:
+          type:
+          - string
+          - 'null'
+        auth_url:
+          type:
+          - string
+          - 'null'
+        detected_format:
+          type: string
+        fields:
+          type: object
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        missing_fields:
+          type: array
+          items:
+            type: string
+        project_id:
+          type:
+          - string
+          - 'null'
+        redirect_uri:
+          type:
+          - string
+          - 'null'
+        token_uri:
+          type:
+          - string
+          - 'null'
+        warnings:
+          type: array
+          items:
+            type: string
+    ProxyListResponse:
+      type: object
+      description: Response payload for `GET /api/v1/proxies`.
+      required:
+      - database_kind
+      - proxies
+      properties:
+        database_kind:
+          $ref: '#/components/schemas/DatabaseKind'
+        proxies:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProxySummary'
+    ProxyProtocol:
+      type: string
+      description: Supported outbound proxy transport protocols.
+      enum:
+      - http
+      - https
+      - socks5
+      - socks5h
+    ProxySummary:
+      type: object
+      description: Safe metadata summary of a global proxy profile returned over HTTP.
+      required:
+      - id
+      - name
+      - protocol
+      - host
+      - port
+      - has_password
+      - endpoint
+      - updated_at_ms
+      properties:
+        description:
+          type:
+          - string
+          - 'null'
+        endpoint:
+          type: string
+        has_password:
+          type: boolean
+        host:
+          type: string
+        id:
+          type: string
+        name:
+          type: string
+        no_proxy:
+          type:
+          - string
+          - 'null'
+        port:
+          type: integer
+          format: int32
+          minimum: 0
+        protocol:
+          $ref: '#/components/schemas/ProxyProtocol'
+        updated_at_ms:
+          type: integer
+          format: int64
+        username:
+          type:
+          - string
+          - 'null'
+    PutProxyRequest:
+      type: object
+      description: Request payload for `PUT /api/v1/proxies/{id}`.
+      required:
+      - name
+      - protocol
+      - host
+      - port
+      properties:
+        description:
+          type:
+          - string
+          - 'null'
+        host:
+          type: string
+        keep_existing_password:
+          type: boolean
+        name:
+          type: string
+        no_proxy:
+          type:
+          - string
+          - 'null'
+        password:
+          type:
+          - string
+          - 'null'
+        port:
+          type: integer
+          format: int32
+          minimum: 0
+        protocol:
+          $ref: '#/components/schemas/ProxyProtocol'
+        username:
+          type:
+          - string
+          - 'null'
     PutSecretRequest:
       type: object
       description: Request payload for `PUT /api/v1/secrets/{key}`.
@@ -595,6 +1413,37 @@ components:
           - 'null'
         value:
           type: string
+    QuarkDriverConfig:
+      type: object
+      description: Configuration schema for Quark Netdisk (Cookie heartbeat + Proxy Stream).
+      required:
+      - cookie
+      properties:
+        cookie:
+          type: string
+          description: 夸克网盘网页端完整 Cookie（建议托管至加密密钥库并用 secret://<key> 引用）
+        heartbeat_interval_secs:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Cookie 保活心跳间隔（秒，默认 1800；填 0 关闭后台心跳）
+          minimum: 0
+        referer:
+          type:
+          - string
+          - 'null'
+          description: 代理流 Referer 请求头（默认 https://pan.quark.cn/）
+        root_fid:
+          type:
+          - string
+          - 'null'
+          description: 根目录文件夹 fid（留空或填 0 表示网盘根目录）
+        user_agent:
+          type:
+          - string
+          - 'null'
+          description: 代理流 User-Agent 请求头（默认桌面浏览器 UA）
     S3DriverConfig:
       type: object
       description: Configuration schema for S3-compatible / Cloudflare R2 backends.
@@ -607,20 +1456,27 @@ components:
       properties:
         access_key_id:
           type: string
+          description: 具备目标 Bucket 读写权限的 Access Key ID
         bucket:
           type: string
+          description: 目标存储桶（Bucket）名称
         enable_direct_link:
           type: boolean
+          description: 开启后 WebDAV GET/HEAD 优先返回 302 预签名直链
         endpoint:
           type: string
+          description: S3 兼容服务端点，如 https://<ACCOUNT_ID>.r2.cloudflarestorage.com 或 http://127.0.0.1:9000
         prefix:
           type:
           - string
           - 'null'
+          description: 可选桶内子路径前缀，强烈建议填专用测试前缀以隔离数据
         region:
           type: string
+          description: 区域标识（Cloudflare R2 填 auto，AWS S3 填对应区域）
         secret_access_key:
           type: string
+          description: 对应的 Secret Access Key（建议托管至密钥库后填写 secret://<key>）
     SecretListResponse:
       type: object
       description: Response payload for `GET /api/v1/secrets`.

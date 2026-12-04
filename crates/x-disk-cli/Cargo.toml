@@ -18,6 +18,7 @@ x-disk-proto-webdav.workspace = true
 x-disk-api.workspace = true
 axum.workspace = true
 clap.workspace = true
+mime_guess.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 tokio.workspace = true

@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use x_disk_spec::{DriverCapabilities, DriverConfig, DriverKind, EntryMeta, ReadRange, VfsResult};
+use x_disk_spec::{
+    DriverCapabilities, DriverConfig, DriverKind, EntryMeta, ProxyProfile, ReadRange, VfsResult,
+};
 
 use crate::path::VfsPath;
 
@@ -48,4 +50,15 @@ pub trait StorageDriver: Send + Sync {
 pub trait DriverFactory: Send + Sync {
     /// Builds a [`StorageDriver`] instance from a typed [`DriverConfig`].
     fn build(&self, driver_id: &str, config: &DriverConfig) -> VfsResult<Arc<dyn StorageDriver>>;
+
+    /// Builds a [`StorageDriver`] instance with an optional global [`ProxyProfile`].
+    fn build_with_proxy(
+        &self,
+        driver_id: &str,
+        config: &DriverConfig,
+        proxy: Option<&ProxyProfile>,
+    ) -> VfsResult<Arc<dyn StorageDriver>> {
+        let _ = proxy;
+        self.build(driver_id, config)
+    }
 }

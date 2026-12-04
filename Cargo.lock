@@ -3197,10 +3197,13 @@ dependencies = [
  "axum",
  "bytes",
  "futures",
+ "hex",
  "http",
  "http-body-util",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tower",
  "tower-http",
@@ -3216,6 +3219,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "mime_guess",
  "reqwest",
  "serde",
  "serde_json",
@@ -3255,6 +3259,9 @@ dependencies = [
  "async-trait",
  "axum",
  "bytes",
+ "futures",
+ "hex",
+ "md-5",
  "moka",
  "opendal",
  "reqwest",
@@ -3289,6 +3296,7 @@ dependencies = [
 name = "x-disk-spec"
 version = "0.1.0"
 dependencies = [
+ "percent-encoding",
  "schemars",
  "serde",
  "serde_json",

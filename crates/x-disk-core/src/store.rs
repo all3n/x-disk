@@ -5,7 +5,9 @@ use async_trait::async_trait;
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use sqlx::Row;
-use x_disk_spec::{DatabaseKind, DriverKind, SecretSummary, VfsError, VfsResult};
+use x_disk_spec::{
+    DatabaseKind, DriverKind, ProxyProfile, ProxySummary, SecretSummary, VfsError, VfsResult,
+};
 
 #[cfg(feature = "mysql")]
 use sqlx::mysql::MySqlPoolOptions;
@@ -29,6 +31,7 @@ pub struct PersistedMount {
     pub driver_id: String,
     pub driver_kind: DriverKind,
     pub config_json: Vec<u8>,
+    pub proxy_id: Option<String>,
     pub updated_at_ms: i64,
 }
 
@@ -62,6 +65,7 @@ pub trait SecretStore: Send + Sync {
         driver_id: &str,
         driver_kind: DriverKind,
         config_plaintext: &[u8],
+        proxy_id: Option<&str>,
     ) -> VfsResult<()>;
 
     /// Removes a persisted mount configuration; returns `true` if a record existed.
@@ -69,6 +73,18 @@ pub trait SecretStore: Send + Sync {
 
     /// Lists and decrypts all persisted mount configurations.
     async fn list_mounts(&self) -> VfsResult<Vec<PersistedMount>>;
+
+    /// Encrypts and upserts a named global outbound proxy profile.
+    async fn put_proxy(&self, profile: &ProxyProfile) -> VfsResult<ProxySummary>;
+
+    /// Fetches and decrypts a named proxy profile, returning `None` if not present.
+    async fn get_proxy(&self, id: &str) -> VfsResult<Option<ProxyProfile>>;
+
+    /// Removes a persisted proxy profile; returns `true` if a record existed.
+    async fn delete_proxy(&self, id: &str) -> VfsResult<bool>;
+
+    /// Lists decrypted proxy metadata summaries without exposing raw passwords.
+    async fn list_proxies(&self) -> VfsResult<Vec<ProxySummary>>;
 }
 
 /// Detects the [`DatabaseKind`] from a `sqlx`-style connection URL.
@@ -208,6 +224,17 @@ impl SqlSecretStore {
                 .execute(pool)
                 .await
                 .map_err(map_sqlx_err)?;
+
+                sqlx::query(
+                    "CREATE TABLE IF NOT EXISTS xdisk_proxies (
+                        proxy_id TEXT PRIMARY KEY,
+                        encrypted_profile BLOB NOT NULL,
+                        updated_at_ms INTEGER NOT NULL
+                    )",
+                )
+                .execute(pool)
+                .await
+                .map_err(map_sqlx_err)?;
             }
             #[cfg(feature = "postgres")]
             SqlPool::Postgres(pool) => {
@@ -235,6 +262,17 @@ impl SqlSecretStore {
                 .execute(pool)
                 .await
                 .map_err(map_sqlx_err)?;
+
+                sqlx::query(
+                    "CREATE TABLE IF NOT EXISTS xdisk_proxies (
+                        proxy_id TEXT PRIMARY KEY,
+                        encrypted_profile BYTEA NOT NULL,
+                        updated_at_ms BIGINT NOT NULL
+                    )",
+                )
+                .execute(pool)
+                .await
+                .map_err(map_sqlx_err)?;
             }
             #[cfg(feature = "mysql")]
             SqlPool::MySql(pool) => {
@@ -256,6 +294,17 @@ impl SqlSecretStore {
                         driver_id VARCHAR(255) NOT NULL,
                         driver_kind VARCHAR(64) NOT NULL,
                         encrypted_config MEDIUMBLOB NOT NULL,
+                        updated_at_ms BIGINT NOT NULL
+                    )",
+                )
+                .execute(pool)
+                .await
+                .map_err(map_sqlx_err)?;
+
+                sqlx::query(
+                    "CREATE TABLE IF NOT EXISTS xdisk_proxies (
+                        proxy_id VARCHAR(255) PRIMARY KEY,
+                        encrypted_profile MEDIUMBLOB NOT NULL,
                         updated_at_ms BIGINT NOT NULL
                     )",
                 )
@@ -502,8 +551,24 @@ impl SecretStore for SqlSecretStore {
         driver_id: &str,
         driver_kind: DriverKind,
         config_plaintext: &[u8],
+        proxy_id: Option<&str>,
     ) -> VfsResult<()> {
-        let encrypted = self.encrypt(config_plaintext)?;
+        let encoded_payload = match proxy_id {
+            Some(pid) => {
+                let config_val: serde_json::Value = serde_json::from_slice(config_plaintext)
+                    .map_err(|e| VfsError::Internal(format!("invalid mount config JSON: {e}")))?;
+                let env = serde_json::json!({
+                    "x_disk_mount_envelope": 1,
+                    "config": config_val,
+                    "proxy_id": pid,
+                });
+                serde_json::to_vec(&env).map_err(|e| {
+                    VfsError::Internal(format!("failed to encode mount envelope: {e}"))
+                })?
+            }
+            None => config_plaintext.to_vec(),
+        };
+        let encrypted = self.encrypt(&encoded_payload)?;
         let kind_str = driver_kind_to_str(driver_kind)?;
         let updated_at_ms = now_ms();
 
@@ -657,15 +722,251 @@ impl SecretStore for SqlSecretStore {
 
         let mut out = Vec::with_capacity(raw_rows.len());
         for (mount_path, driver_id, kind_str, encrypted, updated_at_ms) in raw_rows {
-            let config_json = self.decrypt(&encrypted)?;
+            let decrypted = self.decrypt(&encrypted)?;
             let driver_kind = str_to_driver_kind(&kind_str)?;
+            let (config_json, proxy_id) =
+                match serde_json::from_slice::<serde_json::Value>(&decrypted) {
+                    Ok(val)
+                        if val.get("x_disk_mount_envelope").and_then(|v| v.as_u64()) == Some(1) =>
+                    {
+                        let inner_cfg = val
+                            .get("config")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        let bytes = serde_json::to_vec(&inner_cfg).map_err(|e| {
+                            VfsError::Internal(format!("failed to decode mount envelope: {e}"))
+                        })?;
+                        let pid = val
+                            .get("proxy_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        (bytes, pid)
+                    }
+                    _ => (decrypted, None),
+                };
             out.push(PersistedMount {
                 mount_path,
                 driver_id,
                 driver_kind,
                 config_json,
+                proxy_id,
                 updated_at_ms,
             });
+        }
+        Ok(out)
+    }
+
+    async fn put_proxy(&self, profile: &ProxyProfile) -> VfsResult<ProxySummary> {
+        profile.validate()?;
+        let mut stored = profile.clone();
+        stored.id = stored.id.trim().to_string();
+        stored.name = stored.name.trim().to_string();
+        stored.host = stored.host.trim().to_string();
+        stored.updated_at_ms = now_ms();
+
+        let plaintext = serde_json::to_vec(&stored.to_unredacted_json())
+            .map_err(|e| VfsError::Internal(format!("failed to encode proxy profile: {e}")))?;
+        let encrypted = self.encrypt(&plaintext)?;
+
+        match &self.pool {
+            #[cfg(feature = "sqlite")]
+            SqlPool::Sqlite(pool) => {
+                sqlx::query(
+                    "INSERT INTO xdisk_proxies (proxy_id, encrypted_profile, updated_at_ms)
+                     VALUES (?, ?, ?)
+                     ON CONFLICT(proxy_id) DO UPDATE SET
+                        encrypted_profile = excluded.encrypted_profile,
+                        updated_at_ms = excluded.updated_at_ms",
+                )
+                .bind(&stored.id)
+                .bind(&encrypted)
+                .bind(stored.updated_at_ms)
+                .execute(pool)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+            #[cfg(feature = "postgres")]
+            SqlPool::Postgres(pool) => {
+                sqlx::query(
+                    "INSERT INTO xdisk_proxies (proxy_id, encrypted_profile, updated_at_ms)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT(proxy_id) DO UPDATE SET
+                        encrypted_profile = EXCLUDED.encrypted_profile,
+                        updated_at_ms = EXCLUDED.updated_at_ms",
+                )
+                .bind(&stored.id)
+                .bind(&encrypted)
+                .bind(stored.updated_at_ms)
+                .execute(pool)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+            #[cfg(feature = "mysql")]
+            SqlPool::MySql(pool) => {
+                sqlx::query(
+                    "INSERT INTO xdisk_proxies (proxy_id, encrypted_profile, updated_at_ms)
+                     VALUES (?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        encrypted_profile = VALUES(encrypted_profile),
+                        updated_at_ms = VALUES(updated_at_ms)",
+                )
+                .bind(&stored.id)
+                .bind(&encrypted)
+                .bind(stored.updated_at_ms)
+                .execute(pool)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+        }
+
+        Ok(stored.to_summary())
+    }
+
+    async fn get_proxy(&self, id: &str) -> VfsResult<Option<ProxyProfile>> {
+        let blob: Option<(Vec<u8>, i64)> = match &self.pool {
+            #[cfg(feature = "sqlite")]
+            SqlPool::Sqlite(pool) => {
+                let row = sqlx::query(
+                    "SELECT encrypted_profile, updated_at_ms FROM xdisk_proxies WHERE proxy_id = ?",
+                )
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(map_sqlx_err)?;
+                match row {
+                    Some(r) => Some((
+                        r.try_get("encrypted_profile").map_err(map_sqlx_err)?,
+                        r.try_get("updated_at_ms").map_err(map_sqlx_err)?,
+                    )),
+                    None => None,
+                }
+            }
+            #[cfg(feature = "postgres")]
+            SqlPool::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT encrypted_profile, updated_at_ms FROM xdisk_proxies WHERE proxy_id = $1",
+                )
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(map_sqlx_err)?;
+                match row {
+                    Some(r) => Some((
+                        r.try_get("encrypted_profile").map_err(map_sqlx_err)?,
+                        r.try_get("updated_at_ms").map_err(map_sqlx_err)?,
+                    )),
+                    None => None,
+                }
+            }
+            #[cfg(feature = "mysql")]
+            SqlPool::MySql(pool) => {
+                let row = sqlx::query(
+                    "SELECT encrypted_profile, updated_at_ms FROM xdisk_proxies WHERE proxy_id = ?",
+                )
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(map_sqlx_err)?;
+                match row {
+                    Some(r) => Some((
+                        r.try_get("encrypted_profile").map_err(map_sqlx_err)?,
+                        r.try_get("updated_at_ms").map_err(map_sqlx_err)?,
+                    )),
+                    None => None,
+                }
+            }
+        };
+
+        let Some((encrypted, updated_at_ms)) = blob else {
+            return Ok(None);
+        };
+        let plaintext = self.decrypt(&encrypted)?;
+        let mut profile: ProxyProfile = serde_json::from_slice(&plaintext)
+            .map_err(|e| VfsError::Internal(format!("failed to decode proxy profile: {e}")))?;
+        profile.updated_at_ms = updated_at_ms;
+        Ok(Some(profile))
+    }
+
+    async fn delete_proxy(&self, id: &str) -> VfsResult<bool> {
+        let affected = match &self.pool {
+            #[cfg(feature = "sqlite")]
+            SqlPool::Sqlite(pool) => sqlx::query("DELETE FROM xdisk_proxies WHERE proxy_id = ?")
+                .bind(id)
+                .execute(pool)
+                .await
+                .map_err(map_sqlx_err)?
+                .rows_affected(),
+            #[cfg(feature = "postgres")]
+            SqlPool::Postgres(pool) => sqlx::query("DELETE FROM xdisk_proxies WHERE proxy_id = $1")
+                .bind(id)
+                .execute(pool)
+                .await
+                .map_err(map_sqlx_err)?
+                .rows_affected(),
+            #[cfg(feature = "mysql")]
+            SqlPool::MySql(pool) => sqlx::query("DELETE FROM xdisk_proxies WHERE proxy_id = ?")
+                .bind(id)
+                .execute(pool)
+                .await
+                .map_err(map_sqlx_err)?
+                .rows_affected(),
+        };
+        Ok(affected > 0)
+    }
+
+    async fn list_proxies(&self) -> VfsResult<Vec<ProxySummary>> {
+        let sql =
+            "SELECT encrypted_profile, updated_at_ms FROM xdisk_proxies ORDER BY proxy_id ASC";
+        let mut raw_rows: Vec<(Vec<u8>, i64)> = Vec::new();
+        match &self.pool {
+            #[cfg(feature = "sqlite")]
+            SqlPool::Sqlite(pool) => {
+                let rows = sqlx::query(sql)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                for row in rows {
+                    raw_rows.push((
+                        row.try_get("encrypted_profile").map_err(map_sqlx_err)?,
+                        row.try_get("updated_at_ms").map_err(map_sqlx_err)?,
+                    ));
+                }
+            }
+            #[cfg(feature = "postgres")]
+            SqlPool::Postgres(pool) => {
+                let rows = sqlx::query(sql)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                for row in rows {
+                    raw_rows.push((
+                        row.try_get("encrypted_profile").map_err(map_sqlx_err)?,
+                        row.try_get("updated_at_ms").map_err(map_sqlx_err)?,
+                    ));
+                }
+            }
+            #[cfg(feature = "mysql")]
+            SqlPool::MySql(pool) => {
+                let rows = sqlx::query(sql)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                for row in rows {
+                    raw_rows.push((
+                        row.try_get("encrypted_profile").map_err(map_sqlx_err)?,
+                        row.try_get("updated_at_ms").map_err(map_sqlx_err)?,
+                    ));
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (encrypted, updated_at_ms) in raw_rows {
+            let plaintext = self.decrypt(&encrypted)?;
+            let mut profile: ProxyProfile = serde_json::from_slice(&plaintext)
+                .map_err(|e| VfsError::Internal(format!("failed to decode proxy profile: {e}")))?;
+            profile.updated_at_ms = updated_at_ms;
+            out.push(profile.to_summary());
         }
         Ok(out)
     }
@@ -762,7 +1063,7 @@ mod tests {
         );
 
         store
-            .save_mount("/r2", "s3-r2", DriverKind::S3, mount_cfg)
+            .save_mount("/r2", "s3-r2", DriverKind::S3, mount_cfg, None)
             .await
             .expect("save_mount");
 
@@ -819,6 +1120,83 @@ mod tests {
             Some(b"tok-123".to_vec())
         );
         assert_eq!(store.list_secrets().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_file_store_encrypts_proxies_and_mount_proxy_binding() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("x-disk-proxy.db");
+        let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+        let right_key = derive_master_key("proxy-master-key");
+        let wrong_key = derive_master_key("wrong-proxy-master-key");
+        let proxy_password = b"super-secret-socks-password";
+
+        let store = SqlSecretStore::connect(&db_url, right_key)
+            .await
+            .expect("connect sqlite store");
+
+        let profile = ProxyProfile {
+            id: "hk-socks".to_string(),
+            name: "HK SOCKS5h".to_string(),
+            protocol: x_disk_spec::ProxyProtocol::Socks5h,
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            username: Some("proxy-user".to_string()),
+            password: Some(x_disk_spec::SecretString::new(
+                "super-secret-socks-password",
+            )),
+            no_proxy: Some("localhost".to_string()),
+            description: Some("Google Drive tunnel".to_string()),
+            updated_at_ms: 0,
+        };
+        let summary = store.put_proxy(&profile).await.expect("put_proxy");
+        assert_eq!(summary.id, "hk-socks");
+        assert!(summary.has_password);
+        assert_eq!(summary.endpoint, "socks5h://127.0.0.1:1080");
+
+        let fetched = store.get_proxy("hk-socks").await.unwrap().unwrap();
+        assert_eq!(
+            fetched.password.as_ref().unwrap().expose_secret(),
+            "super-secret-socks-password"
+        );
+        assert_eq!(store.list_proxies().await.unwrap().len(), 1);
+
+        let mount_cfg = br#"{"kind":"g_drive","client_id":"cid"}"#;
+        store
+            .save_mount(
+                "/gdrive",
+                "gd-1",
+                DriverKind::GDrive,
+                mount_cfg,
+                Some("hk-socks"),
+            )
+            .await
+            .expect("save_mount with proxy");
+        let mounts = store.list_mounts().await.unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].proxy_id.as_deref(), Some("hk-socks"));
+        let decoded_cfg: serde_json::Value =
+            serde_json::from_slice(&mounts[0].config_json).unwrap();
+        assert_eq!(decoded_cfg["kind"], "g_drive");
+        assert_eq!(decoded_cfg["client_id"], "cid");
+        drop(store);
+
+        let raw_bytes = std::fs::read(&db_path).expect("read sqlite file");
+        assert!(!raw_bytes
+            .windows(proxy_password.len())
+            .any(|w| w == proxy_password));
+
+        let bad_store = SqlSecretStore::connect(&db_url, wrong_key).await.unwrap();
+        assert!(matches!(
+            bad_store.get_proxy("hk-socks").await,
+            Err(VfsError::PermissionDenied(_))
+        ));
+        drop(bad_store);
+
+        let reopened = SqlSecretStore::connect(&db_url, right_key).await.unwrap();
+        assert!(reopened.delete_proxy("hk-socks").await.unwrap());
+        assert!(reopened.list_proxies().await.unwrap().is_empty());
     }
 
     #[tokio::test]

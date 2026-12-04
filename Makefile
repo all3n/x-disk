@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-release install install-link link uninstall serve start stop restart status logs health drivers spec fmt test deps-check check clean
+.PHONY: help build build-release install install-link link uninstall serve start stop restart status logs health drivers spec web-install web-dev web-build web-check fmt test deps-check check clean
 
 help:
 	@./manager help
@@ -49,6 +49,18 @@ drivers:
 
 spec:
 	@./manager spec
+
+web-install:
+	@./manager web-install
+
+web-dev:
+	@./manager web-dev
+
+web-build:
+	@./manager web-build
+
+web-check:
+	@./manager web-check
 
 fmt:
 	@./manager fmt

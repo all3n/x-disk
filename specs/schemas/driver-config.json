@@ -14,15 +14,28 @@
         "properties": {
           "readonly": {
             "default": false,
+            "description": "是否设为只读模式（开启后禁止写入与删除）",
             "type": "boolean"
           }
         },
         "title": "MemoryDriverConfig",
         "type": "object"
       },
+      "credential_import": null,
       "description": "Ephemeral in-memory driver for demos and conformance testing.",
       "display_name": "In-Memory VFS",
-      "kind": "memory"
+      "kind": "memory",
+      "oauth_flow": null,
+      "setup_guide": {
+        "doc_url": null,
+        "steps": [
+          "设置虚拟挂载路径（例如 /demo），点击确认即可挂载。",
+          "如需防止误改数据，可开启 readonly 只读开关。"
+        ],
+        "summary": "零配置内存临时存储源，适合功能演示、WebDAV 联调与自动化测试。",
+        "warning": "服务重启后内存盘内的数据会清空，请勿存放重要文件。"
+      },
+      "supports_proxy": false
     },
     {
       "capabilities": {
@@ -37,9 +50,11 @@
         "properties": {
           "readonly": {
             "default": false,
+            "description": "是否设为只读模式（防止误删宿主机文件）",
             "type": "boolean"
           },
           "root_dir": {
+            "description": "宿主机本地目录绝对路径或相对路径",
             "type": "string"
           }
         },
@@ -49,9 +64,21 @@
         "title": "LocalDriverConfig",
         "type": "object"
       },
+      "credential_import": null,
       "description": "Maps a host filesystem directory into the x-disk namespace.",
       "display_name": "Local Directory",
-      "kind": "local"
+      "kind": "local",
+      "oauth_flow": null,
+      "setup_guide": {
+        "doc_url": null,
+        "steps": [
+          "准备宿主机上已存在的目标目录路径（例如 /Users/demo/share）。",
+          "填写 root_dir，测试阶段建议先开启 readonly 以避免误删宿主机文件。"
+        ],
+        "summary": "将宿主机本地目录映射进 x-disk 统一命名空间，支持 Range 随机读与目录锁边界防护。",
+        "warning": "禁止挂载包含敏感私钥或系统根目录的路径；x-disk 会在驱动边界拦截符号链接逃逸。"
+      },
+      "supports_proxy": false
     },
     {
       "capabilities": {
@@ -71,29 +98,40 @@
         "description": "Configuration schema for S3-compatible / Cloudflare R2 backends.",
         "properties": {
           "access_key_id": {
+            "description": "具备目标 Bucket 读写权限的 Access Key ID",
             "type": "string"
           },
           "bucket": {
+            "description": "目标存储桶（Bucket）名称",
             "type": "string"
           },
           "enable_direct_link": {
             "default": false,
+            "description": "开启后 WebDAV GET/HEAD 优先返回 302 预签名直链",
             "type": "boolean"
           },
           "endpoint": {
+            "description": "S3 兼容服务端点，如 https://<ACCOUNT_ID>.r2.cloudflarestorage.com 或 http://127.0.0.1:9000",
             "type": "string"
           },
           "prefix": {
+            "description": "可选桶内子路径前缀，强烈建议填专用测试前缀以隔离数据",
             "type": [
               "string",
               "null"
             ]
           },
           "region": {
+            "description": "区域标识（Cloudflare R2 填 auto，AWS S3 填对应区域）",
             "type": "string"
           },
           "secret_access_key": {
-            "$ref": "#/definitions/SecretString"
+            "allOf": [
+              {
+                "$ref": "#/definitions/SecretString"
+              }
+            ],
+            "description": "对应的 Secret Access Key（建议托管至密钥库后填写 secret://<key>）"
           }
         },
         "required": [
@@ -106,9 +144,23 @@
         "title": "S3DriverConfig",
         "type": "object"
       },
+      "credential_import": null,
       "description": "S3-compatible object storage with optional 302 presigned direct links.",
       "display_name": "Cloudflare R2 / S3",
-      "kind": "s3"
+      "kind": "s3",
+      "oauth_flow": null,
+      "setup_guide": {
+        "doc_url": "https://developers.cloudflare.com/r2/api/s3/api/",
+        "steps": [
+          "在对象存储控制台创建专用测试 Bucket，并生成仅限该桶读写的 AccessKey / SecretKey。",
+          "先在「加密密钥」页录入 SecretKey（如 r2-sk），此处 secret_access_key 填入 secret://r2-sk。",
+          "Cloudflare R2 的 region 填 auto，endpoint 填 https://<ACCOUNT_ID>.r2.cloudflarestorage.com。",
+          "建议设置 prefix（如 x-disk-test）隔离目录；如需 Infuse/WebDAV 直连下载，开启 enable_direct_link。"
+        ],
+        "summary": "通过 Apache OpenDAL S3 驱动接入 Cloudflare R2、AWS S3 或本地 MinIO，支持 302 预签名直链。",
+        "warning": "若用于生产桶，请务必配置 prefix 前缀隔离测试文件。"
+      },
+      "supports_proxy": true
     },
     {
       "capabilities": {
@@ -128,15 +180,27 @@
         "description": "Configuration schema for Google Drive OAuth 2.0 backends.",
         "properties": {
           "client_id": {
+            "description": "Google Cloud Console 创建的 OAuth 2.0 Client ID",
             "type": "string"
           },
           "client_secret": {
-            "$ref": "#/definitions/SecretString"
+            "allOf": [
+              {
+                "$ref": "#/definitions/SecretString"
+              }
+            ],
+            "description": "OAuth 2.0 Client Secret（建议填写 secret://<key>）"
           },
           "refresh_token": {
-            "$ref": "#/definitions/SecretString"
+            "allOf": [
+              {
+                "$ref": "#/definitions/SecretString"
+              }
+            ],
+            "description": "具备 Drive 读写权限的 Refresh Token（建议填写 secret://<key>）"
           },
           "root_folder_id": {
+            "description": "可选专用文件夹 Folder ID，用于隔离测试根目录",
             "type": [
               "string",
               "null"
@@ -151,9 +215,228 @@
         "title": "GDriveDriverConfig",
         "type": "object"
       },
+      "credential_import": {
+        "accept": ".json,application/json",
+        "auth_tips": [
+          "遇到 403: access_denied（尚未完成 Google 验证流程）：请到 Google Cloud Console → Google Auth Platform → 目标对象 (Audience)（旧版为 OAuth 同意屏幕）→ 测试用户 (Test users)，将当前登录的 Gmail 邮箱手动添加并保存（开发者本人账号也必须添加）。",
+          "遇到「Google 尚未验证此应用」警告页：个人自用无需提交官方验证，点击左下角「高级 (Advanced)」→「转至应用（不安全）」继续授权即可。",
+          "防止 refresh_token 7 天后过期：测试中 (Testing) 状态签发的 refresh_token 仅 7 天有效；长期自用可在「目标对象 (Audience)」点击「发布应用 (Publish app)」切为正式版 (In production)，无需审核。"
+        ],
+        "description": "支持 Google Cloud Console 下载的 installed / web 客户端凭据、authorized_user ADC 文件或扁平 OAuth JSON；缺少 refresh_token 时可生成授权链接并换取。",
+        "exchange_endpoint": "/api/v1/drivers/g_drive/exchange-code",
+        "label": "导入 Google OAuth 凭据 JSON",
+        "parse_endpoint": "/api/v1/drivers/g_drive/parse-oauth-json",
+        "supports_auth_code_exchange": true
+      },
       "description": "Google Drive backend using OAuth 2.0 refresh token rotation.",
       "display_name": "Google Drive",
-      "kind": "g_drive"
+      "kind": "g_drive",
+      "oauth_flow": null,
+      "setup_guide": {
+        "doc_url": "https://developers.google.com/drive/api/guides/about-sdk",
+        "steps": [
+          "在 Google Cloud Console 创建项目并启用 Google Drive API，创建「OAuth 客户端 ID」（推荐桌面应用类型 / installed）并下载 JSON 凭据文件。",
+          "【关键】进入 Google Auth Platform → 目标对象 (Audience)（旧版菜单：API 和服务 → OAuth 同意屏幕）→ 测试用户 (Test users)，点击 + ADD USERS 将你当前登录的 Gmail 邮箱加入测试名单并保存（项目开发者本人也必须手动添加，否则授权会报 403: access_denied）。",
+          "在下方点击上传或粘贴该 OAuth JSON 文件（或 gcloud ADC authorized_user JSON），系统将自动识别并回填字段；若不含 refresh_token，点击生成的授权链接后，遇到「Google 尚未验证此应用」可点左下角「高级 (Advanced)」→「转至应用（不安全）」继续授权，再粘贴 code 或回调 URL 一键换取 refresh_token。",
+          "建议先在「加密密钥」页托管 client_secret 与 refresh_token（secret://<key>），并在 Google Drive 新建专用测试文件夹填入 root_folder_id。"
+        ],
+        "summary": "使用 OAuth 2.0 Refresh Token 自动轮换凭据接入 Google Drive，配合 moka 缓存降低 API 配额消耗。",
+        "warning": "1) Testing（测试中）状态签发的 refresh_token 仅 7 天有效；长期个人自用可在「目标对象 (Audience)」点击「发布应用 (Publish app)」切为 In production（无需审核即可避免 7 天过期）。2) 请勿上传 Service Account JSON；未配置 root_folder_id 时勿运行大批量写入/删除测试。"
+      },
+      "supports_proxy": true
+    },
+    {
+      "capabilities": {
+        "case_insensitive": false,
+        "supports_direct_link": false,
+        "supports_range_read": true,
+        "supports_write": true
+      },
+      "config_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "SecretString": {
+            "format": "password",
+            "type": "string"
+          }
+        },
+        "description": "Configuration schema for Baidu Netdisk (xpan OAuth 2.0 + concurrent Range proxy).",
+        "properties": {
+          "app_key": {
+            "description": "百度网盘开放平台应用 AppKey",
+            "type": "string"
+          },
+          "chunk_size_bytes": {
+            "description": "分块并发拉取块大小（字节，建议 4–8 MB，默认 4194304）",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "concurrency": {
+            "description": "单文件 Range 并发拉取数（默认 4）",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "refresh_token": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/SecretString"
+              }
+            ],
+            "description": "OAuth 2.0 Refresh Token（百度控制台不直接提供，可通过界面内置 OAuth 助手一键扫码换取，或通过 secret://<key> 引用）"
+          },
+          "root_path": {
+            "description": "网盘挂载根目录（例如 /apps/x-disk，留空默认为 /）",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret_key": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/SecretString"
+              }
+            ],
+            "description": "百度网盘开放平台应用 SecretKey（建议通过 secret://<key> 引用）"
+          },
+          "user_agent": {
+            "description": "代理拉取固定 User-Agent（默认 pan.baidu.com）",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "app_key",
+          "refresh_token",
+          "secret_key"
+        ],
+        "title": "BaiduDriverConfig",
+        "type": "object"
+      },
+      "credential_import": null,
+      "description": "Native Rust xpan driver with fixed User-Agent and concurrent chunked Range proxy.",
+      "display_name": "百度网盘 (Baidu Netdisk)",
+      "kind": "baidu",
+      "oauth_flow": {
+        "auth_tips": [
+          "默认使用 redirect_uri=oob 带外授权，无需自备公网回调域名；若你在百度开放平台应用设置中固定了其他授权回调页，可在下方展开修改 redirect_uri 保持一致。",
+          "授权码 code 单次有效且有效期较短（通常几分钟），获取后请尽快粘贴换取。",
+          "Secret Key 支持直接输入或填 secret://<key>（后端会从加密密钥库自动解析后再向百度换取 Token）。",
+          "注意：百度网盘个人开发者应用默认仅可访问 /apps/<应用名称> 沙盒目录，建议将该路径填入 Root Path。"
+        ],
+        "authorize_button_label": "1. 打开百度网盘授权页（支持扫码）",
+        "authorize_url_template": "https://openapi.baidu.com/oauth/2.0/authorize?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&scope=basic,netdisk&display=popup&qrcode=1",
+        "client_id_field": "app_key",
+        "client_secret_field": "secret_key",
+        "code_placeholder": "2. 粘贴百度页面显示的授权码 code（或完整回调 URL）",
+        "default_redirect_uri": "oob",
+        "description": "百度网盘开放平台控制台仅提供 AppKey 与 SecretKey（不含 Refresh Token）。先在上方填入 App Key 与 Secret Key，点击授权页扫码登录后粘贴页面显示的授权码 code，即可自动换取并回填 Refresh Token。",
+        "exchange_endpoint": "/api/v1/drivers/baidu/exchange-code",
+        "label": "百度网盘 OAuth 2.0 一键获取 Refresh Token",
+        "target_field": "refresh_token"
+      },
+      "setup_guide": {
+        "doc_url": "https://pan.baidu.com/union/doc/",
+        "steps": [
+          "登录百度网盘开放平台控制台创建应用，取得 AppKey 与 SecretKey（控制台本身不直接展示 Refresh Token）。",
+          "在下方表单填入 App Key 与 Secret Key（可先托管为 secret://baidu-sk），然后点击内置的「打开百度网盘授权页」扫码登录并复制授权码 code，一键换取并回填 Refresh Token。",
+          "若使用 CLI，可执行 x-disk mounts add-baidu --app-key ... --secret-key ... --auth-code <CODE> 自动换取并挂载。",
+          "建议设置 root_path 为应用沙盒目录（如 /apps/<你的应用名称>），chunk_size_bytes 默认 4194304 (4MB)、concurrency 默认 4。"
+        ],
+        "summary": "原生 Rust 百度网盘驱动：使用开放平台 OAuth2 Refresh Token，强制走 Proxy Stream 注入固定 User-Agent 并按 4–8 MB 并发 Range 分块拉取以缓解单连接限速。",
+        "warning": "切勿使用高并发（建议 concurrency <= 6）或频繁全盘扫描，避免触发百度网盘风控或 429 限流。"
+      },
+      "supports_proxy": true
+    },
+    {
+      "capabilities": {
+        "case_insensitive": false,
+        "supports_direct_link": false,
+        "supports_range_read": true,
+        "supports_write": true
+      },
+      "config_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "SecretString": {
+            "format": "password",
+            "type": "string"
+          }
+        },
+        "description": "Configuration schema for Quark Netdisk (Cookie heartbeat + Proxy Stream).",
+        "properties": {
+          "cookie": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/SecretString"
+              }
+            ],
+            "description": "夸克网盘网页端完整 Cookie（建议托管至加密密钥库并用 secret://<key> 引用）"
+          },
+          "heartbeat_interval_secs": {
+            "description": "Cookie 保活心跳间隔（秒，默认 1800；填 0 关闭后台心跳）",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "referer": {
+            "description": "代理流 Referer 请求头（默认 https://pan.quark.cn/）",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "root_fid": {
+            "description": "根目录文件夹 fid（留空或填 0 表示网盘根目录）",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user_agent": {
+            "description": "代理流 User-Agent 请求头（默认桌面浏览器 UA）",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "cookie"
+        ],
+        "title": "QuarkDriverConfig",
+        "type": "object"
+      },
+      "credential_import": null,
+      "description": "Native Rust driver with Cookie heartbeat alerts and Referer/Cookie Proxy Stream.",
+      "display_name": "夸克网盘 (Quark Netdisk)",
+      "kind": "quark",
+      "oauth_flow": null,
+      "setup_guide": {
+        "doc_url": "https://pan.quark.cn/",
+        "steps": [
+          "浏览器登录夸克网盘网页版（https://pan.quark.cn/），打开开发者工具（F12 -> Network）。",
+          "点击任意文件夹，在请求头中复制完整的 Cookie 字符串（需包含 __pus / __kp / __puus 等登录态字段）。",
+          "先在「加密密钥」页保存为 quark-cookie（AEAD 加密存储），挂载表单中填入 secret://quark-cookie。",
+          "建议在夸克网盘创建专用测试文件夹，从 URL 末段复制其 fid 填入 root_fid（留空或 0 为网盘根目录）。"
+        ],
+        "summary": "原生 Rust 夸克网盘驱动：支持定时 Cookie 心跳保活与失效告警，强制走 Proxy Stream 补齐 Referer / Cookie 头，适配视频拖动播放。",
+        "warning": "Cookie 具备完整账号登录权限，严禁明文粘贴进脚本或提交 Git；若心跳检测失效（日志出现 quark_cookie_expired），请在「加密密钥」更新 quark-cookie 并重新挂载。"
+      },
+      "supports_proxy": true
     }
   ],
   "version": "0.1.0"

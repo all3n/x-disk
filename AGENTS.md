@@ -1,6 +1,6 @@
 # x-disk 项目工程指南与协作规范
 
-> **当前仓库状态**：Phase 1 核心骨架已初始化并验证，已落地 `specs/` 契约目录与 6 个工作区 Crate（`x-disk-spec`、`x-disk-core`、`x-disk-drivers`、`x-disk-proto-webdav`、`x-disk-api`、`x-disk-cli`）；Phase 2–4 模块（`x-disk-cache`、`x-disk-proto-fuse`、`x-disk-proto-smb`、`x-disk-proto-dlna`、`x-disk-plugin-host`）及前端工程 `web/` 尚待后续阶段落地，请勿假设未创建模块已存在。
+> **当前仓库状态**：Phase 1 核心骨架与 `web/` 前端控制台 MVP 已初始化并验证，已落地 `specs/` 契约目录、6 个工作区 Crate（`x-disk-spec`、`x-disk-core`、`x-disk-drivers`、`x-disk-proto-webdav`、`x-disk-api`、`x-disk-cli`）及 React + Ant Design + AntV (G2/S2) 前端控制台 `web/`（由 `x-disk serve` 自动托管 `web/dist`）；Phase 2–4 模块（`x-disk-cache`、`x-disk-proto-fuse`、`x-disk-proto-smb`、`x-disk-proto-dlna`、`x-disk-plugin-host`）尚待后续阶段落地，请勿假设未创建模块已存在。
 
 ## 1. 项目概述
 
@@ -91,5 +91,5 @@ x-disk/
 - **变更验证**：
   - Rust 工作区：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含 `vfs-conformance`；若本地安装 `cargo-nextest`，可运行 `cargo nextest run`）。
   - 契约同步：涉及 `specs/` 变更时，运行 `cargo run -p x-disk-cli -- spec export --out-dir specs` 同步 OpenAPI / JSON Schema，并核对 WIT 与文档一致。
-  - 前端工程（`web/`，待 Phase 3 初始化后启用）：TypeScript 类型检查与 Vite 构建校验。
+  - 前端工程（`web/`）：`pnpm --dir web run typecheck` 与 `pnpm --dir web run build`（或运行 `./manager web-check` / `./manager check`）。
 - **文档边界**：严格遵守单向解耦与最小变更原则；未明确要求时，不修改与当前任务无关的注释、契约或设计文档（如 `x_disk.html`）。

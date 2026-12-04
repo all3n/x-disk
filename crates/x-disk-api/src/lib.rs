@@ -1,6 +1,7 @@
 //! Control-plane REST & SSE API built with Axum and Utoipa compile-time OpenAPI 3.1 derivation.
 //! Strictly depends only on `x-disk-spec` and `x-disk-core`.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -10,20 +11,30 @@ use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
 use futures::StreamExt;
+use sha2::{Digest, Sha256};
+use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use utoipa::OpenApi;
 use x_disk_core::{DriverFactory, SecretStore, VfsPath, VfsService};
 use x_disk_spec::{
-    ApiError, CreateMountRequest, DatabaseKind, DriverCapabilities, DriverConfig, DriverKind,
-    DriverSchemaDescriptor, DriverSchemasResponse, EntryKind, EntryMeta, GDriveDriverConfig,
+    parse_google_oauth_json, ApiError, AuthLoginRequest, AuthStatusResponse, BaiduDriverConfig,
+    CreateMountRequest, DatabaseKind, DriverCapabilities, DriverConfig, DriverCredentialImport,
+    DriverKind, DriverOAuthFlow, DriverSchemaDescriptor, DriverSchemasResponse, DriverSetupGuide,
+    EntryKind, EntryMeta, ExchangeBaiduOAuthCodeRequest, ExchangeBaiduOAuthCodeResponse,
+    ExchangeGoogleOAuthCodeRequest, ExchangeGoogleOAuthCodeResponse, GDriveDriverConfig,
     HealthResponse, ListEntriesQuery, ListEntriesResponse, LocalDriverConfig, MemoryDriverConfig,
-    MetricsSnapshot, MountInfo, PutSecretRequest, S3DriverConfig, SecretListResponse, SecretString,
-    SecretSummary, UnmountQuery, VfsError, VfsResult,
+    MetricsSnapshot, MountConfigSnapshot, MountInfo, ParseCredentialFileRequest,
+    ParseCredentialFileResponse, ProxyListResponse, ProxyProfile, ProxyProtocol, ProxySummary,
+    PutProxyRequest, PutSecretRequest, QuarkDriverConfig, S3DriverConfig, SecretListResponse,
+    SecretString, SecretSummary, UnmountQuery, VfsError, VfsResult,
 };
+
+const SESSION_COOKIE_NAME: &str = "x_disk_session";
+const SESSION_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// Shared runtime state injected into control-plane handlers.
 #[derive(Clone)]
@@ -45,13 +56,24 @@ pub struct ApiState {
     ),
     paths(
         get_health,
+        get_auth_status,
+        login_auth,
+        logout_auth,
         get_driver_schemas,
+        parse_google_oauth_json_handler,
+        exchange_google_oauth_code,
+        exchange_baidu_oauth_code,
         get_mounts,
+        get_mount_config,
         create_mount,
+        update_mount,
         delete_mount,
         list_secrets,
         put_secret,
         delete_secret,
+        list_proxies,
+        put_proxy,
+        delete_proxy,
         list_fs_entries,
         stat_fs_entry,
         get_openapi_json,
@@ -59,9 +81,14 @@ pub struct ApiState {
     ),
     components(schemas(
         HealthResponse,
+        AuthLoginRequest,
+        AuthStatusResponse,
         DatabaseKind,
         DriverSchemasResponse,
         DriverSchemaDescriptor,
+        DriverCredentialImport,
+        DriverOAuthFlow,
+        DriverSetupGuide,
         DriverKind,
         DriverCapabilities,
         DriverConfig,
@@ -69,11 +96,24 @@ pub struct ApiState {
         LocalDriverConfig,
         S3DriverConfig,
         GDriveDriverConfig,
+        BaiduDriverConfig,
+        QuarkDriverConfig,
+        ParseCredentialFileRequest,
+        ParseCredentialFileResponse,
+        ExchangeGoogleOAuthCodeRequest,
+        ExchangeGoogleOAuthCodeResponse,
+        ExchangeBaiduOAuthCodeRequest,
+        ExchangeBaiduOAuthCodeResponse,
         CreateMountRequest,
+        MountConfigSnapshot,
         MountInfo,
         SecretSummary,
         PutSecretRequest,
         SecretListResponse,
+        ProxyProtocol,
+        ProxySummary,
+        PutProxyRequest,
+        ProxyListResponse,
         ListEntriesResponse,
         EntryMeta,
         EntryKind,
@@ -115,20 +155,42 @@ pub fn api_router(state: ApiState) -> Router {
 
     Router::new()
         .route("/api/v1/health", get(get_health))
+        .route("/api/v1/auth/status", get(get_auth_status))
+        .route("/api/v1/auth/login", post(login_auth))
+        .route("/api/v1/auth/logout", post(logout_auth))
         .route("/api/v1/drivers/schemas", get(get_driver_schemas))
         .route(
-            "/api/v1/mounts",
-            get(get_mounts).post(create_mount).delete(delete_mount),
+            "/api/v1/drivers/g_drive/parse-oauth-json",
+            post(parse_google_oauth_json_handler),
         )
+        .route(
+            "/api/v1/drivers/g_drive/exchange-code",
+            post(exchange_google_oauth_code),
+        )
+        .route(
+            "/api/v1/drivers/baidu/exchange-code",
+            post(exchange_baidu_oauth_code),
+        )
+        .route(
+            "/api/v1/mounts",
+            get(get_mounts)
+                .post(create_mount)
+                .put(update_mount)
+                .delete(delete_mount),
+        )
+        .route("/api/v1/mounts/config", get(get_mount_config))
         .route("/api/v1/secrets", get(list_secrets))
         .route(
             "/api/v1/secrets/{key}",
             put(put_secret).delete(delete_secret),
         )
+        .route("/api/v1/proxies", get(list_proxies))
+        .route("/api/v1/proxies/{id}", put(put_proxy).delete(delete_proxy))
         .route("/api/v1/fs/list", get(list_fs_entries))
         .route("/api/v1/fs/stat", get(stat_fs_entry))
         .route("/api/v1/openapi.json", get(get_openapi_json))
         .route("/api/v1/metrics/stream", get(stream_metrics))
+        .layer(CorsLayer::permissive())
         .layer(trace_layer)
         .with_state(state)
 }
@@ -151,6 +213,86 @@ async fn get_health(State(state): State<ApiState>) -> Json<HealthResponse> {
 
 #[utoipa::path(
     get,
+    path = "/api/v1/auth/status",
+    responses(
+        (status = 200, description = "Current authentication status via Bearer header or HttpOnly session cookie", body = AuthStatusResponse)
+    )
+)]
+async fn get_auth_status(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Json<AuthStatusResponse> {
+    Json(inspect_auth(&state, &headers))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/login",
+    request_body = AuthLoginRequest,
+    responses(
+        (status = 200, description = "Authenticated; issues 30-day HttpOnly SameSite=Lax session cookie", body = AuthStatusResponse),
+        (status = 401, description = "Invalid API token", body = ApiError)
+    )
+)]
+async fn login_auth(State(state): State<ApiState>, Json(req): Json<AuthLoginRequest>) -> Response {
+    let Some(expected) = &state.api_token else {
+        return Json(AuthStatusResponse {
+            auth_required: false,
+            authenticated: true,
+            auth_method: Some("none".to_string()),
+        })
+        .into_response();
+    };
+
+    if !constant_time_eq(
+        req.token.expose_secret().trim().as_bytes(),
+        expected.expose_secret().as_bytes(),
+    ) {
+        return api_error_response(&VfsError::AuthExpired("invalid API token".to_string()));
+    }
+
+    let cookie_val = derive_session_cookie_value(expected.expose_secret());
+    let set_cookie = format!(
+        "{SESSION_COOKIE_NAME}={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_MAX_AGE_SECS}"
+    );
+    (
+        [(header::SET_COOKIE, set_cookie)],
+        Json(AuthStatusResponse {
+            auth_required: true,
+            authenticated: true,
+            auth_method: Some("cookie".to_string()),
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/logout",
+    responses(
+        (status = 200, description = "Clears HttpOnly browser session cookie", body = AuthStatusResponse)
+    )
+)]
+async fn logout_auth(State(state): State<ApiState>) -> Response {
+    let clear_cookie = format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    let auth_required = state.api_token.is_some();
+    (
+        [(header::SET_COOKIE, clear_cookie)],
+        Json(AuthStatusResponse {
+            auth_required,
+            authenticated: !auth_required,
+            auth_method: if auth_required {
+                None
+            } else {
+                Some("none".to_string())
+            },
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    get,
     path = "/api/v1/drivers/schemas",
     responses(
         (status = 200, description = "Dynamic JSON Schema catalog for all supported storage drivers", body = DriverSchemasResponse)
@@ -163,6 +305,312 @@ async fn get_driver_schemas(State(state): State<ApiState>) -> Json<DriverSchemas
 }
 
 #[utoipa::path(
+    post,
+    path = "/api/v1/drivers/g_drive/parse-oauth-json",
+    request_body = ParseCredentialFileRequest,
+    responses(
+        (status = 200, description = "Recognized Google OAuth / ADC JSON fields and optional consent URL", body = ParseCredentialFileResponse),
+        (status = 400, description = "Invalid or unsupported JSON credential file", body = ApiError)
+    )
+)]
+async fn parse_google_oauth_json_handler(Json(req): Json<ParseCredentialFileRequest>) -> Response {
+    match parse_google_oauth_json(req.raw_json.expose_secret()) {
+        Ok(parsed) => (
+            StatusCode::OK,
+            Json(ParseCredentialFileResponse::from(parsed)),
+        )
+            .into_response(),
+        Err(err) => api_error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/drivers/g_drive/exchange-code",
+    request_body = ExchangeGoogleOAuthCodeRequest,
+    responses(
+        (status = 200, description = "Exchanged authorization code for Google Drive refresh_token", body = ExchangeGoogleOAuthCodeResponse),
+        (status = 400, description = "Invalid parameters, disallowed token_uri, or missing refresh_token", body = ApiError),
+        (status = 401, description = "Missing or invalid Bearer token", body = ApiError),
+        (status = 502, description = "Google OAuth token endpoint rejected the exchange request", body = ApiError)
+    )
+)]
+async fn exchange_google_oauth_code(
+    _auth: RequireAuth,
+    State(state): State<ApiState>,
+    Json(req): Json<ExchangeGoogleOAuthCodeRequest>,
+) -> Response {
+    let client_id = req.client_id.trim();
+    if client_id.is_empty() {
+        return api_error_response(&VfsError::InvalidPath("client_id 不能为空".to_string()));
+    }
+    let code = req.code.expose_secret().trim();
+    if code.is_empty() {
+        return api_error_response(&VfsError::InvalidPath("授权码 code 不能为空".to_string()));
+    }
+
+    let client_secret =
+        match resolve_secret_or_literal(&req.client_secret, state.secret_store.as_deref()).await {
+            Ok(s) if !s.trim().is_empty() => s,
+            Ok(_) => {
+                return api_error_response(&VfsError::InvalidPath(
+                    "client_secret 不能为空".to_string(),
+                ))
+            }
+            Err(err) => return api_error_response(&err),
+        };
+
+    let token_uri = match validate_google_token_uri(req.token_uri.as_deref()) {
+        Ok(uri) => uri,
+        Err(err) => return api_error_response(&err),
+    };
+    let redirect_uri = req
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http://localhost");
+
+    let resolved_proxy =
+        match resolve_proxy_profile(req.proxy_id.as_deref(), state.secret_store.as_deref()).await {
+            Ok(p) => p,
+            Err(err) => return api_error_response(&err),
+        };
+
+    let http = match build_api_http_client(resolved_proxy.as_ref(), Duration::from_secs(15)) {
+        Ok(c) => c,
+        Err(err) => return api_error_response(&err),
+    };
+
+    let resp = match http
+        .post(&token_uri)
+        .form(&[
+            ("client_id", client_id),
+            ("client_secret", client_secret.trim()),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("grant_type", "authorization_code"),
+        ])
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return api_error_response(&VfsError::Backend(format!(
+                "请求 Google OAuth Token 接口失败: {err}"
+            )))
+        }
+    };
+
+    let status = resp.status();
+    let payload: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            return api_error_response(&VfsError::Backend(format!(
+                "解析 Google OAuth Token 响应失败 (HTTP {}): {err}",
+                status.as_u16()
+            )))
+        }
+    };
+
+    if !status.is_success() {
+        let err_code = payload
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("oauth_error");
+        let err_desc = payload
+            .get("error_description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return api_error_response(&VfsError::Backend(format!(
+            "Google OAuth 换取失败 ({} {err_code}): {err_desc}",
+            status.as_u16()
+        )));
+    }
+
+    let Some(refresh_token) = payload
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return api_error_response(&VfsError::InvalidPath(
+            "Google 未返回 refresh_token；请确认授权链接包含 access_type=offline&prompt=consent，并在 Google 账号权限页移除旧授权后重新授权。".to_string(),
+        ));
+    };
+
+    let mut fields = BTreeMap::new();
+    fields.insert("refresh_token".to_string(), refresh_token.clone());
+
+    (
+        StatusCode::OK,
+        Json(ExchangeGoogleOAuthCodeResponse {
+            refresh_token,
+            fields,
+            token_type: payload
+                .get("token_type")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            scope: payload
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            expires_in: payload.get("expires_in").and_then(|v| v.as_u64()),
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/drivers/baidu/exchange-code",
+    request_body = ExchangeBaiduOAuthCodeRequest,
+    responses(
+        (status = 200, description = "Exchanged Baidu Netdisk authorization code for refresh_token", body = ExchangeBaiduOAuthCodeResponse),
+        (status = 400, description = "Invalid parameters, disallowed token_uri, or missing refresh_token", body = ApiError),
+        (status = 401, description = "Missing or invalid Bearer token / session cookie", body = ApiError),
+        (status = 502, description = "Baidu OAuth token endpoint rejected the exchange request", body = ApiError)
+    )
+)]
+async fn exchange_baidu_oauth_code(
+    _auth: RequireAuth,
+    State(state): State<ApiState>,
+    Json(req): Json<ExchangeBaiduOAuthCodeRequest>,
+) -> Response {
+    let client_id = req.client_id.trim();
+    if client_id.is_empty() {
+        return api_error_response(&VfsError::InvalidPath("app_key 不能为空".to_string()));
+    }
+    let code = req.code.expose_secret().trim();
+    if code.is_empty() {
+        return api_error_response(&VfsError::InvalidPath("授权码 code 不能为空".to_string()));
+    }
+
+    let client_secret =
+        match resolve_secret_or_literal(&req.client_secret, state.secret_store.as_deref()).await {
+            Ok(s) if !s.trim().is_empty() => s,
+            Ok(_) => {
+                return api_error_response(&VfsError::InvalidPath(
+                    "secret_key 不能为空".to_string(),
+                ))
+            }
+            Err(err) => return api_error_response(&err),
+        };
+
+    let token_uri = match validate_baidu_token_uri(req.token_uri.as_deref()) {
+        Ok(uri) => uri,
+        Err(err) => return api_error_response(&err),
+    };
+    let redirect_uri = req
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("oob");
+
+    let resolved_proxy =
+        match resolve_proxy_profile(req.proxy_id.as_deref(), state.secret_store.as_deref()).await {
+            Ok(p) => p,
+            Err(err) => return api_error_response(&err),
+        };
+
+    let http = match build_api_http_client(resolved_proxy.as_ref(), Duration::from_secs(15)) {
+        Ok(c) => c,
+        Err(err) => return api_error_response(&err),
+    };
+
+    let resp = match http
+        .get(&token_uri)
+        .query(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", client_id),
+            ("client_secret", client_secret.trim()),
+            ("redirect_uri", redirect_uri),
+        ])
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return api_error_response(&VfsError::Backend(format!(
+                "请求百度 OAuth Token 接口失败: {err}"
+            )))
+        }
+    };
+
+    let status = resp.status();
+    let payload: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            return api_error_response(&VfsError::Backend(format!(
+                "解析百度 OAuth Token 响应失败 (HTTP {}): {err}",
+                status.as_u16()
+            )))
+        }
+    };
+
+    let err_code = payload
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if !status.is_success() || err_code.is_some() {
+        let code_str = err_code.unwrap_or("oauth_error");
+        let err_desc = payload
+            .get("error_description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let hint = if code_str == "redirect_uri_mismatch" {
+            "（请确认 redirect_uri 与百度开放平台应用设置及授权链接一致，默认 oob）"
+        } else if code_str == "invalid_grant" {
+            "（授权码可能已过期或已被使用，请重新打开百度授权页获取新 code）"
+        } else {
+            ""
+        };
+        return api_error_response(&VfsError::Backend(format!(
+            "百度 OAuth 换取失败 ({} {code_str}): {err_desc}{hint}",
+            status.as_u16()
+        )));
+    }
+
+    let Some(refresh_token) = payload
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return api_error_response(&VfsError::InvalidPath(
+            "百度 OAuth 响应未包含 refresh_token，请确认已授权 basic,netdisk 权限后重试。"
+                .to_string(),
+        ));
+    };
+
+    let mut fields = BTreeMap::new();
+    fields.insert("refresh_token".to_string(), refresh_token.clone());
+
+    (
+        StatusCode::OK,
+        Json(ExchangeBaiduOAuthCodeResponse {
+            refresh_token,
+            fields,
+            token_type: payload
+                .get("token_type")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            scope: payload
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            expires_in: payload.get("expires_in").and_then(|v| v.as_u64()),
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
     get,
     path = "/api/v1/mounts",
     responses(
@@ -171,6 +619,79 @@ async fn get_driver_schemas(State(state): State<ApiState>) -> Json<DriverSchemas
 )]
 async fn get_mounts(State(state): State<ApiState>) -> Json<Vec<MountInfo>> {
     Json(state.vfs.mounts())
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/mounts/config",
+    params(UnmountQuery),
+    responses(
+        (status = 200, description = "Sanitized persisted mount configuration for form pre-filling (raw secrets redacted)", body = MountConfigSnapshot),
+        (status = 400, description = "Invalid mount path", body = ApiError),
+        (status = 401, description = "Missing or invalid Bearer token / session cookie", body = ApiError),
+        (status = 404, description = "Persisted mount configuration not found", body = ApiError),
+        (status = 501, description = "Server secret store is not configured", body = ApiError)
+    )
+)]
+async fn get_mount_config(
+    _auth: RequireAuth,
+    State(state): State<ApiState>,
+    Query(query): Query<UnmountQuery>,
+) -> Response {
+    let mount_path = match VfsPath::parse(&query.path) {
+        Ok(p) => p,
+        Err(err) => return api_error_response(&err),
+    };
+    let Some(store) = &state.secret_store else {
+        return api_error_response(&VfsError::Unsupported(
+            "secret store is not enabled on this server".to_string(),
+        ));
+    };
+
+    let mounts = match store.list_mounts().await {
+        Ok(list) => list,
+        Err(err) => return api_error_response(&err),
+    };
+    let Some(pm) = mounts
+        .into_iter()
+        .find(|m| m.mount_path == mount_path.as_str())
+    else {
+        return api_error_response(&VfsError::NotFound(format!(
+            "persisted mount config not found: {mount_path}"
+        )));
+    };
+
+    let cfg: DriverConfig = match serde_json::from_slice(&pm.config_json) {
+        Ok(c) => c,
+        Err(err) => {
+            return api_error_response(&VfsError::Internal(format!(
+                "failed to decode persisted mount config: {err}"
+            )))
+        }
+    };
+    let (config, redacted_secret_fields) = cfg.to_sanitized_json();
+
+    Json(MountConfigSnapshot {
+        mount_path: pm.mount_path,
+        driver_id: pm.driver_id,
+        driver_kind: pm.driver_kind,
+        proxy_id: pm.proxy_id,
+        config,
+        redacted_secret_fields,
+    })
+    .into_response()
+}
+
+fn derive_default_driver_id(mount_path: &VfsPath, kind: DriverKind) -> String {
+    let suffix = mount_path
+        .as_str()
+        .trim_start_matches('/')
+        .replace('/', "-");
+    if suffix.is_empty() {
+        format!("{kind:?}-root").to_lowercase()
+    } else {
+        format!("{kind:?}-{suffix}").to_lowercase()
+    }
 }
 
 #[utoipa::path(
@@ -202,37 +723,51 @@ async fn create_mount(
         ));
     };
 
+    let proxy_id = req
+        .proxy_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let resolved_proxy =
+        match resolve_proxy_profile(proxy_id.as_deref(), state.secret_store.as_deref()).await {
+            Ok(p) => p,
+            Err(err) => return api_error_response(&err),
+        };
+
     let resolved_config =
         match resolve_config_secrets(&req.config, state.secret_store.as_deref()).await {
             Ok(cfg) => cfg,
             Err(err) => return api_error_response(&err),
         };
 
-    let driver_id = req.driver_id.unwrap_or_else(|| {
-        let suffix = mount_path
-            .as_str()
-            .trim_start_matches('/')
-            .replace('/', "-");
-        if suffix.is_empty() {
-            format!("{:?}-root", req.config.kind()).to_lowercase()
-        } else {
-            format!("{:?}-{suffix}", req.config.kind()).to_lowercase()
-        }
-    });
+    let driver_id = req
+        .driver_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| derive_default_driver_id(&mount_path, req.config.kind()));
 
-    let driver = match factory.build(&driver_id, &resolved_config) {
-        Ok(d) => d,
-        Err(err) => return api_error_response(&err),
-    };
+    let driver =
+        match factory.build_with_proxy(&driver_id, &resolved_config, resolved_proxy.as_ref()) {
+            Ok(d) => d,
+            Err(err) => return api_error_response(&err),
+        };
 
     let info = MountInfo {
         mount_path: mount_path.as_str().to_string(),
         driver_kind: driver.driver_kind(),
         driver_id: driver.driver_id().to_string(),
+        proxy_id: proxy_id.clone(),
         capabilities: driver.capabilities(),
     };
 
-    if let Err(err) = state.vfs.mount(mount_path.clone(), driver) {
+    if let Err(err) = state
+        .vfs
+        .mount_with_proxy(mount_path.clone(), driver, proxy_id.clone())
+    {
         return api_error_response(&err);
     }
 
@@ -252,6 +787,7 @@ async fn create_mount(
                 &info.driver_id,
                 info.driver_kind,
                 &raw_json,
+                proxy_id.as_deref(),
             )
             .await
         {
@@ -261,6 +797,131 @@ async fn create_mount(
     }
 
     (StatusCode::CREATED, Json(info)).into_response()
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/mounts",
+    request_body = CreateMountRequest,
+    responses(
+        (status = 200, description = "Mount point updated and hot-reloaded in-place (empty secret fields preserve existing encrypted secrets)", body = MountInfo),
+        (status = 400, description = "Invalid mount path or driver config", body = ApiError),
+        (status = 401, description = "Missing or invalid Bearer token / session cookie", body = ApiError),
+        (status = 404, description = "Referenced secret key or proxy not found", body = ApiError),
+        (status = 501, description = "Driver factory unavailable", body = ApiError)
+    )
+)]
+async fn update_mount(
+    _auth: RequireAuth,
+    State(state): State<ApiState>,
+    Json(req): Json<CreateMountRequest>,
+) -> Response {
+    let mount_path = match VfsPath::parse(&req.mount_path) {
+        Ok(p) => p,
+        Err(err) => return api_error_response(&err),
+    };
+
+    let Some(factory) = &state.driver_factory else {
+        return api_error_response(&VfsError::Unsupported(
+            "dynamic driver mounting is not enabled".to_string(),
+        ));
+    };
+
+    let existing_pm = if let Some(store) = &state.secret_store {
+        match store.list_mounts().await {
+            Ok(list) => list
+                .into_iter()
+                .find(|m| m.mount_path == mount_path.as_str()),
+            Err(err) => return api_error_response(&err),
+        }
+    } else {
+        None
+    };
+
+    let merged_config = if let Some(pm) = &existing_pm {
+        let old_cfg: DriverConfig = match serde_json::from_slice(&pm.config_json) {
+            Ok(c) => c,
+            Err(err) => {
+                return api_error_response(&VfsError::Internal(format!(
+                    "failed to decode existing mount config: {err}"
+                )))
+            }
+        };
+        req.config.merge_empty_secrets_from(&old_cfg)
+    } else {
+        req.config.clone()
+    };
+
+    let proxy_id = req
+        .proxy_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let resolved_proxy =
+        match resolve_proxy_profile(proxy_id.as_deref(), state.secret_store.as_deref()).await {
+            Ok(p) => p,
+            Err(err) => return api_error_response(&err),
+        };
+
+    let resolved_config =
+        match resolve_config_secrets(&merged_config, state.secret_store.as_deref()).await {
+            Ok(cfg) => cfg,
+            Err(err) => return api_error_response(&err),
+        };
+
+    let driver_id = req
+        .driver_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| existing_pm.as_ref().map(|pm| pm.driver_id.clone()))
+        .unwrap_or_else(|| derive_default_driver_id(&mount_path, merged_config.kind()));
+
+    let driver =
+        match factory.build_with_proxy(&driver_id, &resolved_config, resolved_proxy.as_ref()) {
+            Ok(d) => d,
+            Err(err) => return api_error_response(&err),
+        };
+
+    let info = MountInfo {
+        mount_path: mount_path.as_str().to_string(),
+        driver_kind: driver.driver_kind(),
+        driver_id: driver.driver_id().to_string(),
+        proxy_id: proxy_id.clone(),
+        capabilities: driver.capabilities(),
+    };
+
+    if let Some(store) = &state.secret_store {
+        let raw_json = match serde_json::to_vec(&merged_config.to_unredacted_json()) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return api_error_response(&VfsError::Internal(format!(
+                    "failed to encode mount config: {err}"
+                )))
+            }
+        };
+        if let Err(err) = store
+            .save_mount(
+                mount_path.as_str(),
+                &info.driver_id,
+                info.driver_kind,
+                &raw_json,
+                proxy_id.as_deref(),
+            )
+            .await
+        {
+            return api_error_response(&err);
+        }
+    }
+
+    if let Err(err) = state.vfs.remount_with_proxy(mount_path, driver, proxy_id) {
+        return api_error_response(&err);
+    }
+
+    (StatusCode::OK, Json(info)).into_response()
 }
 
 #[utoipa::path(
@@ -398,6 +1059,156 @@ async fn delete_secret(
 
 #[utoipa::path(
     get,
+    path = "/api/v1/proxies",
+    responses(
+        (status = 200, description = "List global proxy profiles (passwords redacted)", body = ProxyListResponse),
+        (status = 401, description = "Missing or invalid Bearer token", body = ApiError),
+        (status = 501, description = "Server secret/proxy store is not configured", body = ApiError)
+    )
+)]
+async fn list_proxies(_auth: RequireAuth, State(state): State<ApiState>) -> Response {
+    let Some(store) = &state.secret_store else {
+        return api_error_response(&VfsError::Unsupported(
+            "secret/proxy store is not enabled on this server".to_string(),
+        ));
+    };
+    match store.list_proxies().await {
+        Ok(proxies) => Json(ProxyListResponse {
+            database_kind: store.database_kind(),
+            proxies,
+        })
+        .into_response(),
+        Err(err) => api_error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/proxies/{id}",
+    params(
+        ("id" = String, Path, description = "Global proxy profile identifier")
+    ),
+    request_body = PutProxyRequest,
+    responses(
+        (status = 200, description = "Proxy profile encrypted and saved", body = ProxySummary),
+        (status = 400, description = "Invalid proxy id, host, or port", body = ApiError),
+        (status = 401, description = "Missing or invalid Bearer token", body = ApiError),
+        (status = 501, description = "Server secret/proxy store is not configured", body = ApiError)
+    )
+)]
+async fn put_proxy(
+    _auth: RequireAuth,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(req): Json<PutProxyRequest>,
+) -> Response {
+    if let Err(err) = validate_secret_key(&id) {
+        return api_error_response(&err);
+    }
+    let Some(store) = &state.secret_store else {
+        return api_error_response(&VfsError::Unsupported(
+            "secret/proxy store is not enabled on this server".to_string(),
+        ));
+    };
+
+    let trimmed_id = id.trim().to_string();
+    let supplied_password = req
+        .password
+        .filter(|p| !p.expose_secret().trim().is_empty());
+    let password = match (supplied_password, req.keep_existing_password) {
+        (Some(p), _) => Some(p),
+        (None, true) => match store.get_proxy(&trimmed_id).await {
+            Ok(existing) => existing.and_then(|e| e.password),
+            Err(err) => return api_error_response(&err),
+        },
+        (None, false) => None,
+    };
+
+    let profile = ProxyProfile {
+        id: trimmed_id,
+        name: req.name,
+        protocol: req.protocol,
+        host: req.host,
+        port: req.port,
+        username: req
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        password,
+        no_proxy: req
+            .no_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        description: req
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        updated_at_ms: 0,
+    };
+
+    match store.put_proxy(&profile).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(err) => api_error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/proxies/{id}",
+    params(
+        ("id" = String, Path, description = "Global proxy profile identifier")
+    ),
+    responses(
+        (status = 204, description = "Proxy profile deleted"),
+        (status = 400, description = "Invalid proxy identifier", body = ApiError),
+        (status = 401, description = "Missing or invalid Bearer token", body = ApiError),
+        (status = 404, description = "Proxy profile not found", body = ApiError),
+        (status = 409, description = "Proxy profile is currently in use by an active mount", body = ApiError),
+        (status = 501, description = "Server secret/proxy store is not configured", body = ApiError)
+    )
+)]
+async fn delete_proxy(
+    _auth: RequireAuth,
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(err) = validate_secret_key(&id) {
+        return api_error_response(&err);
+    }
+    let Some(store) = &state.secret_store else {
+        return api_error_response(&VfsError::Unsupported(
+            "secret/proxy store is not enabled on this server".to_string(),
+        ));
+    };
+
+    let trimmed_id = id.trim();
+    if let Some(mount) = state
+        .vfs
+        .mounts()
+        .into_iter()
+        .find(|m| m.proxy_id.as_deref() == Some(trimmed_id))
+    {
+        return api_error_response(&VfsError::AlreadyExists(format!(
+            "proxy '{trimmed_id}' is currently in use by mount '{}'",
+            mount.mount_path
+        )));
+    }
+
+    match store.delete_proxy(trimmed_id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => api_error_response(&VfsError::NotFound(format!("proxy not found: {id}"))),
+        Err(err) => api_error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    get,
     path = "/api/v1/fs/list",
     params(ListEntriesQuery),
     responses(
@@ -525,22 +1336,223 @@ impl FromRequestParts<ApiState> for RequireAuth {
     }
 }
 
-fn authorize(state: &ApiState, headers: &HeaderMap) -> Result<(), Response> {
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+fn derive_session_cookie_value(api_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"x-disk-session-v1:");
+    hasher.update(api_token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn extract_cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    for raw_header in headers.get_all(header::COOKIE) {
+        let Ok(header_str) = raw_header.to_str() else {
+            continue;
+        };
+        for pair in header_str.split(';') {
+            let trimmed = pair.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == name {
+                    return Some(v.trim());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn inspect_auth(state: &ApiState, headers: &HeaderMap) -> AuthStatusResponse {
     let Some(expected) = &state.api_token else {
-        return Ok(());
+        return AuthStatusResponse {
+            auth_required: false,
+            authenticated: true,
+            auth_method: Some("none".to_string()),
+        };
     };
-    let supplied = headers
+
+    if let Some(supplied_bearer) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        if constant_time_eq(
+            supplied_bearer.as_bytes(),
+            expected.expose_secret().as_bytes(),
+        ) {
+            return AuthStatusResponse {
+                auth_required: true,
+                authenticated: true,
+                auth_method: Some("bearer".to_string()),
+            };
+        }
+    }
 
-    if supplied == Some(expected.expose_secret()) {
+    if let Some(cookie_val) = extract_cookie_value(headers, SESSION_COOKIE_NAME) {
+        let expected_cookie = derive_session_cookie_value(expected.expose_secret());
+        if constant_time_eq(cookie_val.as_bytes(), expected_cookie.as_bytes()) {
+            return AuthStatusResponse {
+                auth_required: true,
+                authenticated: true,
+                auth_method: Some("cookie".to_string()),
+            };
+        }
+    }
+
+    AuthStatusResponse {
+        auth_required: true,
+        authenticated: false,
+        auth_method: None,
+    }
+}
+
+fn authorize(state: &ApiState, headers: &HeaderMap) -> Result<(), Response> {
+    if inspect_auth(state, headers).authenticated {
         Ok(())
     } else {
         Err(api_error_response(&VfsError::AuthExpired(
-            "missing or invalid bearer token".to_string(),
+            "missing or invalid bearer token / session cookie".to_string(),
         )))
     }
+}
+
+async fn resolve_secret_key(
+    trimmed_key: &str,
+    store: Option<&dyn SecretStore>,
+) -> VfsResult<String> {
+    let Some(store) = store else {
+        return Err(VfsError::Unsupported(format!(
+            "cannot resolve 'secret://{trimmed_key}' without a server secret store"
+        )));
+    };
+    let bytes = store
+        .get_secret(trimmed_key)
+        .await?
+        .ok_or_else(|| VfsError::NotFound(format!("secret not found: {trimmed_key}")))?;
+    String::from_utf8(bytes)
+        .map_err(|_| VfsError::Internal(format!("secret '{trimmed_key}' is not valid UTF-8")))
+}
+
+/// Resolves an optional `proxy_id` from `store` and expands any `secret://<key>` password reference.
+pub async fn resolve_proxy_profile(
+    proxy_id: Option<&str>,
+    store: Option<&dyn SecretStore>,
+) -> VfsResult<Option<ProxyProfile>> {
+    let Some(raw_id) = proxy_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(store) = store else {
+        return Err(VfsError::Unsupported(
+            "proxy store is not enabled on this server (cannot bind proxy_id with --no-db)"
+                .to_string(),
+        ));
+    };
+    let profile = store
+        .get_proxy(raw_id)
+        .await?
+        .ok_or_else(|| VfsError::NotFound(format!("proxy not found: {raw_id}")))?;
+    profile
+        .resolve_secrets_with(|key| async move { resolve_secret_key(&key, Some(store)).await })
+        .await
+        .map(Some)
+}
+
+fn build_api_http_client(
+    proxy: Option<&ProxyProfile>,
+    timeout: Duration,
+) -> VfsResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if let Some(profile) = proxy {
+        profile.validate()?;
+        let mut req_proxy = reqwest::Proxy::all(profile.endpoint()).map_err(|err| {
+            VfsError::InvalidPath(format!("invalid proxy '{}': {err}", profile.id))
+        })?;
+        if let Some(username) = profile
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let password = profile
+                .password
+                .as_ref()
+                .map(|p| p.expose_secret())
+                .unwrap_or("");
+            req_proxy = req_proxy.basic_auth(username, password);
+        }
+        if let Some(no_proxy) = profile
+            .no_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req_proxy = req_proxy.no_proxy(reqwest::NoProxy::from_string(no_proxy));
+        }
+        builder = builder.proxy(req_proxy);
+    }
+    builder
+        .build()
+        .map_err(|err| VfsError::Internal(format!("failed to build HTTP client: {err}")))
+}
+
+async fn resolve_secret_or_literal(
+    secret: &SecretString,
+    store: Option<&dyn SecretStore>,
+) -> VfsResult<String> {
+    let raw = secret.expose_secret();
+    let Some(key) = raw.strip_prefix("secret://") else {
+        return Ok(raw.to_string());
+    };
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(VfsError::InvalidPath(
+            "empty secret reference 'secret://'".to_string(),
+        ));
+    }
+    resolve_secret_key(trimmed, store).await
+}
+
+fn validate_google_token_uri(raw: Option<&str>) -> VfsResult<String> {
+    validate_oauth_token_uri(
+        raw,
+        "https://oauth2.googleapis.com/token",
+        "不允许的 Google token_uri 地址",
+    )
+}
+
+fn validate_baidu_token_uri(raw: Option<&str>) -> VfsResult<String> {
+    validate_oauth_token_uri(
+        raw,
+        "https://openapi.baidu.com/oauth/2.0/token",
+        "不允许的百度 token_uri 地址",
+    )
+}
+
+fn validate_oauth_token_uri(
+    raw: Option<&str>,
+    default_uri: &str,
+    err_prefix: &str,
+) -> VfsResult<String> {
+    let uri = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_uri);
+    if uri == default_uri {
+        return Ok(uri.to_string());
+    }
+    if let Some(rest) = uri.strip_prefix("http://127.0.0.1:") {
+        let (port, _) = rest.split_once('/').unwrap_or((rest, ""));
+        if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(uri.to_string());
+        }
+    }
+    Err(VfsError::InvalidPath(format!("{err_prefix}: {uri}")))
 }
 
 fn validate_secret_key(key: &str) -> VfsResult<()> {
@@ -638,12 +1650,14 @@ mod tests {
 
     struct CapturingStubFactory {
         seen_s3_secrets: Mutex<Vec<String>>,
+        seen_proxies: Mutex<Vec<Option<String>>>,
     }
 
     impl CapturingStubFactory {
         fn new() -> Self {
             Self {
                 seen_s3_secrets: Mutex::new(Vec::new()),
+                seen_proxies: Mutex::new(Vec::new()),
             }
         }
     }
@@ -654,6 +1668,19 @@ mod tests {
             driver_id: &str,
             config: &DriverConfig,
         ) -> VfsResult<Arc<dyn StorageDriver>> {
+            self.build_with_proxy(driver_id, config, None)
+        }
+
+        fn build_with_proxy(
+            &self,
+            driver_id: &str,
+            config: &DriverConfig,
+            proxy: Option<&ProxyProfile>,
+        ) -> VfsResult<Arc<dyn StorageDriver>> {
+            self.seen_proxies
+                .lock()
+                .unwrap()
+                .push(proxy.map(|p| p.id.clone()));
             if let DriverConfig::S3(s3) = config {
                 self.seen_s3_secrets
                     .lock()
@@ -849,7 +1876,29 @@ mod tests {
             .unwrap();
         assert_eq!(del_secret_res.status(), StatusCode::NO_CONTENT);
 
-        // OpenAPI JSON + YAML export
+        // OpenAPI JSON + YAML export + Driver schemas endpoint
+        let schemas_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drivers/schemas")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(schemas_res.status(), StatusCode::OK);
+        let schemas_body = schemas_res.into_body().collect().await.unwrap().to_bytes();
+        let schemas_val: serde_json::Value = serde_json::from_slice(&schemas_body).unwrap();
+        let drivers = schemas_val["drivers"].as_array().unwrap();
+        assert_eq!(drivers.len(), 6);
+        assert!(drivers.iter().any(|d| d["kind"] == "baidu"
+            && d["setup_guide"].is_object()
+            && d["oauth_flow"].is_object()));
+        assert!(drivers
+            .iter()
+            .any(|d| d["kind"] == "quark" && d["setup_guide"].is_object()));
+
         let openapi_res = app
             .oneshot(
                 Request::builder()
@@ -864,5 +1913,798 @@ mod tests {
         let yaml = export_openapi_yaml().expect("openapi yaml export");
         assert!(yaml.contains("/api/v1/secrets"));
         assert!(yaml.contains("/api/v1/mounts"));
+        assert!(yaml.contains("/api/v1/drivers/g_drive/parse-oauth-json"));
+        assert!(yaml.contains("/api/v1/drivers/g_drive/exchange-code"));
+        assert!(yaml.contains("/api/v1/drivers/baidu/exchange-code"));
+    }
+
+    #[tokio::test]
+    async fn gdrive_oauth_parse_and_exchange_code_endpoints() {
+        use axum::routing::post as axum_post;
+        use tokio::net::TcpListener;
+
+        let app = api_router(ApiState {
+            vfs: Arc::new(VfsService::new()),
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: None,
+            secret_store: None,
+            api_token: Some(SecretString::new("test-token")),
+        });
+
+        // 1. Parse installed client JSON -> returns fields + auth_url
+        let installed = serde_json::json!({
+            "installed": {
+                "client_id": "client-123.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-secret",
+                "redirect_uris": ["http://localhost"]
+            }
+        });
+        let parse_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/drivers/g_drive/parse-oauth-json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "raw_json": installed.to_string() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(parse_res.status(), StatusCode::OK);
+        let parse_body = parse_res.into_body().collect().await.unwrap().to_bytes();
+        let parsed: ParseCredentialFileResponse = serde_json::from_slice(&parse_body).unwrap();
+        assert_eq!(parsed.detected_format, "google_installed_client");
+        assert_eq!(
+            parsed.fields.get("client_id").map(String::as_str),
+            Some("client-123.apps.googleusercontent.com")
+        );
+        assert!(parsed.auth_url.is_some());
+
+        // 2. Service account JSON rejected with 400
+        let sa_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/drivers/g_drive/parse-oauth-json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "raw_json": r#"{"type":"service_account","project_id":"p1"}"#
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sa_res.status(), StatusCode::BAD_REQUEST);
+
+        // 3. exchange-code requires auth
+        let unauth_ex = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/drivers/g_drive/exchange-code")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "client_id": "cid",
+                            "client_secret": "csec",
+                            "code": "auth-code"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_ex.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. SSRF check rejects non-Google external token_uri
+        let bad_uri_ex = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/drivers/g_drive/exchange-code")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "client_id": "cid",
+                            "client_secret": "csec",
+                            "code": "auth-code",
+                            "token_uri": "https://evil.example.com/token"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_uri_ex.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Mock loopback Google OAuth token endpoint exchange
+        let mock_router = Router::new().route(
+            "/token",
+            axum_post(|| async {
+                Json(serde_json::json!({
+                    "access_token": "ya29.mock",
+                    "refresh_token": "1//exchanged-refresh-token",
+                    "expires_in": 3600,
+                    "scope": "https://www.googleapis.com/auth/drive",
+                    "token_type": "Bearer"
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_router).await.unwrap();
+        });
+
+        let ok_ex = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/drivers/g_drive/exchange-code")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "client_id": "cid",
+                            "client_secret": "csec",
+                            "code": "auth-code",
+                            "redirect_uri": "http://localhost",
+                            "token_uri": format!("http://{addr}/token")
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_ex.status(), StatusCode::OK);
+        let ok_body = ok_ex.into_body().collect().await.unwrap().to_bytes();
+        let exchanged: ExchangeGoogleOAuthCodeResponse = serde_json::from_slice(&ok_body).unwrap();
+        assert_eq!(exchanged.refresh_token, "1//exchanged-refresh-token");
+        assert_eq!(
+            exchanged.fields.get("refresh_token").map(String::as_str),
+            Some("1//exchanged-refresh-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn baidu_oauth_exchange_code_endpoint() {
+        use axum::routing::get as axum_get;
+        use tokio::net::TcpListener;
+
+        let store = Arc::new(
+            SqlSecretStore::connect("sqlite::memory:", derive_master_key("baidu-oauth-test-key"))
+                .await
+                .unwrap(),
+        );
+        store
+            .put_secret("baidu-sk", b"resolved-baidu-secret", None)
+            .await
+            .unwrap();
+
+        let app = api_router(ApiState {
+            vfs: Arc::new(VfsService::new()),
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: None,
+            secret_store: Some(Arc::clone(&store) as Arc<dyn SecretStore>),
+            api_token: Some(SecretString::new("test-token")),
+        });
+
+        // 1. Requires auth
+        let unauth_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/drivers/baidu/exchange-code")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "app_key": "baidu-ak",
+                            "secret_key": "secret://baidu-sk",
+                            "code": "auth-code"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. SSRF rejection for disallowed token_uri
+        let bad_uri_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/drivers/baidu/exchange-code")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "app_key": "baidu-ak",
+                            "secret_key": "secret://baidu-sk",
+                            "code": "auth-code",
+                            "token_uri": "https://evil.example.com/oauth/token"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_uri_res.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Mock loopback Baidu OAuth endpoint (success + OAuth error)
+        let mock_router = Router::new().route(
+            "/oauth/2.0/token",
+            axum_get(
+                |Query(params): Query<std::collections::HashMap<String, String>>| async move {
+                    if params.get("code").map(String::as_str) == Some("bad-code") {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": "invalid_grant",
+                                "error_description": "invalid authorization code"
+                            })),
+                        );
+                    }
+                    assert_eq!(
+                        params.get("grant_type").map(String::as_str),
+                        Some("authorization_code")
+                    );
+                    assert_eq!(
+                        params.get("client_id").map(String::as_str),
+                        Some("baidu-ak")
+                    );
+                    assert_eq!(
+                        params.get("client_secret").map(String::as_str),
+                        Some("resolved-baidu-secret")
+                    );
+                    assert_eq!(params.get("redirect_uri").map(String::as_str), Some("oob"));
+                    assert_eq!(params.get("code").map(String::as_str), Some("good-code"));
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "access_token": "baidu.mock.access",
+                            "refresh_token": "baidu.mock.refresh",
+                            "expires_in": 2592000,
+                            "scope": "basic netdisk"
+                        })),
+                    )
+                },
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_router).await.unwrap();
+        });
+
+        let ok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/drivers/baidu/exchange-code")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "app_key": "baidu-ak",
+                            "secret_key": "secret://baidu-sk",
+                            "code": "good-code",
+                            "token_uri": format!("http://{addr}/oauth/2.0/token")
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+        let ok_body = ok_res.into_body().collect().await.unwrap().to_bytes();
+        let exchanged: ExchangeBaiduOAuthCodeResponse = serde_json::from_slice(&ok_body).unwrap();
+        assert_eq!(exchanged.refresh_token, "baidu.mock.refresh");
+        assert_eq!(
+            exchanged.fields.get("refresh_token").map(String::as_str),
+            Some("baidu.mock.refresh")
+        );
+        assert_eq!(exchanged.expires_in, Some(2_592_000));
+
+        // 4. Upstream OAuth error propagates as 502 with helpful message
+        let err_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/drivers/baidu/exchange-code")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "app_key": "baidu-ak",
+                            "secret_key": "secret://baidu-sk",
+                            "code": "bad-code",
+                            "token_uri": format!("http://{addr}/oauth/2.0/token")
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_res.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn proxy_profiles_crud_mount_binding_and_in_use_conflict() {
+        let store = Arc::new(
+            SqlSecretStore::connect("sqlite::memory:", derive_master_key("proxy-api-test-key"))
+                .await
+                .unwrap(),
+        );
+        let factory = Arc::new(CapturingStubFactory::new());
+        let app = api_router(ApiState {
+            vfs: Arc::new(VfsService::new()),
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: Some(Arc::clone(&factory) as Arc<dyn DriverFactory>),
+            secret_store: Some(Arc::clone(&store) as Arc<dyn SecretStore>),
+            api_token: Some(SecretString::new("test-token")),
+        });
+
+        // 1. PUT /api/v1/proxies/hk-socks
+        let put_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/proxies/hk-socks")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "HK SOCKS5h",
+                            "protocol": "socks5h",
+                            "host": "127.0.0.1",
+                            "port": 1080,
+                            "username": "alice",
+                            "password": "proxy-secret-value",
+                            "no_proxy": "localhost"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_res.status(), StatusCode::OK);
+        let put_body = put_res.into_body().collect().await.unwrap().to_bytes();
+        let put_text = String::from_utf8_lossy(&put_body);
+        assert!(!put_text.contains("proxy-secret-value"));
+        let summary: ProxySummary = serde_json::from_slice(&put_body).unwrap();
+        assert!(summary.has_password);
+        assert_eq!(summary.endpoint, "socks5h://127.0.0.1:1080");
+
+        // 2. PUT with keep_existing_password=true and no password keeps stored password
+        let update_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/proxies/hk-socks")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "HK SOCKS5h Updated",
+                            "protocol": "socks5h",
+                            "host": "127.0.0.1",
+                            "port": 1080,
+                            "username": "alice",
+                            "keep_existing_password": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_res.status(), StatusCode::OK);
+        let updated_summary: ProxySummary =
+            serde_json::from_slice(&update_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(updated_summary.has_password);
+        assert_eq!(updated_summary.name, "HK SOCKS5h Updated");
+
+        // 3. Create mount referencing proxy_id="hk-socks"
+        let mount_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/mounts")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "mount_path": "/gd",
+                            "proxy_id": "hk-socks",
+                            "config": {
+                                "kind": "g_drive",
+                                "client_id": "cid",
+                                "client_secret": "csec",
+                                "refresh_token": "rt"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mount_res.status(), StatusCode::CREATED);
+        let mount_info: MountInfo =
+            serde_json::from_slice(&mount_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(mount_info.proxy_id.as_deref(), Some("hk-socks"));
+        assert_eq!(
+            factory.seen_proxies.lock().unwrap().as_slice(),
+            &[Some("hk-socks".to_string())]
+        );
+
+        // 4. DELETE /api/v1/proxies/hk-socks returns 409 Conflict while mount is active
+        let conflict_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/proxies/hk-socks")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_del.status(), StatusCode::CONFLICT);
+
+        // 5. Unmount /gd then DELETE proxy succeeds with 204
+        let del_mount = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/mounts?path=/gd")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_mount.status(), StatusCode::NO_CONTENT);
+
+        let ok_del = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/proxies/hk-socks")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_del.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn cookie_session_login_authenticates_protected_routes_and_logout_clears_cookie() {
+        let store = Arc::new(
+            SqlSecretStore::connect("sqlite::memory:", derive_master_key("cookie-auth-test-key"))
+                .await
+                .unwrap(),
+        );
+        let app = api_router(ApiState {
+            vfs: Arc::new(VfsService::new()),
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: None,
+            secret_store: Some(Arc::clone(&store) as Arc<dyn SecretStore>),
+            api_token: Some(SecretString::new("secret-api-token-value")),
+        });
+
+        // 1. Initial auth status is unauthenticated
+        let st_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_res.status(), StatusCode::OK);
+        let st: AuthStatusResponse =
+            serde_json::from_slice(&st_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(st.auth_required);
+        assert!(!st.authenticated);
+        assert_eq!(st.auth_method, None);
+
+        // 2. Wrong token rejected with 401
+        let bad_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"token":"wrong-token"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_login.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Valid token sets HttpOnly SameSite=Lax cookie without leaking raw API token
+        let ok_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"token":"secret-api-token-value"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_login.status(), StatusCode::OK);
+        let set_cookie = ok_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("Set-Cookie header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("x_disk_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(!set_cookie.contains("secret-api-token-value"));
+
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // 4. Protected endpoints accept the session cookie without Bearer Authorization
+        let secrets_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/secrets")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(secrets_res.status(), StatusCode::OK);
+
+        let proxies_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/proxies")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proxies_res.status(), StatusCode::OK);
+
+        let st_cookie_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/status")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let st_cookie: AuthStatusResponse = serde_json::from_slice(
+            &st_cookie_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert!(st_cookie.authenticated);
+        assert_eq!(st_cookie.auth_method.as_deref(), Some("cookie"));
+
+        // 5. Logout clears session cookie
+        let logout_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/logout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout_res.status(), StatusCode::OK);
+        let cleared_cookie = logout_res
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cleared_cookie.contains("Max-Age=0"));
+    }
+
+    #[tokio::test]
+    async fn mount_config_snapshot_and_in_place_update_preserves_secrets_and_binds_proxy() {
+        let store = Arc::new(
+            SqlSecretStore::connect("sqlite::memory:", derive_master_key("remount-test-key"))
+                .await
+                .unwrap(),
+        );
+        let factory = Arc::new(CapturingStubFactory::new());
+        let app = api_router(ApiState {
+            vfs: Arc::new(VfsService::new()),
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: Some(Arc::clone(&factory) as Arc<dyn DriverFactory>),
+            secret_store: Some(Arc::clone(&store) as Arc<dyn SecretStore>),
+            api_token: Some(SecretString::new("test-token")),
+        });
+
+        // 1. Create initial Google Drive mount without proxy
+        let post_mount = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/mounts")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "mount_path": "/gd",
+                            "driver_id": "gd-main",
+                            "config": {
+                                "kind": "g_drive",
+                                "client_id": "cid-123",
+                                "client_secret": "raw-client-secret",
+                                "refresh_token": "raw-refresh-token",
+                                "root_folder_id": "folder-a"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_mount.status(), StatusCode::CREATED);
+
+        // 2. Fetch sanitized config snapshot for pre-filling
+        let snap_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/mounts/config?path=/gd")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap_res.status(), StatusCode::OK);
+        let snap_bytes = snap_res.into_body().collect().await.unwrap().to_bytes();
+        let snap_text = String::from_utf8_lossy(&snap_bytes);
+        assert!(!snap_text.contains("raw-client-secret"));
+        assert!(!snap_text.contains("raw-refresh-token"));
+        let snap: MountConfigSnapshot = serde_json::from_slice(&snap_bytes).unwrap();
+        assert_eq!(snap.mount_path, "/gd");
+        assert_eq!(snap.driver_id, "gd-main");
+        assert_eq!(snap.config["client_id"], "cid-123");
+        assert_eq!(snap.config["root_folder_id"], "folder-a");
+        assert_eq!(snap.config["client_secret"], "");
+        assert_eq!(snap.config["refresh_token"], "");
+        assert_eq!(
+            snap.redacted_secret_fields,
+            vec!["client_secret".to_string(), "refresh_token".to_string()]
+        );
+
+        // 3. Create proxy and PUT /api/v1/mounts leaving secrets empty to preserve them
+        let put_proxy = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/proxies/hk-socks")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "HK Proxy",
+                            "protocol": "socks5h",
+                            "host": "127.0.0.1",
+                            "port": 7890
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_proxy.status(), StatusCode::OK);
+
+        let put_mount = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/mounts")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "mount_path": "/gd",
+                            "proxy_id": "hk-socks",
+                            "config": {
+                                "kind": "g_drive",
+                                "client_id": "cid-123",
+                                "client_secret": "",
+                                "refresh_token": "",
+                                "root_folder_id": "folder-b"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_mount.status(), StatusCode::OK);
+        let updated: MountInfo =
+            serde_json::from_slice(&put_mount.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(updated.proxy_id.as_deref(), Some("hk-socks"));
+        assert_eq!(updated.driver_id, "gd-main");
+        assert_eq!(
+            factory.seen_proxies.lock().unwrap().as_slice(),
+            &[None, Some("hk-socks".to_string())]
+        );
+
+        // Verify persisted DB stored the preserved secrets + updated root_folder_id & proxy_id
+        let persisted = store.list_mounts().await.unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].proxy_id.as_deref(), Some("hk-socks"));
+        let persisted_cfg: DriverConfig =
+            serde_json::from_slice(&persisted[0].config_json).unwrap();
+        match persisted_cfg {
+            DriverConfig::GDrive(gd) => {
+                assert_eq!(gd.client_secret.expose_secret(), "raw-client-secret");
+                assert_eq!(gd.refresh_token.expose_secret(), "raw-refresh-token");
+                assert_eq!(gd.root_folder_id.as_deref(), Some("folder-b"));
+            }
+            _ => panic!("expected g_drive"),
+        }
     }
 }

@@ -3,12 +3,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, StatusCode as AxumStatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum::Router;
 use clap::{Args, Parser, Subcommand};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use x_disk_api::{api_router, export_openapi_yaml, resolve_config_secrets, ApiState};
+use x_disk_api::{
+    api_router, export_openapi_yaml, resolve_config_secrets, resolve_proxy_profile, ApiState,
+};
 use x_disk_core::{
     derive_master_key, DriverFactory, SecretStore, SqlSecretStore, VfsPath, VfsService,
 };
@@ -18,9 +24,11 @@ use x_disk_drivers::{
 };
 use x_disk_proto_webdav::{webdav_router, WebDavConfig};
 use x_disk_spec::{
-    export_driver_schemas_json, ApiError, DriverConfig, GDriveDriverConfig, HealthResponse,
-    LocalDriverConfig, MemoryDriverConfig, MountInfo, S3DriverConfig, SecretListResponse,
-    SecretString, SecretSummary,
+    build_baidu_oauth_authorize_url, export_driver_schemas_json, parse_google_oauth_json, ApiError,
+    BaiduDriverConfig, DriverConfig, ExchangeBaiduOAuthCodeResponse, GDriveDriverConfig,
+    HealthResponse, LocalDriverConfig, MemoryDriverConfig, MountInfo, ParsedGoogleOAuth,
+    ProxyListResponse, ProxyProtocol, ProxySummary, QuarkDriverConfig, S3DriverConfig,
+    SecretListResponse, SecretString, SecretSummary,
 };
 
 #[derive(Parser)]
@@ -46,6 +54,13 @@ enum Commands {
         client: ClientOpts,
         #[command(subcommand)]
         action: SecretAction,
+    },
+    /// Manage global HTTP/SOCKS outbound proxy profiles on a running x-disk server.
+    Proxies {
+        #[command(flatten)]
+        client: ClientOpts,
+        #[command(subcommand)]
+        action: ProxiesAction,
     },
     /// Manage active and persisted VFS mounts on a running x-disk server over HTTP.
     Mounts {
@@ -102,6 +117,10 @@ struct ServeArgs {
     /// Enable HTTP 302 direct links for WebDAV GET/HEAD when supported by the driver.
     #[arg(long, default_value_t = false)]
     enable_direct_link: bool,
+
+    /// Optional directory containing built React web UI assets (defaults to ./web/dist if present).
+    #[arg(long, env = "X_DISK_WEB_DIR", value_name = "DIR")]
+    web_dir: Option<PathBuf>,
 }
 
 #[derive(Args, Clone)]
@@ -129,6 +148,36 @@ enum SecretAction {
     },
     /// Delete a stored secret from the server.
     Delete { key: String },
+}
+
+#[derive(Subcommand)]
+enum ProxiesAction {
+    /// List configured global proxy profiles (passwords are never returned).
+    List,
+    /// Create or update a global HTTP/HTTPS/SOCKS5/SOCKS5h proxy profile.
+    Set {
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_parser = ["http", "https", "socks5", "socks5h"])]
+        protocol: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        port: u16,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long, default_value_t = false)]
+        keep_existing_password: bool,
+        #[arg(long)]
+        no_proxy: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Delete a global proxy profile (fails with 409 if bound to an active mount).
+    Delete { id: String },
 }
 
 #[derive(Subcommand)]
@@ -177,21 +226,80 @@ enum MountsAction {
         enable_direct_link: bool,
         #[arg(long)]
         driver_id: Option<String>,
+        /// Optional global proxy profile ID to route outbound driver traffic through.
+        #[arg(long)]
+        proxy_id: Option<String>,
     },
-    /// Mount a Google Drive backend on the server (supports secret://<key>).
+    /// Mount a Google Drive backend on the server (supports --oauth-json auto-detection and secret://<key>).
     AddGdrive {
         #[arg(long)]
         path: String,
+        /// Optional Google Cloud Console / ADC OAuth JSON file path to auto-extract credentials.
         #[arg(long)]
-        client_id: String,
+        oauth_json: Option<PathBuf>,
         #[arg(long)]
-        client_secret: String,
+        client_id: Option<String>,
         #[arg(long)]
-        refresh_token: String,
+        client_secret: Option<String>,
+        #[arg(long)]
+        refresh_token: Option<String>,
         #[arg(long)]
         root_folder_id: Option<String>,
         #[arg(long)]
         driver_id: Option<String>,
+        /// Optional global proxy profile ID to route outbound driver traffic through.
+        #[arg(long)]
+        proxy_id: Option<String>,
+    },
+    /// Mount a Baidu Netdisk backend on the server (supports --auth-code exchange and secret://<key>).
+    AddBaidu {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        app_key: String,
+        #[arg(long)]
+        secret_key: String,
+        #[arg(long)]
+        refresh_token: Option<String>,
+        /// Optional Baidu OAuth authorization code to automatically exchange for refresh_token.
+        #[arg(long)]
+        auth_code: Option<String>,
+        /// OAuth redirect_uri matching Baidu console settings (defaults to oob).
+        #[arg(long)]
+        redirect_uri: Option<String>,
+        #[arg(long)]
+        root_path: Option<String>,
+        #[arg(long)]
+        user_agent: Option<String>,
+        #[arg(long)]
+        chunk_size_bytes: Option<u64>,
+        #[arg(long)]
+        concurrency: Option<usize>,
+        #[arg(long)]
+        driver_id: Option<String>,
+        /// Optional global proxy profile ID to route outbound driver traffic through.
+        #[arg(long)]
+        proxy_id: Option<String>,
+    },
+    /// Mount a Quark Netdisk backend on the server (supports secret://<key>).
+    AddQuark {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        cookie: String,
+        #[arg(long)]
+        root_fid: Option<String>,
+        #[arg(long)]
+        referer: Option<String>,
+        #[arg(long)]
+        user_agent: Option<String>,
+        #[arg(long)]
+        heartbeat_interval_secs: Option<u64>,
+        #[arg(long)]
+        driver_id: Option<String>,
+        /// Optional global proxy profile ID to route outbound driver traffic through.
+        #[arg(long)]
+        proxy_id: Option<String>,
     },
 }
 
@@ -208,6 +316,8 @@ enum SpecAction {
 enum DriverAction {
     /// List registered storage driver types and capabilities.
     List,
+    /// Print step-by-step setup guide for a storage driver (memory/local/s3/g_drive/baidu/quark).
+    Guide { kind: String },
 }
 
 #[derive(Args)]
@@ -225,12 +335,14 @@ async fn main() -> ExitCode {
         Commands::Serve(args) => run_serve(args).await,
         Commands::Health(client) => run_client_health(&client).await,
         Commands::Secret { client, action } => run_client_secret(&client, action).await,
+        Commands::Proxies { client, action } => run_client_proxies(&client, action).await,
         Commands::Mounts { client, action } => run_client_mounts(&client, action).await,
         Commands::Spec { action } => match action {
             SpecAction::Export { out_dir } => run_spec_export(&out_dir),
         },
         Commands::Driver { action } => match action {
             DriverAction::List => run_driver_list(),
+            DriverAction::Guide { kind } => run_driver_guide(&kind),
         },
         Commands::Mount(args) => run_mount(&args.target),
     };
@@ -287,13 +399,27 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
                         pm.mount_path
                     )
                 })?;
+            let resolved_proxy =
+                resolve_proxy_profile(pm.proxy_id.as_deref(), Some(store_arc.as_ref()))
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "failed to resolve proxy for persisted mount '{}': {e}",
+                            pm.mount_path
+                        )
+                    })?;
             let mount_path = VfsPath::parse(&pm.mount_path).map_err(|e| e.to_string())?;
             let driver = factory
-                .build(&pm.driver_id, &resolved_cfg)
+                .build_with_proxy(&pm.driver_id, &resolved_cfg, resolved_proxy.as_ref())
                 .map_err(|e| e.to_string())?;
-            vfs.mount(mount_path.clone(), driver)
+            vfs.mount_with_proxy(mount_path.clone(), driver, pm.proxy_id.clone())
                 .map_err(|e| e.to_string())?;
-            info!(mount = %mount_path, driver_id = %pm.driver_id, "restored persisted mount");
+            info!(
+                mount = %mount_path,
+                driver_id = %pm.driver_id,
+                proxy_id = ?pm.proxy_id,
+                "restored persisted mount"
+            );
         }
 
         Some(store_arc)
@@ -335,15 +461,25 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         allow_direct_link: args.enable_direct_link,
     };
 
-    let app = Router::new()
+    let mut app = Router::new()
         .merge(api_router(api_state))
         .nest_service("/dav", webdav_router(vfs, webdav_cfg));
+
+    let resolved_web_dir = resolve_web_dir(args.web_dir.as_deref())?;
+    if let Some(web_root) = &resolved_web_dir {
+        let web_state = Arc::new(web_root.clone());
+        app = app.fallback(move |uri: Uri| serve_web_static(State(Arc::clone(&web_state)), uri));
+    }
 
     let listener = tokio::net::TcpListener::bind(&args.bind)
         .await
         .map_err(|e| format!("failed to bind {}: {e}", args.bind))?;
     info!(
         bind = %args.bind,
+        web_ui = resolved_web_dir
+            .as_ref()
+            .map(|_| format!("http://{}/", args.bind))
+            .unwrap_or_else(|| "disabled (run ./manager web-build)".to_string()),
         webdav = format!("http://{}/dav", args.bind),
         openapi = format!("http://{}/api/v1/openapi.json", args.bind),
         "x-disk gateway listening"
@@ -352,6 +488,79 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     axum::serve(listener, app)
         .await
         .map_err(|e| format!("server exited with error: {e}"))
+}
+
+fn resolve_web_dir(explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    if let Some(dir) = explicit {
+        let canon = fs::canonicalize(dir)
+            .map_err(|e| format!("invalid --web-dir '{}': {e}", dir.display()))?;
+        if !canon.join("index.html").is_file() {
+            return Err(format!(
+                "web directory '{}' does not contain index.html",
+                canon.display()
+            ));
+        }
+        return Ok(Some(canon));
+    }
+
+    let default_dir = Path::new("web/dist");
+    if default_dir.join("index.html").is_file() {
+        let canon = fs::canonicalize(default_dir)
+            .map_err(|e| format!("failed to canonicalize web/dist: {e}"))?;
+        return Ok(Some(canon));
+    }
+    Ok(None)
+}
+
+async fn serve_web_static(State(root): State<Arc<PathBuf>>, uri: Uri) -> Response {
+    let raw_rel = uri.path().trim_start_matches('/');
+    if raw_rel.contains("..") || raw_rel.contains('\\') || raw_rel.contains('\0') {
+        return AxumStatusCode::BAD_REQUEST.into_response();
+    }
+    if raw_rel == "api"
+        || raw_rel.starts_with("api/")
+        || raw_rel == "dav"
+        || raw_rel.starts_with("dav/")
+    {
+        return AxumStatusCode::NOT_FOUND.into_response();
+    }
+
+    let mut target = if raw_rel.is_empty() {
+        root.join("index.html")
+    } else {
+        let candidate = root.join(raw_rel);
+        match tokio::fs::canonicalize(&candidate).await {
+            Ok(canon) if canon.starts_with(root.as_ref()) && canon.is_file() => canon,
+            _ if raw_rel.starts_with("assets/") => {
+                return AxumStatusCode::NOT_FOUND.into_response();
+            }
+            _ => root.join("index.html"),
+        }
+    };
+
+    if target.is_dir() {
+        target = root.join("index.html");
+    }
+
+    let Ok(bytes) = tokio::fs::read(&target).await else {
+        return AxumStatusCode::NOT_FOUND.into_response();
+    };
+    let mime = mime_guess::from_path(&target)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string();
+    let cache_control = if raw_rel.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+
+    Response::builder()
+        .status(AxumStatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, cache_control)
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| AxumStatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn build_request(
@@ -486,6 +695,82 @@ async fn run_client_secret(client: &ClientOpts, action: SecretAction) -> Result<
     Ok(())
 }
 
+async fn run_client_proxies(client: &ClientOpts, action: ProxiesAction) -> Result<(), String> {
+    let http = Client::new();
+    match action {
+        ProxiesAction::List => {
+            let req = build_request(&http, client, Method::GET, "/api/v1/proxies");
+            let list: ProxyListResponse = send_json(req, &[StatusCode::OK]).await?;
+            println!("Database: {:?}", list.database_kind);
+            println!(
+                "{:<18} {:<18} {:<28} {:<10} AUTH",
+                "ID", "NAME", "ENDPOINT", "PROTOCOL"
+            );
+            println!("{}", "-".repeat(82));
+            for p in list.proxies {
+                let auth = match (&p.username, p.has_password) {
+                    (Some(u), true) => format!("{u} (pw)"),
+                    (Some(u), false) => u.clone(),
+                    (None, true) => "pw".to_string(),
+                    (None, false) => "-".to_string(),
+                };
+                println!(
+                    "{:<18} {:<18} {:<28} {:<10} {}",
+                    p.id,
+                    p.name,
+                    p.endpoint,
+                    format!("{:?}", p.protocol).to_lowercase(),
+                    auth
+                );
+            }
+        }
+        ProxiesAction::Set {
+            id,
+            name,
+            protocol,
+            host,
+            port,
+            username,
+            password,
+            keep_existing_password,
+            no_proxy,
+            description,
+        } => {
+            let parsed_proto: ProxyProtocol =
+                serde_json::from_value(serde_json::Value::String(protocol.clone()))
+                    .map_err(|e| format!("invalid proxy protocol '{protocol}': {e}"))?;
+            let req = build_request(&http, client, Method::PUT, &format!("/api/v1/proxies/{id}"))
+                .json(&serde_json::json!({
+                    "name": name,
+                    "protocol": parsed_proto,
+                    "host": host,
+                    "port": port,
+                    "username": username,
+                    "password": password,
+                    "keep_existing_password": keep_existing_password,
+                    "no_proxy": no_proxy,
+                    "description": description,
+                }));
+            let summary: ProxySummary = send_json(req, &[StatusCode::OK]).await?;
+            println!(
+                "Saved proxy '{}' -> {} ({})",
+                summary.id, summary.endpoint, summary.name
+            );
+        }
+        ProxiesAction::Delete { id } => {
+            let req = build_request(
+                &http,
+                client,
+                Method::DELETE,
+                &format!("/api/v1/proxies/{id}"),
+            );
+            send_empty(req, &[StatusCode::NO_CONTENT]).await?;
+            println!("Deleted proxy '{id}'");
+        }
+    }
+    Ok(())
+}
+
 async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<(), String> {
     let http = Client::new();
     match action {
@@ -493,16 +778,17 @@ async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<
             let req = build_request(&http, client, Method::GET, "/api/v1/mounts");
             let mounts: Vec<MountInfo> = send_json(req, &[StatusCode::OK]).await?;
             println!(
-                "{:<20} {:<10} {:<20} DIRECT_LINK",
-                "PATH", "KIND", "DRIVER_ID"
+                "{:<20} {:<10} {:<20} {:<16} DIRECT_LINK",
+                "PATH", "KIND", "DRIVER_ID", "PROXY"
             );
-            println!("{}", "-".repeat(66));
+            println!("{}", "-".repeat(82));
             for m in mounts {
                 println!(
-                    "{:<20} {:<10} {:<20} {}",
+                    "{:<20} {:<10} {:<20} {:<16} {}",
                     m.mount_path,
                     format!("{:?}", m.driver_kind).to_lowercase(),
                     m.driver_id,
+                    m.proxy_id.as_deref().unwrap_or("-"),
                     m.capabilities.supports_direct_link
                 );
             }
@@ -519,7 +805,7 @@ async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<
             readonly,
         } => {
             let cfg = DriverConfig::Memory(MemoryDriverConfig { readonly });
-            send_create_mount(&http, client, &path, driver_id, &cfg).await?;
+            send_create_mount(&http, client, &path, driver_id, None, &cfg).await?;
         }
         MountsAction::AddLocal {
             path,
@@ -528,7 +814,7 @@ async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<
             readonly,
         } => {
             let cfg = DriverConfig::Local(LocalDriverConfig { root_dir, readonly });
-            send_create_mount(&http, client, &path, driver_id, &cfg).await?;
+            send_create_mount(&http, client, &path, driver_id, None, &cfg).await?;
         }
         MountsAction::AddS3 {
             path,
@@ -540,6 +826,7 @@ async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<
             prefix,
             enable_direct_link,
             driver_id,
+            proxy_id,
         } => {
             let cfg = DriverConfig::S3(S3DriverConfig {
                 endpoint,
@@ -550,23 +837,165 @@ async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<
                 prefix,
                 enable_direct_link,
             });
-            send_create_mount(&http, client, &path, driver_id, &cfg).await?;
+            send_create_mount(&http, client, &path, driver_id, proxy_id, &cfg).await?;
         }
         MountsAction::AddGdrive {
             path,
+            oauth_json,
             client_id,
             client_secret,
             refresh_token,
             root_folder_id,
             driver_id,
+            proxy_id,
         } => {
+            let parsed: Option<ParsedGoogleOAuth> = match oauth_json {
+                Some(file_path) => {
+                    let raw = fs::read_to_string(&file_path).map_err(|e| {
+                        format!("failed to read OAuth JSON '{}': {e}", file_path.display())
+                    })?;
+                    let res = parse_google_oauth_json(&raw).map_err(|e| e.to_string())?;
+                    println!(
+                        "Detected Google OAuth JSON format '{}' (client_id={})",
+                        res.detected_format, res.client_id
+                    );
+                    for w in &res.warnings {
+                        warn!("{w}");
+                    }
+                    Some(res)
+                }
+                None => None,
+            };
+
+            let resolved_client_id = client_id
+                .or_else(|| parsed.as_ref().map(|p| p.client_id.clone()))
+                .ok_or_else(|| {
+                    "missing --client-id (provide --client-id or --oauth-json)".to_string()
+                })?;
+            let resolved_client_secret = client_secret
+                .or_else(|| {
+                    parsed
+                        .as_ref()
+                        .map(|p| p.client_secret.expose_secret().to_string())
+                })
+                .ok_or_else(|| {
+                    "missing --client-secret (provide --client-secret or --oauth-json)".to_string()
+                })?;
+            let resolved_refresh_token = match refresh_token.or_else(|| {
+                parsed
+                    .as_ref()
+                    .and_then(|p| p.refresh_token.as_ref())
+                    .map(|s| s.expose_secret().to_string())
+            }) {
+                Some(rt) => rt,
+                None => {
+                    if let Some(auth_url) = parsed.as_ref().and_then(|p| p.auth_url.as_ref()) {
+                        return Err(format!(
+                            "OAuth JSON does not contain refresh_token; open the authorization URL below, obtain a refresh_token (or use Web UI code exchange), then pass --refresh-token:\n{auth_url}"
+                        ));
+                    }
+                    return Err(
+                        "missing --refresh-token (provide --refresh-token or authorized_user --oauth-json)"
+                            .to_string(),
+                    );
+                }
+            };
+
             let cfg = DriverConfig::GDrive(GDriveDriverConfig {
-                client_id,
-                client_secret: SecretString::new(client_secret),
-                refresh_token: SecretString::new(refresh_token),
+                client_id: resolved_client_id,
+                client_secret: SecretString::new(resolved_client_secret),
+                refresh_token: SecretString::new(resolved_refresh_token),
                 root_folder_id,
             });
-            send_create_mount(&http, client, &path, driver_id, &cfg).await?;
+            send_create_mount(&http, client, &path, driver_id, proxy_id, &cfg).await?;
+        }
+        MountsAction::AddBaidu {
+            path,
+            app_key,
+            secret_key,
+            refresh_token,
+            auth_code,
+            redirect_uri,
+            root_path,
+            user_agent,
+            chunk_size_bytes,
+            concurrency,
+            driver_id,
+            proxy_id,
+        } => {
+            let redirect_uri_str = redirect_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("oob");
+            let resolved_refresh_token = match refresh_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(rt) => rt.to_string(),
+                None => match auth_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(code) => {
+                        let req = build_request(
+                            &http,
+                            client,
+                            Method::POST,
+                            "/api/v1/drivers/baidu/exchange-code",
+                        )
+                        .json(&serde_json::json!({
+                            "client_id": app_key,
+                            "client_secret": secret_key,
+                            "code": code,
+                            "redirect_uri": redirect_uri_str,
+                            "proxy_id": proxy_id,
+                        }));
+                        let exchanged: ExchangeBaiduOAuthCodeResponse =
+                            send_json(req, &[StatusCode::OK]).await?;
+                        println!("Exchanged Baidu OAuth code for refresh_token");
+                        exchanged.refresh_token
+                    }
+                    None => {
+                        let auth_url = build_baidu_oauth_authorize_url(&app_key, redirect_uri_str);
+                        return Err(format!(
+                            "missing --refresh-token or --auth-code; open the Baidu OAuth URL below, copy the code, and re-run with --auth-code <CODE>:\n{auth_url}"
+                        ));
+                    }
+                },
+            };
+
+            let cfg = DriverConfig::Baidu(BaiduDriverConfig {
+                app_key,
+                secret_key: SecretString::new(secret_key),
+                refresh_token: SecretString::new(resolved_refresh_token),
+                root_path,
+                user_agent,
+                chunk_size_bytes,
+                concurrency,
+            });
+            send_create_mount(&http, client, &path, driver_id, proxy_id, &cfg).await?;
+        }
+        MountsAction::AddQuark {
+            path,
+            cookie,
+            root_fid,
+            referer,
+            user_agent,
+            heartbeat_interval_secs,
+            driver_id,
+            proxy_id,
+        } => {
+            let cfg = DriverConfig::Quark(QuarkDriverConfig {
+                cookie: SecretString::new(cookie),
+                root_fid,
+                referer,
+                user_agent,
+                heartbeat_interval_secs,
+            });
+            send_create_mount(&http, client, &path, driver_id, proxy_id, &cfg).await?;
         }
     }
     Ok(())
@@ -577,18 +1006,23 @@ async fn send_create_mount(
     client: &ClientOpts,
     mount_path: &str,
     driver_id: Option<String>,
+    proxy_id: Option<String>,
     config: &DriverConfig,
 ) -> Result<(), String> {
     let payload = serde_json::json!({
         "mount_path": mount_path,
         "driver_id": driver_id,
+        "proxy_id": proxy_id,
         "config": config.to_unredacted_json(),
     });
     let req = build_request(http, client, Method::POST, "/api/v1/mounts").json(&payload);
     let info: MountInfo = send_json(req, &[StatusCode::CREATED]).await?;
     println!(
-        "Mounted '{}' -> driver_id='{}' kind={:?}",
-        info.mount_path, info.driver_id, info.driver_kind
+        "Mounted '{}' -> driver_id='{}' kind={:?} proxy={}",
+        info.mount_path,
+        info.driver_id,
+        info.driver_kind,
+        info.proxy_id.as_deref().unwrap_or("-")
     );
     Ok(())
 }
@@ -633,6 +1067,41 @@ fn run_driver_list() -> Result<(), String> {
             d.capabilities.supports_range_read,
             d.capabilities.supports_direct_link
         );
+    }
+    Ok(())
+}
+
+fn run_driver_guide(kind: &str) -> Result<(), String> {
+    let target = kind.trim().to_lowercase();
+    let descriptors = builtin_driver_schema_descriptors();
+    let matched = descriptors.into_iter().find(|d| {
+        serde_json::to_value(d.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_lowercase))
+            .as_deref()
+            == Some(target.as_str())
+    });
+
+    let Some(desc) = matched else {
+        return Err(format!(
+            "unknown driver kind '{kind}', expected one of: memory, local, s3, g_drive, baidu, quark"
+        ));
+    };
+
+    println!("== {} ({kind}) ==", desc.display_name);
+    println!("{}", desc.description);
+    if let Some(guide) = desc.setup_guide {
+        println!("\n简介: {}", guide.summary);
+        println!("\n配置步骤:");
+        for (idx, step) in guide.steps.iter().enumerate() {
+            println!("  {}. {}", idx + 1, step);
+        }
+        if let Some(url) = guide.doc_url {
+            println!("\n参考文档: {url}");
+        }
+        if let Some(warn) = guide.warning {
+            println!("\n注意事项: {warn}");
+        }
     }
     Ok(())
 }

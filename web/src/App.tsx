@@ -1,0 +1,310 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  CloudServerOutlined,
+  DashboardOutlined,
+  FolderOpenOutlined,
+  GlobalOutlined,
+  KeyOutlined,
+  LockOutlined,
+  PieChartOutlined,
+} from "@ant-design/icons";
+import {
+  Badge,
+  Button,
+  ConfigProvider,
+  Input,
+  Modal,
+  Space,
+  Tag,
+  Typography,
+  message,
+} from "antd";
+import zhCN from "antd/locale/zh_CN";
+import {
+  fetchAuthStatus,
+  fetchHealth,
+  fetchMounts,
+  loginWithToken,
+  logoutSession,
+  subscribeMetrics,
+} from "./api/client";
+import type {
+  AuthStatusResponse,
+  HealthResponse,
+  MetricsSnapshot,
+  MountInfo,
+} from "./api/types";
+import type { TelemetryPoint } from "./components/MetricsChart";
+import { AnalyticsPage } from "./pages/AnalyticsPage";
+import { FilesPage } from "./pages/FilesPage";
+import { MountsPage } from "./pages/MountsPage";
+import { OverviewPage } from "./pages/OverviewPage";
+import { ProxiesPage } from "./pages/ProxiesPage";
+import { SecretsPage } from "./pages/SecretsPage";
+
+type TabKey = "overview" | "files" | "mounts" | "proxies" | "secrets" | "analytics";
+
+const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: JSX.Element }> = [
+  { key: "overview", label: "总览监控", icon: <DashboardOutlined /> },
+  { key: "files", label: "文件浏览", icon: <FolderOpenOutlined /> },
+  { key: "mounts", label: "挂载管理", icon: <CloudServerOutlined /> },
+  { key: "proxies", label: "代理配置", icon: <GlobalOutlined /> },
+  { key: "secrets", label: "加密密钥", icon: <KeyOutlined /> },
+  { key: "analytics", label: "空间透视", icon: <PieChartOutlined /> },
+];
+
+const MAX_TELEMETRY_SAMPLES = 24;
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<TabKey>("overview");
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [mounts, setMounts] = useState<MountInfo[]>([]);
+  const [latestMetric, setLatestMetric] = useState<MetricsSnapshot | null>(null);
+  const [telemetryPoints, setTelemetryPoints] = useState<TelemetryPoint[]>([]);
+  const [sseConnected, setSseConnected] = useState(false);
+
+  const [tokenModalOpen, setTokenModalOpen] = useState(false);
+  const [tokenDraft, setTokenDraft] = useState("");
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [authRevision, setAuthRevision] = useState(0);
+
+  const refreshAuth = useCallback(async () => {
+    try {
+      const st = await fetchAuthStatus();
+      setAuthStatus(st);
+    } catch {
+      setAuthStatus(null);
+    }
+  }, []);
+
+  const refreshGlobal = useCallback(async () => {
+    try {
+      const [h, m] = await Promise.all([fetchHealth(), fetchMounts()]);
+      setHealth(h);
+      setMounts(m);
+    } catch {
+      setHealth(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshGlobal();
+    void refreshAuth();
+  }, [refreshGlobal, refreshAuth]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeMetrics(
+      (snap) => {
+        setSseConnected(true);
+        setLatestMetric(snap);
+        const label = new Date(snap.timestamp_ms).toLocaleTimeString("zh-CN", {
+          hour12: false,
+        });
+        setTelemetryPoints((prev) => {
+          const next = [
+            ...prev,
+            { time: label, metric: "VFS 缓存条目", value: snap.cache_entry_count },
+            { time: label, metric: "活跃挂载数", value: snap.active_mounts },
+          ];
+          return next.slice(-MAX_TELEMETRY_SAMPLES * 2);
+        });
+      },
+      () => {
+        setSseConnected(false);
+      }
+    );
+    return unsubscribe;
+  }, []);
+
+  const handleLogin = async () => {
+    const trimmed = tokenDraft.trim();
+    if (!trimmed) {
+      message.warning("请输入服务端 X_DISK_API_TOKEN");
+      return;
+    }
+    setAuthSubmitting(true);
+    try {
+      const next = await loginWithToken(trimmed);
+      setAuthStatus(next);
+      setTokenDraft("");
+      setTokenModalOpen(false);
+      setAuthRevision((r) => r + 1);
+      message.success("登录成功，已建立 30 天 HttpOnly 会话（刷新或重开页面无需重新填写）");
+      await refreshGlobal();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "登录失败，请检查 Token";
+      message.error(msg);
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    setAuthSubmitting(true);
+    try {
+      const next = await logoutSession();
+      setAuthStatus(next);
+      setTokenDraft("");
+      setTokenModalOpen(false);
+      setAuthRevision((r) => r + 1);
+      message.info("已退出控制面登录");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      message.error(msg);
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  return (
+    <ConfigProvider
+      locale={zhCN}
+      theme={{
+        token: {
+          colorPrimary: "#0F766E",
+          borderRadius: 6,
+        },
+      }}
+    >
+      <div className="xd-shell">
+        <aside className="xd-sidebar">
+          <div className="xd-brand">
+            <h1 className="xd-brand-title">x-disk</h1>
+            <div className="xd-brand-sub">多云统一存储网关</div>
+          </div>
+
+          <nav className="xd-nav" aria-label="主导航">
+            {NAV_ITEMS.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                className="xd-nav-btn"
+                aria-current={activeTab === item.key ? "page" : undefined}
+                onClick={() => setActiveTab(item.key)}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </nav>
+        </aside>
+
+        <header className="xd-header">
+          <Space wrap>
+            <Badge
+              status={health?.status === "ok" ? "success" : "error"}
+              text={
+                <Typography.Text strong>
+                  {health?.status === "ok" ? "Gateway 在线" : "等待连接"}
+                </Typography.Text>
+              }
+            />
+            {health?.database_kind && (
+              <Tag color="cyan">DB: {health.database_kind}</Tag>
+            )}
+            <Tag color="blue">挂载: {mounts.length}</Tag>
+          </Space>
+
+          <Space>
+            {authStatus && !authStatus.auth_required ? (
+              <Tag>免鉴权模式</Tag>
+            ) : (
+              <Button
+                size="small"
+                icon={<LockOutlined />}
+                type={authStatus?.authenticated ? "default" : "primary"}
+                ghost={!authStatus?.authenticated}
+                onClick={() => {
+                  setTokenDraft("");
+                  setTokenModalOpen(true);
+                }}
+              >
+                {authStatus?.authenticated ? "已登录（会话有效）" : "登录控制面"}
+              </Button>
+            )}
+            <Button
+              size="small"
+              href="/api/v1/openapi.json"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              OpenAPI
+            </Button>
+          </Space>
+        </header>
+
+        <main className="xd-main">
+          {activeTab === "overview" && (
+            <OverviewPage
+              health={health}
+              mounts={mounts}
+              latestMetric={latestMetric}
+              telemetryPoints={telemetryPoints}
+              sseConnected={sseConnected}
+            />
+          )}
+          {activeTab === "files" && <FilesPage />}
+          {activeTab === "mounts" && (
+            <MountsPage
+              key={`mounts-${authRevision}`}
+              mounts={mounts}
+              onRefreshMounts={refreshGlobal}
+            />
+          )}
+          {activeTab === "proxies" && (
+            <ProxiesPage key={`proxies-${authRevision}`} />
+          )}
+          {activeTab === "secrets" && (
+            <SecretsPage key={`secrets-${authRevision}`} />
+          )}
+          {activeTab === "analytics" && <AnalyticsPage mounts={mounts} />}
+        </main>
+      </div>
+
+      <Modal
+        title="控制面会话登录"
+        open={tokenModalOpen}
+        onCancel={() => setTokenModalOpen(false)}
+        footer={[
+          authStatus?.authenticated && authStatus.auth_required ? (
+            <Button
+              key="logout"
+              danger
+              loading={authSubmitting}
+              onClick={() => void handleLogout()}
+            >
+              退出登录
+            </Button>
+          ) : null,
+          <Button key="cancel" onClick={() => setTokenModalOpen(false)}>
+            取消
+          </Button>,
+          <Button
+            key="login"
+            type="primary"
+            loading={authSubmitting}
+            onClick={() => void handleLogin()}
+          >
+            登录并保持 30 天
+          </Button>,
+        ].filter(Boolean)}
+      >
+        <Typography.Paragraph type="secondary">
+          请输入服务端 <code className="xd-mono">X_DISK_API_TOKEN</code>（来自{" "}
+          <code className="xd-mono">.env</code> 或{" "}
+          <code className="xd-mono">--api-token</code>
+          ）。校验通过后服务端将签发 30 天有效的{" "}
+          <code className="xd-mono">HttpOnly</code> 会话 Cookie，跨标签页、刷新页面或重启后均无需重复填写。
+        </Typography.Paragraph>
+        <Input.Password
+          placeholder="输入服务端 X_DISK_API_TOKEN"
+          value={tokenDraft}
+          onChange={(e) => setTokenDraft(e.target.value)}
+          onPressEnter={() => void handleLogin()}
+          autoComplete="off"
+        />
+      </Modal>
+    </ConfigProvider>
+  );
+}

@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Built-in storage drivers (Memory, Local, OpenDAL S3/R2 & Google Drive) for x-disk"
+description = "Built-in storage drivers (Memory, Local, OpenDAL S3/R2 & Google Drive, Baidu, Quark) for x-disk"
 
 [features]
-default = ["local", "s3", "gdrive"]
+default = ["local", "s3", "gdrive", "baidu", "quark"]
 local = []
 s3 = ["opendal/services-s3"]
 gdrive = ["opendal/services-gdrive"]
@@ -20,12 +20,15 @@ x-disk-core.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 bytes.workspace = true
+futures.workspace = true
 tracing.workspace = true
 opendal.workspace = true
 reqwest.workspace = true
 moka.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+md-5.workspace = true
+hex.workspace = true
 
 [dev-dependencies]
 x-disk-core = { path = "../x-disk-core", features = ["conformance"] }
