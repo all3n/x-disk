@@ -29,13 +29,19 @@
 ## 3. 幂等性与读写边界
 
 - **`stat("/")`**：任何合规驱动必须支持对自身根路径 `/` 返回 `EntryKind::Directory` 元数据。
-- **`mkdir(path)`**：父目录必须存在（否则返回 `NotFound` 或 `NotADirectory`）；目标若已存在（无论文件或目录），必须返回 `VfsError::AlreadyExists`。
-- **`write(path, data)`**：默认覆盖写入文件并创建/更新元数据；若目标路径是已存在目录，返回 `IsADirectory`；若父目录不存在，返回 `NotFound`。
+- **目录的识别**：目录必须可由 `stat` 识别为 `EntryKind::Directory`。对象存储（S3 / R2 等）中仅由对象前缀隐含、没有 `dir/` 标记对象的目录同样是合法目录：前缀下存在对象即视为目录存在。
+- **`mkdir(path)`**：父目录必须存在且是目录——父目录缺失返回 `NotFound`，父路径是文件返回 `NotADirectory`；目标若已存在（无论文件或目录），必须返回 `VfsError::AlreadyExists`；`mkdir("/")` 返回 `AlreadyExists`。底层接口无法区分“父目录缺失”与“父路径是文件”时（如百度 xpan 对二者均返回 `errno -9`），驱动必须在创建前解析父目录并给出正确的错误码。
+- **`write(path, data)`**：默认覆盖写入文件并创建/更新元数据；覆盖必须**整体替换**内容，较短的新内容不得残留旧数据的尾部；返回的 `EntryMeta` 必须与随后 `stat` 的结果一致。若目标路径是已存在目录，返回 `IsADirectory`（含根目录 `/`）；父目录缺失返回 `NotFound`，父路径是文件返回 `NotADirectory`。
 - **`read_range(path, range)`**：
   - `range.offset == 0 && range.length == None` 表示读取全文（空文件返回空 `Bytes`）。
   - 若 `range.offset > file_size`（或非空读时 `range.offset >= file_size` 且 `file_size > 0`），返回 `VfsError::InvalidRange`。
-  - 若 `range.offset + len > file_size`，返回截断至 `file_size` 的有效字节切片。
-- **`delete(path)`**：删除已存在的文件或空/递归目录；删除不存在的路径返回 `VfsError::NotFound`；禁止删除根目录 `/`。
+  - 若 `range.offset + len > file_size`，返回截断至 `file_size` 的有效字节切片；`range.offset == file_size && range.length == None` 返回空 `Bytes`。
+  - 对空文件，`range.offset == 0` 的读取返回空 `Bytes`，`range.offset > 0` 返回 `InvalidRange`。
+  - 对目录读取返回 `IsADirectory`，对不存在的路径返回 `NotFound`。
+- **`list(path)`**：返回 `path` 的全部直接子项（不递归，顺序不作约束）；每一项的 `path` 必须是 `path` 的直接子路径、`name` 等于其文件名，`kind` 与 `size` 必须与对该项执行 `stat` 的结果一致（目录恒为 0）。对文件执行 `list` 返回 `NotADirectory`，对不存在的路径返回 `NotFound`。底层服务的列表接口不返回大小时（如 OpenDAL 的 Memory、Google Drive 列表器），驱动必须补齐（逐项 `stat`），不得把文件报告为 0 字节。
+- **`delete(path)`**：删除已存在的文件或空/递归目录（目录删除必须连同全部后代）；删除不存在的路径返回 `VfsError::NotFound`；删除根目录 `/` 返回 `PermissionDenied`。
+- **名称无损往返**：无需转义即可在本地磁盘使用的字符（空格、非 ASCII 字符、`+`、`%`、`&`、`?`、`'`）组成的文件名与目录名，必须在所有驱动的全部操作中保持一致，不得因 URL / 查询参数 / 表单编码而被改写。
+- **缓存失效钩子**：`invalidate_cache()` 被调用后，后续 `stat` / `list` / 读取 / 变更必须反映后端的当前状态，持有内部身份或元数据缓存的驱动不得继续返回已失效的条目（见第 8 节）。
 
 ## 4. 操作系统文件语义边界拦截
 
@@ -49,13 +55,31 @@
 
 ## 6. `vfs-conformance` 合规校验清单
 
-所有存储驱动在合入前必须通过 `x_disk_core::conformance::run_conformance_suite`：
-1. 根目录 `stat("/")` 返回目录属性
-2. `mkdir` 创建目录与重复创建返回 `AlreadyExists`
-3. `write` 写入内容、`stat` 校验字节长度与类型
-4. `read_range` 全文读取、子区间读取与越界 `InvalidRange`
-5. `list` 列举目录条目名称与属性一致性
-6. `delete` 删除文件与目录后再次 `stat` 返回 `NotFound`
+所有存储驱动在合入前必须通过 `x_disk_core::conformance::run_conformance_suite`。结构化入口 `verify_conformance` 返回首个失败检查的名称与驱动的实际应答，便于定位。套件需要一个**可写**的驱动实例，只在 `/conformance-*` 路径下写入，并容忍后端已有的其他条目。检查项对应第 3 节的语义：
+
+1. **根目录与拒止操作**：`stat("/")`、`list("/")` 成功；对 `/` 的读取与写入返回 `IsADirectory`，`mkdir` 返回 `AlreadyExists`，`delete` 返回 `PermissionDenied`。
+2. **缺失路径**：对不存在路径的 `stat` / `read_range` / `list` / `delete` 返回 `NotFound`；在缺失的父目录下 `mkdir`、`write` 返回 `NotFound`。
+3. **目录**：`mkdir` 创建目录且元数据正确；重复创建或覆盖已有文件返回 `AlreadyExists`；在文件之下 `mkdir`、`write` 返回 `NotADirectory`；向目录 `write` 返回 `IsADirectory`；支持嵌套创建。
+4. **文件读写**：`write` 返回的元数据与随后的 `stat` 一致；全文读取与区间读取逐字节一致；跨 EOF 的区间读取截断至 EOF；从 EOF 起的开放读取返回空、带长度的读取返回 `InvalidRange`；越过 EOF 返回 `InvalidRange`；覆盖写入整体替换内容；空文件的读写边界；读取目录返回 `IsADirectory`。
+5. **大对象与并发**：跨多个 I/O 分块的对象（256 KiB）在单分块内、跨分块边界与全文读取时逐字节一致，8 个并发区间读取各自正确。
+6. **列表**：目录内容的 `kind` / `size` 精确一致；空目录返回空列表；每一项的路径是目录的直接子路径且与 `stat` 一致；对文件 `list` 返回 `NotADirectory`。
+7. **删除**：删除文件后 `stat` / `read_range` 为 `NotFound` 且列表不再包含；重复删除返回 `NotFound`；删除非空目录后其自身与后代文件的 `stat` 均为 `NotFound`，对其 `list` 为 `NotFound`；套件创建的条目全部清理干净。
+8. **特殊名称**：含空格、非 ASCII 字符与 `+`、`%`、`&`、`?` 的文件名、目录名在 `write` / `mkdir` / `stat` / `read_range` / `list` / `delete` 中无损往返。
+9. **缓存失效**（第 8 节）：`invalidate_cache()` 之后 `stat` 与 `list` 仍与后端一致。
+
+内置驱动的接入方式：
+
+| 驱动 | 合规测试 | 后端 |
+| :--- | :--- | :--- |
+| Memory | `crates/x-disk-drivers/tests/conformance.rs` | 进程内 |
+| Local | 同上 | 临时目录 |
+| OpenDAL Memory | 同上 | OpenDAL 内存服务 |
+| S3 / R2 | `s3::conformance::s3_driver_passes_vfs_conformance` | 本地有状态 S3 mock：ListObjectsV2、HEAD、GET Range、PUT、DeleteObject(s)、multipart、CopyObject |
+| Google Drive | `gdrive::tests::gdrive_driver_passes_vfs_conformance` | 本地有状态 Drive API mock |
+| 百度网盘 | `baidu::conformance::baidu_driver_passes_vfs_conformance` | 本地有状态 xpan mock：list、filemetas + dlink、precreate / superfile2 / create、filemanager |
+| 夸克网盘 | `quark::conformance::quark_driver_passes_vfs_conformance` | 本地有状态 Web API mock：sort、download、upload pre / PUT / finish、mkdir、delete |
+
+云盘驱动的 mock 必须是**有状态的**（真实维护文件树：写入可读回、列表反映变更、删除连带后代），并额外覆盖一条带外变更用例——后端被其他客户端修改后调用 `invalidate_cache()`，驱动的 `stat` / `mkdir` 必须反映该变更。套件自身由 `suite_rejects_a_driver_that_violates_the_contract` 自检：注入已知违规的驱动必须以对应的检查名被拒绝。CI（`.github/workflows/ci.yml`）在每次推送与 Pull Request 上运行 `./manager check`，并校验 `spec export` 不产生差异。
 
 ## 7. 控制面动态挂载与多数据库加密存储
 

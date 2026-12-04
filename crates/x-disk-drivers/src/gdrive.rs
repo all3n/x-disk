@@ -1212,6 +1212,7 @@ mod tests {
     use axum::{Json, Router};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Mutex;
+    use x_disk_core::conformance::run_conformance_suite;
 
     use super::*;
 
@@ -1803,6 +1804,16 @@ mod tests {
                 MockNode::file(&format!("f{index}.txt"), "id-big", b"data", None),
             );
         }
+        mock_gdrive_driver_with(nodes).await
+    }
+
+    /// Serves a Drive account that holds `nodes` below the root folder `root`.
+    async fn mock_gdrive_driver_with(
+        mut nodes: HashMap<String, MockNode>,
+    ) -> (GDriveDriver, MockDrive) {
+        nodes
+            .entry("root".to_string())
+            .or_insert_with(|| MockNode::folder("root", ""));
         let drive = MockDrive {
             state: Arc::new(Mutex::new(MockState { nodes, next_id: 0 })),
             ..MockDrive::default()
@@ -1843,6 +1854,33 @@ mod tests {
         )
         .unwrap();
         (driver, drive)
+    }
+
+    #[tokio::test]
+    async fn gdrive_driver_passes_vfs_conformance() {
+        let (driver, drive) = mock_gdrive_driver_with(HashMap::new()).await;
+        run_conformance_suite(&driver).await;
+
+        // Changes made outside this driver surface once the caches are dropped.
+        let id = drive
+            .state
+            .lock()
+            .await
+            .insert(MockNode::folder("external", "root"));
+        driver.invalidate_cache().await;
+        let err = driver
+            .mkdir(&VfsPath::parse("/external").unwrap())
+            .await
+            .expect_err("an externally created folder must conflict");
+        assert!(matches!(err, VfsError::AlreadyExists(_)), "{err:?}");
+
+        drive.trash_externally(&id).await;
+        driver.invalidate_cache().await;
+        let err = driver
+            .stat(&VfsPath::parse("/external").unwrap())
+            .await
+            .expect_err("an externally trashed folder is gone");
+        assert!(matches!(err, VfsError::NotFound(_)), "{err:?}");
     }
 
     fn names(entries: &[EntryMeta]) -> Vec<&str> {
@@ -1997,8 +2035,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(names(&entries), vec!["c1.txt", "empty.bin", "it's.txt"]);
+        // OpenDAL's gdrive lister omits sizes, so every listed file costs one metadata get.
+        let sizes: Vec<(String, u64)> = entries
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.size))
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![
+                ("c1.txt".to_string(), 10),
+                ("empty.bin".to_string(), 0),
+                ("it's.txt".to_string(), 6),
+            ]
+        );
         // The fallback path issues its own path walk, listing and per-child registrations.
-        assert_eq!(drive.counts(), (6, 0, 1, 0));
+        assert_eq!(drive.counts(), (6, 3, 1, 0));
     }
 
     #[tokio::test]
@@ -2015,11 +2066,11 @@ mod tests {
 
         // OpenDAL's gdrive lister walks the path and registers every child one by one.
         via_opendal(&deep).await.unwrap();
-        assert_eq!(drive.counts3(), (6, 0, 1));
+        assert_eq!(drive.counts3(), (6, 3, 1));
 
         drive.reset();
         via_opendal(&deep).await.unwrap();
-        assert_eq!(drive.counts3(), (0, 0, 1));
+        assert_eq!(drive.counts3(), (0, 3, 1));
 
         drive.reset();
         driver

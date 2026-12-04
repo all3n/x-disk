@@ -16,6 +16,9 @@ use x_disk_spec::{
     ReadRange, SecretString, VfsError, VfsResult,
 };
 
+#[cfg(test)]
+mod conformance;
+
 use crate::proxy::build_http_client;
 
 const DEFAULT_QUARK_API_BASE: &str = "https://drive-pc.quark.cn";
@@ -112,6 +115,9 @@ pub struct QuarkDriver {
     user_agent: String,
     http: Client,
     entry_cache: Cache<String, QuarkEntry>,
+    /// Folders whose children were listed lately, so a name missing from `entry_cache` below
+    /// them is known to be absent.
+    listed_dirs: Cache<String, ()>,
     cookie_alive: Arc<AtomicBool>,
     heartbeat_handle: Option<JoinHandle<()>>,
 }
@@ -236,6 +242,10 @@ impl QuarkDriver {
                 .max_capacity(20_000)
                 .time_to_live(ENTRY_CACHE_TTL)
                 .build(),
+            listed_dirs: Cache::builder()
+                .max_capacity(20_000)
+                .time_to_live(ENTRY_CACHE_TTL)
+                .build(),
             cookie_alive,
             heartbeat_handle,
         })
@@ -333,6 +343,10 @@ impl QuarkDriver {
                 break;
             }
         }
+        // Only a complete listing makes the folder's cached children authoritative.
+        self.listed_dirs
+            .insert(dir_path.as_str().to_string(), ())
+            .await;
         Ok(out)
     }
 
@@ -376,6 +390,7 @@ impl QuarkDriver {
     /// as well, every cached descendant.
     async fn invalidate_entry_tree(&self, path: &VfsPath) {
         self.entry_cache.invalidate(path.as_str()).await;
+        self.listed_dirs.invalidate(path.as_str()).await;
         let prefix = format!("{}/", path.as_str());
         let descendants: Vec<String> = self
             .entry_cache
@@ -564,6 +579,19 @@ impl StorageDriver for QuarkDriver {
         if !parent_entry.is_dir {
             return Err(VfsError::NotADirectory(parent.to_string()));
         }
+        // A folder cannot be replaced by a file. Listing the folder once makes its children
+        // authoritative in `entry_cache`, which this driver keeps current with its own changes.
+        if !self.listed_dirs.contains_key(parent.as_str()) {
+            self.list_by_fid(&parent, &parent_entry.fid).await?;
+        }
+        if self
+            .entry_cache
+            .get(path.as_str())
+            .await
+            .is_some_and(|entry| entry.is_dir)
+        {
+            return Err(VfsError::IsADirectory(path.to_string()));
+        }
         let file_name = path
             .file_name()
             .ok_or_else(|| VfsError::InvalidPath(path.to_string()))?;
@@ -737,6 +765,7 @@ impl StorageDriver for QuarkDriver {
 
     async fn invalidate_cache(&self) {
         self.entry_cache.invalidate_all();
+        self.listed_dirs.invalidate_all();
     }
 }
 

@@ -16,6 +16,9 @@ use x_disk_spec::{
     ReadRange, SecretString, VfsError, VfsResult,
 };
 
+#[cfg(test)]
+mod conformance;
+
 use crate::proxy::build_http_client;
 
 const DEFAULT_BAIDU_OAUTH_ENDPOINT: &str = "https://openapi.baidu.com/oauth/2.0/token";
@@ -423,6 +426,21 @@ impl BaiduDriver {
         Ok(out)
     }
 
+    /// Fails with `NotFound` when the parent of `path` is missing and with `NotADirectory` when
+    /// it is a file: the xpan API answers both with `errno -9`, so the difference has to be
+    /// resolved before a create leaks it.
+    async fn ensure_parent_is_dir(&self, path: &VfsPath) -> VfsResult<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| VfsError::InvalidPath(path.to_string()))?;
+        match self.resolve_entry(&parent).await {
+            Ok(entry) if !entry.is_dir => Err(VfsError::NotADirectory(parent.to_string())),
+            Ok(_) => Ok(()),
+            Err(VfsError::NotFound(_)) => Err(VfsError::NotFound(parent.to_string())),
+            Err(err) => Err(err),
+        }
+    }
+
     async fn resolve_entry(&self, path: &VfsPath) -> VfsResult<BaiduEntry> {
         if path.is_root() {
             return Ok(BaiduEntry {
@@ -656,10 +674,14 @@ impl StorageDriver for BaiduDriver {
         if path.is_root() {
             return Err(VfsError::IsADirectory(path.to_string()));
         }
-        if let Ok(existing) = self.resolve_entry(path).await {
-            if existing.is_dir {
+        match self.resolve_entry(path).await {
+            Ok(existing) if existing.is_dir => {
                 return Err(VfsError::IsADirectory(path.to_string()));
             }
+            // The parent listing failed: say why the parent cannot hold the file.
+            Err(VfsError::NotFound(_)) => self.ensure_parent_is_dir(path).await?,
+            // Any other lookup failure is reported by the upload itself.
+            _ => {}
         }
 
         let token = self.token_manager.access_token().await?;
@@ -775,8 +797,10 @@ impl StorageDriver for BaiduDriver {
         if path.is_root() {
             return Err(VfsError::AlreadyExists(path.to_string()));
         }
-        if self.resolve_entry(path).await.is_ok() {
-            return Err(VfsError::AlreadyExists(path.to_string()));
+        match self.resolve_entry(path).await {
+            Ok(_) => return Err(VfsError::AlreadyExists(path.to_string())),
+            Err(VfsError::NotFound(_)) => self.ensure_parent_is_dir(path).await?,
+            _ => {}
         }
 
         let token = self.token_manager.access_token().await?;

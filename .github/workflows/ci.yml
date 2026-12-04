@@ -1,0 +1,62 @@
+# Quality gate of x-disk: the checks `./manager check` runs locally, on every push to main and
+# every pull request, plus a guard against the contracts under specs/ drifting from the code.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer run on the same ref supersedes the one still in flight.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned to the workspace `rust-version`: the gate proves the MSRV builds and lints clean.
+      - uses: dtolnay/rust-toolchain@1.87.0
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.10.0
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      # `./manager check` skips the web build while web/node_modules is absent.
+      - name: Install web dependencies
+        run: ./manager web-install
+
+      # fmt, clippy -D warnings, workspace tests (incl. vfs-conformance), dependency isolation, web build
+      - name: Run the quality gate
+        run: ./manager check
+
+      # The OpenAPI document and the driver JSON schemas are generated from the code; a
+      # difference here means specs/ was not re-exported (Spec-First).
+      - name: Check specs/ against the code
+        run: |
+          cargo run -p x-disk-cli -- spec export --out-dir specs
+          git diff --exit-code --stat -- specs

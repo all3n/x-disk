@@ -1,14 +1,38 @@
+use std::future::ready;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use opendal::{EntryMode, ErrorKind, Metadata, Operator};
+use futures::stream::{self, StreamExt};
+use futures::TryStreamExt;
+use opendal::{EntryMode, ErrorKind, Metadata, Operator, Scheme};
 use x_disk_core::{StorageDriver, VfsPath};
 use x_disk_spec::{
     DriverCapabilities, DriverKind, EntryKind, EntryMeta, ReadRange, VfsError, VfsResult,
 };
 
 const DEFAULT_PRESIGN_TTL: Duration = Duration::from_secs(900);
+/// How many files a listing stats at once when the service omits sizes.
+const SIZE_STAT_CONCURRENCY: usize = 8;
+
+/// Whether a service reports file sizes in its listings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListedSizes {
+    /// Listings carry the sizes, as S3's do.
+    Provided,
+    /// Listings only name the entries, so every file needs a `stat` for its size (Memory,
+    /// Google Drive).
+    Resolved,
+}
+
+/// `OpenDAL` leaves the size of a listed file at zero unless the service's lister fills it
+/// in, and there is no way to tell that apart from an empty file afterwards.
+fn listed_sizes_of(scheme: Scheme) -> ListedSizes {
+    match scheme {
+        Scheme::S3 => ListedSizes::Provided,
+        _ => ListedSizes::Resolved,
+    }
+}
 
 /// Generic adapter bridging Apache OpenDAL [`Operator`] instances into `x-disk`'s [`StorageDriver`].
 pub struct OpenDalDriver {
@@ -17,6 +41,7 @@ pub struct OpenDalDriver {
     op: Operator,
     capabilities: DriverCapabilities,
     presign_ttl: Duration,
+    listed_sizes: ListedSizes,
 }
 
 impl OpenDalDriver {
@@ -27,12 +52,14 @@ impl OpenDalDriver {
         op: Operator,
         capabilities: DriverCapabilities,
     ) -> Self {
+        let listed_sizes = listed_sizes_of(op.info().scheme());
         Self {
             id: id.into(),
             kind,
             op,
             capabilities,
             presign_ttl: DEFAULT_PRESIGN_TTL,
+            listed_sizes,
         }
     }
 
@@ -77,6 +104,29 @@ impl OpenDalDriver {
             }
             Err(err) => Err(map_opendal_err(err)),
         }
+    }
+
+    /// Replaces every listed file's metadata with what `stat` reports, for services whose
+    /// listings carry no sizes. An entry removed in between is left out rather than reported
+    /// with a made-up size.
+    async fn stat_listed_sizes(&self, entries: Vec<EntryMeta>) -> VfsResult<Vec<EntryMeta>> {
+        stream::iter(entries)
+            .map(|entry| async move {
+                if entry.kind == EntryKind::Directory {
+                    return Ok(Some(entry));
+                }
+                let path = VfsPath::parse(&entry.path)?;
+                match self.stat_raw(&path).await {
+                    Ok(stated) => Ok(Some(stated)),
+                    // Removed between the listing and the stat.
+                    Err(VfsError::NotFound(_)) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            })
+            .buffered(SIZE_STAT_CONCURRENCY)
+            .filter_map(|outcome| ready(outcome.transpose()))
+            .try_collect()
+            .await
     }
 
     async fn ensure_parent_exists(&self, path: &VfsPath) -> VfsResult<()> {
@@ -142,6 +192,11 @@ impl StorageDriver for OpenDalDriver {
             }
         }
 
+        let mut entries = if self.listed_sizes == ListedSizes::Resolved {
+            self.stat_listed_sizes(entries).await?
+        } else {
+            entries
+        };
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
     }
