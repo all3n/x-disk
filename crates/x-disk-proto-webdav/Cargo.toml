@@ -18,6 +18,7 @@ mime_guess.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+base64.workspace = true
 http-body-util.workspace = true
 tokio.workspace = true
 tower.workspace = true

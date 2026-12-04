@@ -12,7 +12,8 @@ use axum::Router;
 use bytes::Bytes;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use tracing::{debug, instrument};
-use x_disk_core::{VfsPath, VfsService};
+use x_disk_core::auth::www_authenticate;
+use x_disk_core::{GatewayAuth, VfsPath, VfsService};
 use x_disk_spec::{EntryKind, EntryMeta, ReadRange, ReadRoute, VfsError, VfsResult};
 
 const SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -28,6 +29,9 @@ pub struct WebDavConfig {
     pub mount_prefix: String,
     /// When `true`, `GET` / `HEAD` requests may return `302 Found` to driver pre-signed URLs.
     pub allow_direct_link: bool,
+    /// Credentials callers must present for everything but `OPTIONS`. The default value is the
+    /// open gateway, which answers everyone (`vfs-semantics.md`, section 9).
+    pub auth: GatewayAuth,
 }
 
 impl Default for WebDavConfig {
@@ -35,6 +39,7 @@ impl Default for WebDavConfig {
         Self {
             mount_prefix: "/dav".to_string(),
             allow_direct_link: true,
+            auth: GatewayAuth::default(),
         }
     }
 }
@@ -61,6 +66,10 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
     let query_str = req.uri().query().unwrap_or("");
     let force_proxy = query_has_truthy_flag(query_str, "proxy");
     let force_download = query_has_truthy_flag(query_str, "download");
+    // `OPTIONS` stays public so clients can probe the server before signing in.
+    if method != Method::OPTIONS && state.config.auth.authorize(req.headers()).is_err() {
+        return unauthenticated();
+    }
     let vfs_path = match decode_vfs_path(req.uri().path()) {
         Ok(p) => p,
         Err(err) => return vfs_error_response(&err),
@@ -122,6 +131,15 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
         other if other == Method::POST.as_str() => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
+}
+
+/// `401` with the challenge that makes WebDAV clients ask for credentials.
+fn unauthenticated() -> Response {
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(header::WWW_AUTHENTICATE, www_authenticate())
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn handle_propfind(state: &WebDavState, vfs_path: &VfsPath, headers: &HeaderMap) -> Response {
@@ -717,6 +735,7 @@ mod tests {
                 WebDavConfig {
                     mount_prefix: "/dav".to_string(),
                     allow_direct_link: false,
+                    ..WebDavConfig::default()
                 },
             ),
         );
@@ -966,6 +985,7 @@ mod tests {
                 WebDavConfig {
                     mount_prefix: "/dav".to_string(),
                     allow_direct_link: true,
+                    ..WebDavConfig::default()
                 },
             ),
         );
@@ -1028,6 +1048,7 @@ mod tests {
                 WebDavConfig {
                     mount_prefix: "/dav".to_string(),
                     allow_direct_link: false,
+                    ..WebDavConfig::default()
                 },
             ),
         );
@@ -1077,5 +1098,120 @@ mod tests {
             .unwrap();
         assert!(disp.starts_with("attachment;"));
         assert!(disp.contains("filename*=UTF-8''%E6%B5%8B%E8%AF%95%E6%96%87%E6%A1%A3.pdf"));
+    }
+
+    #[tokio::test]
+    async fn webdav_guards_every_method_but_options_once_a_token_is_configured() {
+        use base64::Engine as _;
+
+        let token = "dav-token";
+        let auth = GatewayAuth::new(Some(x_disk_spec::SecretString::new(token)));
+        let vfs = Arc::new(VfsService::new());
+        vfs.mount(
+            VfsPath::parse("/demo").unwrap(),
+            Arc::new(MockDriver::new(None)),
+        )
+        .unwrap();
+        let app = Router::new().nest_service(
+            "/dav",
+            webdav_router(
+                vfs,
+                WebDavConfig {
+                    mount_prefix: "/dav".to_string(),
+                    allow_direct_link: false,
+                    auth: auth.clone(),
+                },
+            ),
+        );
+
+        async fn send(
+            app: &Router,
+            method: &str,
+            uri: &str,
+            headers: &[(&str, String)],
+        ) -> Response {
+            let mut request = Request::builder().method(method).uri(uri);
+            for (name, value) in headers {
+                request = request.header(*name, value);
+            }
+            app.clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+
+        // Anonymous callers get a challenge for everything but the capability probe.
+        for (method, uri) in [
+            ("PROPFIND", "/dav/demo/"),
+            ("GET", "/dav/demo/hello.txt"),
+            ("HEAD", "/dav/demo/"),
+            ("PUT", "/dav/demo/hello.txt"),
+            ("MKCOL", "/dav/demo/folder"),
+            ("DELETE", "/dav/demo/hello.txt"),
+            ("COPY", "/dav/demo/hello.txt"),
+            ("MOVE", "/dav/demo/hello.txt"),
+        ] {
+            let response = send(&app, method, uri, &[]).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri}"
+            );
+            let challenge = response
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            assert!(
+                challenge.starts_with("Basic realm=\"x-disk\""),
+                "{method} {uri}"
+            );
+        }
+        let probe = send(&app, "OPTIONS", "/dav/demo/", &[]).await;
+        assert_eq!(probe.status(), StatusCode::OK);
+
+        // WebDAV clients sign in with the token as the Basic password; the user name is free.
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("finder:{token}"))
+        );
+        let as_finder = [("authorization", basic.clone())];
+        let listing = send(&app, "PROPFIND", "/dav/demo/", &as_finder).await;
+        assert_eq!(listing.status(), StatusCode::MULTI_STATUS);
+        let created = send(&app, "PUT", "/dav/demo/hello.txt", &as_finder).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        // Bearer and the console session cookie open the same door.
+        let read = send(
+            &app,
+            "GET",
+            "/dav/demo/hello.txt",
+            &[("authorization", format!("Bearer {token}"))],
+        )
+        .await;
+        assert_eq!(read.status(), StatusCode::OK);
+        let cookie = format!(
+            "{}={}",
+            x_disk_core::SESSION_COOKIE_NAME,
+            auth.session_cookie_value().unwrap()
+        );
+        let read = send(&app, "GET", "/dav/demo/hello.txt", &[("cookie", cookie)]).await;
+        assert_eq!(read.status(), StatusCode::OK);
+
+        // A wrong password is refused before anything is executed.
+        let wrong = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("finder:wrong")
+        );
+        let refused = send(
+            &app,
+            "DELETE",
+            "/dav/demo/hello.txt",
+            &[("authorization", wrong)],
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let removed = send(&app, "DELETE", "/dav/demo/hello.txt", &as_finder).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
     }
 }

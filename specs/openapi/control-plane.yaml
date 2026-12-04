@@ -30,6 +30,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+      security:
+      - {}
   /api/v1/auth/logout:
     post:
       tags: []
@@ -41,17 +43,21 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthStatusResponse'
+      security:
+      - {}
   /api/v1/auth/status:
     get:
       tags: []
       operationId: get_auth_status
       responses:
         '200':
-          description: Current authentication status via Bearer header or HttpOnly session cookie
+          description: Current authentication status via Bearer header, Basic password or HttpOnly session cookie
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthStatusResponse'
+      security:
+      - {}
   /api/v1/drivers/baidu/exchange-code:
     post:
       tags: []
@@ -145,6 +151,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/drivers/schemas:
     get:
       tags: []
@@ -156,6 +168,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DriverSchemasResponse'
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/fs/list:
     get:
       tags: []
@@ -186,6 +204,12 @@ paths:
                 $ref: '#/components/schemas/ListEntriesResponse'
         '400':
           description: Invalid virtual path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid credentials
           content:
             application/json:
               schema:
@@ -230,6 +254,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '404':
           description: Path not found
           content:
@@ -247,6 +277,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HealthResponse'
+      security:
+      - {}
   /api/v1/metrics/stream:
     get:
       tags: []
@@ -258,6 +290,12 @@ paths:
             text/event-stream:
               schema:
                 $ref: '#/components/schemas/MetricsSnapshot'
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/mounts:
     get:
       tags: []
@@ -271,6 +309,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/MountInfo'
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
     put:
       tags: []
       operationId: update_mount
@@ -437,6 +481,12 @@ paths:
       responses:
         '200':
           description: OpenAPI 3.1 JSON contract
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/proxies:
     get:
       tags: []
@@ -1522,3 +1572,18 @@ components:
         updated_at_ms:
           type: integer
           format: int64
+  securitySchemes:
+    basic_auth:
+      type: http
+      scheme: basic
+    bearer_auth:
+      type: http
+      scheme: bearer
+    cookie_auth:
+      type: apiKey
+      in: cookie
+      name: x_disk_session
+security:
+- bearer_auth: []
+- basic_auth: []
+- cookie_auth: []

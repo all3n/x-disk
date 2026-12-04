@@ -135,6 +135,12 @@ body,
   margin-block-end: 20px;
 }
 
+.xd-login-gate {
+  max-inline-size: 520px;
+  margin: 12vh auto 0;
+  text-align: center;
+}
+
 .xd-panel {
   background: var(--xd-paper);
   border: 1px solid var(--xd-border);

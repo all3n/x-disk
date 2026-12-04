@@ -18,7 +18,7 @@ use x_disk_api::{
     api_router, export_openapi_yaml, resolve_config_secrets, resolve_proxy_profile, ApiState,
 };
 use x_disk_core::{
-    derive_master_key, DriverFactory, SecretStore, SqlSecretStore, VfsPath, VfsService,
+    derive_master_key, DriverFactory, GatewayAuth, SecretStore, SqlSecretStore, VfsPath, VfsService,
 };
 use x_disk_drivers::{
     builtin_driver_schema_descriptors, create_local_driver, create_memory_driver,
@@ -107,7 +107,8 @@ struct ServeArgs {
     #[arg(long, env = "X_DISK_MASTER_KEY")]
     master_key: Option<String>,
 
-    /// Optional Bearer API token required for control-plane secret and mount mutations.
+    /// Optional API token protecting every API route and the WebDAV gateway. Callers send it as
+    /// a Bearer token, as the Basic password (WebDAV clients) or hold it as a session cookie.
     #[arg(long, env = "X_DISK_API_TOKEN")]
     api_token: Option<String>,
 
@@ -450,6 +451,8 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         .api_token
         .filter(|t| !t.trim().is_empty())
         .map(SecretString::new);
+    // One credential guards the control plane and the WebDAV gateway alike.
+    let gateway_auth = GatewayAuth::new(api_token.clone());
 
     let api_state = ApiState {
         vfs: Arc::clone(&vfs),
@@ -461,6 +464,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     let webdav_cfg = WebDavConfig {
         mount_prefix: "/dav".to_string(),
         allow_direct_link: args.enable_direct_link,
+        auth: gateway_auth.clone(),
     };
 
     let resolved_web_dir = resolve_web_dir(args.web_dir.as_deref())?;
@@ -483,6 +487,12 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&args.bind)
         .await
         .map_err(|e| format!("failed to bind {}: {e}", args.bind))?;
+    if !gateway_auth.is_required() {
+        warn!(
+            bind = %args.bind,
+            "no --api-token configured: every API route and the WebDAV gateway accept unauthenticated requests"
+        );
+    }
     info!(
         bind = %args.bind,
         web_ui = resolved_web_dir

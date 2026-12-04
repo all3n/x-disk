@@ -61,7 +61,7 @@
 
 - **动态挂载/卸载与持久化**：控制面支持运行时 `POST /api/v1/mounts` 与 `DELETE /api/v1/mounts?path=...` 动态挂载或卸载驱动实例，并持久化到服务端配置的数据库（支持 **SQLite** 默认本地库、**PostgreSQL** 与 **MySQL**）。挂载表变更后立即清空元数据缓存，且挂载路径冲突必须返回 `VfsError::AlreadyExists`（HTTP `409`）。
 - **服务端统一凭据管理与静态加密**：控制面提供 `/api/v1/secrets`（`GET` / `PUT` / `DELETE`）管理命名凭据，支持在驱动配置中通过 `secret://<key>` 引用服务端凭据；所有敏感凭据与持久化挂载配置在写入 SQLite / PostgreSQL / MySQL 前，必须使用 `XChaCha20Poly1305` 配合独立随机 24 字节 `XNonce` 加密后落盘，严禁明文写入磁盘或在日志/API 响应中回显。
-- **控制面鉴权**：当服务端配置 `--api-token` / `X_DISK_API_TOKEN` 时，凭据管理与动态挂载变更接口必须校验 `Authorization: Bearer <token>`，未授权返回 `401 Unauthorized`。
+- **访问控制**：当服务端配置 `--api-token` / `X_DISK_API_TOKEN` 时，除健康检查与登录状态接口外的全部控制面接口以及 WebDAV 入口都必须校验调用方凭据，详见第 9 节。
 
 ## 8. 元数据缓存与刷新语义 (Metadata Caching & Refresh)
 
@@ -75,3 +75,18 @@
   - 任何在失效/变更之前发起、却在之后才返回的驱动请求，其结果**不得**写回缓存（epoch 守卫），避免把过期列表重新缓存。
 - **强制刷新**：`GET /api/v1/fs/list?path=...&refresh=true` 与 `GET /api/v1/fs/stat?...&refresh=true` 必须绕过 VFS 缓存重新向后端校验；`list` 的刷新同时失效该目录整棵子树缓存。即便此刻已有同路径的普通请求在途，强制刷新也必须发起新的驱动调用，不得复用在途结果。
 - **驱动缓存钩子**：强制刷新会调用驱动的 `StorageDriver::invalidate_cache()`（默认空实现），持有内部身份/元数据缓存（如网盘 `FileID ↔ Path` 映射）的驱动必须实现该钩子，保证刷新可以穿透到底层缓存。
+
+## 9. 访问控制语义 (Access Control)
+
+网关只有一个调用方凭据：运行方通过 `--api-token` / `X_DISK_API_TOKEN` 配置的 API Token。未配置时网关处于**开放模式**（所有入口免鉴权，仅供本机或可信网络使用）；配置后，除下列公开接口外，**所有入口都必须先校验凭据**：
+
+- **公开接口**：`GET /api/v1/health`、`GET /api/v1/auth/status`、`POST /api/v1/auth/login`、`POST /api/v1/auth/logout`，以及 WebDAV 的 `OPTIONS`（供客户端在登录前探测能力）。
+- **受保护范围**：其余全部 `/api/v1/*`（含目录列表、`stat`、指标流、挂载 / 代理 / 密钥的只读接口与 OpenAPI 文档）以及 `/dav` 下的全部方法。
+- **可接受的凭据形式**（三选一）：
+  1. `Authorization: Bearer <token>`；
+  2. `Authorization: Basic base64(<任意用户名>:<token>)`——密码即 Token、用户名忽略，用于 Finder / 资源管理器 / rclone 等 WebDAV 客户端；
+  3. 控制台登录后签发的 `HttpOnly` 会话 Cookie `x_disk_session`（值为 Token 的 SHA-256 派生值，不携带 Token 本身）。
+- **未通过校验**：控制面接口返回 `401` 与 `ApiError(code = VFS_AUTH_EXPIRED)`；WebDAV 返回 `401` 并附带 `WWW-Authenticate: Basic realm="x-disk", Bearer realm="x-disk"` 质询。
+- **比对方式**：Token 与会话 Cookie 的比较必须使用不因长度差异而短路的常数时间实现。
+- **不受影响**：驱动直链（`302` 到预签名 URL）由后端存储自行鉴权；CORS 预检请求不要求凭据。
+- **合规要求**：新增控制面接口默认受保护；只有 OpenAPI 契约中以 `security(())` 显式标注的接口才是公开接口，且必须有测试覆盖该约束。
