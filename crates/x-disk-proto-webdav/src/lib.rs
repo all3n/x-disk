@@ -1593,6 +1593,13 @@ mod tests {
             text(send(&app, "GET", "/dav/demo/moved/inner.txt", &[], Body::empty()).await).await,
             "alpha"
         );
+        // A moved file leaves its old name: a move is not a copy.
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/a.txt", &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
 
         // Nothing can move into its own subtree.
         let into_itself = send(

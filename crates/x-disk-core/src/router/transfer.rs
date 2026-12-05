@@ -27,7 +27,8 @@ struct ContentStubDriver {
     nodes: RwLock<BTreeMap<String, StubContent>>,
     backend_transfers: bool,
     reads: StdMutex<Vec<(u64, Option<u64>)>>,
-    backend_calls: AtomicUsize,
+    backend_copies: AtomicUsize,
+    backend_renames: AtomicUsize,
 }
 
 impl ContentStubDriver {
@@ -36,7 +37,8 @@ impl ContentStubDriver {
             nodes: RwLock::new(BTreeMap::from([("/".to_string(), StubContent::Dir)])),
             backend_transfers,
             reads: StdMutex::new(Vec::new()),
-            backend_calls: AtomicUsize::new(0),
+            backend_copies: AtomicUsize::new(0),
+            backend_renames: AtomicUsize::new(0),
         })
     }
 
@@ -44,8 +46,12 @@ impl ContentStubDriver {
         self.reads.lock().unwrap().clone()
     }
 
-    fn backend_calls(&self) -> usize {
-        self.backend_calls.load(Ordering::SeqCst)
+    /// `(server-side copies, server-side renames)` the stub was asked for.
+    fn backend_calls(&self) -> (usize, usize) {
+        (
+            self.backend_copies.load(Ordering::SeqCst),
+            self.backend_renames.load(Ordering::SeqCst),
+        )
     }
 
     fn content_of(self: &Arc<Self>, path: &str) -> Option<Bytes> {
@@ -189,7 +195,7 @@ impl StorageDriver for ContentStubDriver {
             Some(StubContent::File(data)) => {
                 let data = data.clone();
                 drop(nodes);
-                self.backend_calls.fetch_add(1, Ordering::SeqCst);
+                self.backend_copies.fetch_add(1, Ordering::SeqCst);
                 self.write(to, data).await
             }
             // Directories are walked by the VFS; the backend moves files only.
@@ -222,7 +228,7 @@ impl StorageDriver for ContentStubDriver {
             nodes.insert(format!("{}{}", to.as_str(), rest), node);
         }
         drop(nodes);
-        self.backend_calls.fetch_add(1, Ordering::SeqCst);
+        self.backend_renames.fetch_add(1, Ordering::SeqCst);
         self.stat(to).await
     }
 }
@@ -321,7 +327,7 @@ async fn same_driver_transfers_stay_inside_the_backend_when_it_can() {
         (meta.path.as_str(), meta.kind),
         ("/a/renamed", EntryKind::Directory)
     );
-    assert_eq!(a.backend_calls(), 1);
+    assert_eq!(a.backend_calls(), (0, 1));
     assert!(a.reads().is_empty());
     assert_eq!(
         a.content_of("/renamed/sub/inner.txt").as_deref(),
@@ -337,16 +343,37 @@ async fn same_driver_transfers_stay_inside_the_backend_when_it_can() {
         expected.len() + 1,
         "nothing is left behind"
     );
+    assert_eq!(a.backend_calls(), (0, 1));
 
-    // Copying a file is one more.
+    // Copying a file is one backend copy, and the source stays.
     vfs.copy(&at("/a/renamed/a.txt"), &at("/a/copy.txt"))
         .await
         .unwrap();
-    assert_eq!(a.backend_calls(), 2);
+    assert_eq!(a.backend_calls(), (1, 1));
     assert!(a.reads().is_empty());
     assert_eq!(
         a.content_of("/copy.txt").as_deref(),
         Some(b"alpha".as_slice())
+    );
+    assert!(vfs.stat(&at("/a/renamed/a.txt")).await.is_ok());
+
+    // Moving a file is one backend rename: nothing is read, and the source is gone.
+    vfs.rename(&at("/a/copy.txt"), &at("/a/moved.txt"))
+        .await
+        .unwrap();
+    assert_eq!(a.backend_calls(), (1, 2));
+    assert!(a.reads().is_empty());
+    assert_eq!(
+        a.content_of("/moved.txt").as_deref(),
+        Some(b"alpha".as_slice())
+    );
+    assert!(matches!(
+        vfs.stat(&at("/a/copy.txt")).await,
+        Err(VfsError::NotFound(_))
+    ));
+    assert_eq!(
+        names(&vfs.list(&at("/a")).await.unwrap()),
+        vec!["moved.txt", "renamed"]
     );
 
     // A driver that cannot copy streams the same request through the gateway.
@@ -358,7 +385,7 @@ async fn same_driver_transfers_stay_inside_the_backend_when_it_can() {
         .await
         .unwrap();
     vfs.copy(&at("/a/a.txt"), &at("/a/copy.txt")).await.unwrap();
-    assert_eq!(plain.backend_calls(), 0);
+    assert_eq!(plain.backend_calls(), (0, 0));
     assert_eq!(plain.reads(), vec![(0, Some(5))]);
     assert_eq!(
         plain.content_of("/copy.txt").as_deref(),
@@ -450,7 +477,7 @@ async fn transfers_reject_impossible_targets() {
     // Copying onto itself changes nothing and moves nothing.
     let meta = vfs.copy(&at("/a/a.txt"), &at("/a/a.txt")).await.unwrap();
     assert_eq!(meta.path, "/a/a.txt");
-    assert_eq!(a.backend_calls(), 0, "nothing reached the backend");
+    assert_eq!(a.backend_calls(), (0, 0), "nothing reached the backend");
     assert!(a.reads().is_empty());
     assert_eq!(a.paths(), before);
 }

@@ -554,11 +554,14 @@ impl VfsService {
         if !Arc::ptr_eq(&owner, &other) {
             return None;
         }
-        let outcome = match kind {
-            EntryKind::File => owner.copy(&from_rel, &to_rel).await,
+        let outcome = match (kind, remove_source) {
+            // A moved file is renamed; a copy would leave the source in place.
+            (EntryKind::File, true) | (EntryKind::Directory, true) => {
+                owner.rename(&from_rel, &to_rel).await
+            }
             // Directories have no backend copy; they are walked instead.
-            EntryKind::Directory if remove_source => owner.rename(&from_rel, &to_rel).await,
-            EntryKind::Directory => return None,
+            (EntryKind::Directory, false) => return None,
+            (EntryKind::File, false) => owner.copy(&from_rel, &to_rel).await,
         };
         match outcome {
             // The backend cannot: the gateway takes over.
