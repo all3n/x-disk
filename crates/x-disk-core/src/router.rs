@@ -263,6 +263,13 @@ impl VfsService {
         Ok(ReadRoute::ProxyStream)
     }
 
+    /// Whether the drive behind `path` accepts changes at all. A gateway asks before it lets an
+    /// application open a file for writing, so that a read-only drive refuses right there.
+    pub fn accepts_writes(&self, path: &VfsPath) -> VfsResult<bool> {
+        ensure_not_os_noise(path)?;
+        Ok(self.resolve_driver(path)?.2.capabilities().supports_write)
+    }
+
     /// Queries metadata for `path`, serving virtual mount ancestors and hitting `stat_cache`.
     #[instrument(skip(self), fields(path = %path))]
     pub async fn stat(&self, path: &VfsPath) -> VfsResult<EntryMeta> {

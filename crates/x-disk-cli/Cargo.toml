@@ -17,6 +17,7 @@ x-disk-drivers.workspace = true
 x-disk-proto-webdav.workspace = true
 x-disk-api.workspace = true
 x-disk-cache.workspace = true
+x-disk-proto-fuse.workspace = true
 axum.workspace = true
 clap.workspace = true
 mime_guess.workspace = true

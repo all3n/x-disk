@@ -15,6 +15,7 @@
 - `crates/x-disk-proto-webdav`：纯 Rust 异步 WebDAV 网关（支持 UTF-8 路径编解码、`OPTIONS`、`PROPFIND`、`GET`/`HEAD` Range 与 `302` 直链、`PUT`、`MKCOL`、`DELETE`、`COPY`、`MOVE`）
 - `crates/x-disk-api`：Axum + Utoipa 控制面 API（含 `/api/v1/secrets` 加密凭据管理、`/api/v1/mounts` 动态持久化挂载、SSE 实时指标流与可选 Bearer 鉴权）
 - `crates/x-disk-cache`：分块预读缓存——插在 VFS 与云盘驱动之间的 `StorageDriver` 装饰器，磁盘 LRU 块存储（`redb` 索引 + CRC 校验）加顺序读预读，`serve --cache-dir <DIR>` 开启
+- `crates/x-disk-proto-fuse`：跨平台 FUSE 网关（`unifuse`：Linux / macOS 走 rfuse3，Windows 走 WinFsp），`x-disk mount <DIR>` 把网盘挂到本地目录；写入先落本地暂存再整体上传，Finder 的 `.DS_Store` / `._*` 不出本机
 - `crates/x-disk-cli`：`x-disk` 服务端守护进程与 HTTP 客户端 CLI（`serve` / `health` / `secret` / `mounts` / `spec export` / `driver list`）
 
 ## 快速开始（Server + CLI 连接模式）
@@ -39,6 +40,10 @@ cargo run -p x-disk-cli -- serve --no-db
 # 开启分块预读缓存：云盘文件的读取先经过本地磁盘缓存，顺序读自动预读后面的块，重启后仍可复用
 # （--cache-size 默认 1GiB，--cache-block-size 默认 4MiB，--cache-read-ahead 默认 3 块，--cache-ttl 默认 30s）
 cargo run -p x-disk-cli -- serve --no-db --cache-dir ./x-disk-cache --cache-size 2GiB
+
+# 把同一批网盘挂到本地目录（macOS 需 macFUSE，Linux 需 FUSE 3，Windows 需 WinFsp；缺什么会直接说明）
+# 读取走代理流与分块预读缓存；写入先落到本地暂存，flush 时整体上传；--read-only 为只读挂载
+cargo run -p x-disk-cli -- mount /mnt/x-disk --no-db --cache-dir ./x-disk-cache
 ```
 
 ### 2. 使用 CLI 连接 Server 管理密钥与存储源

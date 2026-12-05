@@ -1,0 +1,27 @@
+[package]
+name = "x-disk-proto-fuse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cross-platform FUSE gateway exposing the x-disk-core VFS namespace as a local directory"
+
+[dependencies]
+x-disk-spec.workspace = true
+x-disk-core.workspace = true
+unifuse.workspace = true
+bytes.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+rfuse3 = { version = "0.0.9", features = ["tokio-runtime"] }
+
+[lints]
+workspace = true

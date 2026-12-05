@@ -27,6 +27,7 @@ use x_disk_drivers::{
     builtin_driver_schema_descriptors, create_local_driver, create_memory_driver,
     BuiltinDriverFactory,
 };
+use x_disk_proto_fuse::{self as fuse, FuseOptions, MountOptions};
 use x_disk_proto_webdav::{webdav_router, WebDavConfig};
 use x_disk_spec::{
     build_baidu_oauth_authorize_url, export_driver_schemas_json, parse_google_oauth_json, ApiError,
@@ -84,7 +85,7 @@ enum Commands {
         #[command(subcommand)]
         action: DriverAction,
     },
-    /// Mount virtual namespace locally via FUSE (Phase 2).
+    /// Mount the drives at a local directory (FUSE: macFUSE, FUSE 3 or WinFsp).
     Mount(MountArgs),
 }
 
@@ -94,6 +95,26 @@ struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1:8080")]
     bind: String,
 
+    #[command(flatten)]
+    source: SourceArgs,
+
+    /// Optional API token protecting every API route and the WebDAV gateway. Callers send it as
+    /// a Bearer token, as the Basic password (WebDAV clients) or hold it as a session cookie.
+    #[arg(long, env = "X_DISK_API_TOKEN")]
+    api_token: Option<String>,
+
+    /// Enable HTTP 302 direct links for WebDAV GET/HEAD when supported by the driver.
+    #[arg(long, default_value_t = false)]
+    enable_direct_link: bool,
+
+    /// Optional directory containing built React web UI assets (defaults to ./web/dist if present).
+    #[arg(long, env = "X_DISK_WEB_DIR", value_name = "DIR")]
+    web_dir: Option<PathBuf>,
+}
+
+/// Where the drives of a process come from. `serve` and `mount` bring them up the same way.
+#[derive(Args)]
+struct SourceArgs {
     /// Database connection URL (sqlite:, postgres://, or mysql://). Defaults to local SQLite.
     #[arg(
         long,
@@ -110,23 +131,10 @@ struct ServeArgs {
     #[arg(long, env = "X_DISK_MASTER_KEY")]
     master_key: Option<String>,
 
-    /// Optional API token protecting every API route and the WebDAV gateway. Callers send it as
-    /// a Bearer token, as the Basic password (WebDAV clients) or hold it as a session cookie.
-    #[arg(long, env = "X_DISK_API_TOKEN")]
-    api_token: Option<String>,
-
     /// Mount local directories using VFS_PATH=LOCAL_DIR (repeatable).
     /// Defaults to an in-memory demo drive at /demo when no mounts are configured or persisted.
     #[arg(long = "mount", value_name = "VFS_PATH=LOCAL_DIR")]
     mounts: Vec<String>,
-
-    /// Enable HTTP 302 direct links for WebDAV GET/HEAD when supported by the driver.
-    #[arg(long, default_value_t = false)]
-    enable_direct_link: bool,
-
-    /// Optional directory containing built React web UI assets (defaults to ./web/dist if present).
-    #[arg(long, env = "X_DISK_WEB_DIR", value_name = "DIR")]
-    web_dir: Option<PathBuf>,
 
     /// Directory for the block read-ahead cache in front of the cloud drivers; passing it turns
     /// the cache on. Local directories and the in-memory demo drive never go through it.
@@ -150,6 +158,23 @@ struct ServeArgs {
     /// it again (a number of seconds, or one with s, m, h or d behind it).
     #[arg(long, default_value = "30s", value_name = "DURATION")]
     cache_ttl: String,
+}
+
+#[derive(Args)]
+struct MountArgs {
+    /// Existing directory to mount the drives on (e.g. /mnt/x-disk).
+    target: PathBuf,
+
+    #[command(flatten)]
+    source: SourceArgs,
+
+    /// Mount read-only: nothing done through the mount changes a drive.
+    #[arg(long, default_value_t = false)]
+    read_only: bool,
+
+    /// Let other users reach the mount too. They then have the same access as the mounting user.
+    #[arg(long, default_value_t = false)]
+    allow_other: bool,
 }
 
 #[derive(Args, Clone)]
@@ -349,12 +374,6 @@ enum DriverAction {
     Guide { kind: String },
 }
 
-#[derive(Args)]
-struct MountArgs {
-    /// Target local mount point (e.g. /mnt/x-disk or X:).
-    target: String,
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     init_tracing();
@@ -373,7 +392,7 @@ async fn main() -> ExitCode {
             DriverAction::List => run_driver_list(),
             DriverAction::Guide { kind } => run_driver_guide(&kind),
         },
-        Commands::Mount(args) => run_mount(&args.target),
+        Commands::Mount(args) => run_mount(args).await,
     };
 
     match res {
@@ -394,14 +413,26 @@ fn init_tracing() {
         .try_init();
 }
 
-async fn run_serve(args: ServeArgs) -> Result<(), String> {
+/// A process and its drives, ready to be served over HTTP or mounted.
+struct Assembled {
+    vfs: Arc<VfsService>,
+    /// Builds the drivers of the mounts added while the process runs, with the block cache in
+    /// front of the cloud drives when one is configured.
+    driver_factory: Arc<dyn DriverFactory>,
+    secret_store: Option<Arc<dyn SecretStore>>,
+}
+
+/// Brings up the drives the same way for `serve` and `mount`: the mounts persisted in the
+/// database, the ones given on the command line, the block cache, and, without any of them, a
+/// demo drive.
+async fn assemble(source: &SourceArgs) -> Result<Assembled, String> {
     let vfs = Arc::new(VfsService::new());
     let factory: Arc<dyn DriverFactory> = Arc::new(BuiltinDriverFactory);
     // With a cache directory, every cloud driver this process builds gets the cache in front
     // of it: the mounts restored from the database, and the ones added over the API later.
-    let factory: Arc<dyn DriverFactory> = match args.cache_dir.as_deref() {
+    let driver_factory: Arc<dyn DriverFactory> = match source.cache_dir.as_deref() {
         Some(dir) => {
-            let config = cache_config(&args, dir)?;
+            let config = cache_config(source, dir)?;
             let cache = BlockCache::open(config).await;
             vfs.set_block_cache(Arc::clone(&cache) as Arc<dyn BlockCacheObserver>);
             info!(
@@ -414,18 +445,18 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         None => factory,
     };
 
-    let secret_store: Option<Arc<dyn SecretStore>> = if args.no_db {
+    let secret_store: Option<Arc<dyn SecretStore>> = if source.no_db {
         warn!("running with --no-db; server secret store and mount persistence are disabled");
         None
     } else {
-        let passphrase = args.master_key.as_deref().unwrap_or("").trim();
+        let passphrase = source.master_key.as_deref().unwrap_or("").trim();
         if passphrase.is_empty() {
             return Err(
                 "X_DISK_MASTER_KEY (or --master-key) must be set unless --no-db is passed"
                     .to_string(),
             );
         }
-        let store = SqlSecretStore::connect(&args.database_url, derive_master_key(passphrase))
+        let store = SqlSecretStore::connect(&source.database_url, derive_master_key(passphrase))
             .await
             .map_err(|e| e.to_string())?;
         info!(db_kind = ?store.database_kind(), "connected encrypted server database");
@@ -454,7 +485,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
                         )
                     })?;
             let mount_path = VfsPath::parse(&pm.mount_path).map_err(|e| e.to_string())?;
-            let driver = factory
+            let driver = driver_factory
                 .build_with_proxy(&pm.driver_id, &resolved_cfg, resolved_proxy.as_ref())
                 .map_err(|e| e.to_string())?;
             vfs.mount_with_proxy(mount_path.clone(), driver, pm.proxy_id.clone())
@@ -470,7 +501,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         Some(store_arc)
     };
 
-    for (idx, spec) in args.mounts.iter().enumerate() {
+    for (idx, spec) in source.mounts.iter().enumerate() {
         let (raw_vfs, raw_local) = spec
             .split_once('=')
             .ok_or_else(|| format!("invalid --mount '{spec}', expected VFS_PATH=LOCAL_DIR"))?;
@@ -482,12 +513,26 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         info!(mount = %mount_path, local_dir = raw_local, "mounted local directory");
     }
 
-    if args.mounts.is_empty() && vfs.mounts().is_empty() {
+    if source.mounts.is_empty() && vfs.mounts().is_empty() {
         let mount_path = VfsPath::parse("/demo").map_err(|e| e.to_string())?;
         let driver = create_memory_driver("demo-memory", false);
         vfs.mount(mount_path, driver).map_err(|e| e.to_string())?;
         info!("mounted default in-memory driver at /demo");
     }
+
+    Ok(Assembled {
+        vfs,
+        driver_factory,
+        secret_store,
+    })
+}
+
+async fn run_serve(args: ServeArgs) -> Result<(), String> {
+    let Assembled {
+        vfs,
+        driver_factory,
+        secret_store,
+    } = assemble(&args.source).await?;
 
     let api_token = args
         .api_token
@@ -499,7 +544,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     let api_state = ApiState {
         vfs: Arc::clone(&vfs),
         driver_schemas: builtin_driver_schema_descriptors(),
-        driver_factory: Some(Arc::clone(&factory)),
+        driver_factory: Some(Arc::clone(&driver_factory)),
         secret_store,
         api_token,
     };
@@ -555,12 +600,12 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
 const MIN_BLOCK_SIZE: u64 = 64 * 1024;
 
 /// The block cache's settings as the command line gave them.
-fn cache_config(args: &ServeArgs, dir: &Path) -> Result<CacheConfig, String> {
+fn cache_config(source: &SourceArgs, dir: &Path) -> Result<CacheConfig, String> {
     let mut config = CacheConfig::new(dir);
-    config.capacity_bytes = parse_size(&args.cache_size)?;
-    config.block_size = parse_size(&args.cache_block_size)?;
-    config.read_ahead = args.cache_read_ahead;
-    config.identity_ttl = parse_duration(&args.cache_ttl)?;
+    config.capacity_bytes = parse_size(&source.cache_size)?;
+    config.block_size = parse_size(&source.cache_block_size)?;
+    config.read_ahead = source.cache_read_ahead;
+    config.identity_ttl = parse_duration(&source.cache_ttl)?;
     if config.block_size < MIN_BLOCK_SIZE {
         return Err(format!(
             "--cache-block-size must be at least {}",
@@ -1345,13 +1390,79 @@ fn run_driver_guide(kind: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn run_mount(target: &str) -> Result<(), String> {
-    println!(
-        "FUSE local mount to '{target}' is planned for Phase 2 (x-disk-proto-fuse via unifuse: rfuse3 / winfsp)."
+/// Puts the drives `serve` offers behind a directory of this machine, until it is unmounted.
+async fn run_mount(args: MountArgs) -> Result<(), String> {
+    fuse::check_mount_point(&args.target)?;
+    // A missing kernel driver is said here, in a few seconds, instead of a hang and a bare errno.
+    let environment = fuse::check_environment(args.allow_other).await;
+    if !environment.ready {
+        return Err(environment.describe());
+    }
+    info!(found = %environment.summary, "the host can mount");
+    let assembled = assemble(&args.source).await?;
+
+    // Whoever owns the mount point, the user running x-disk, owns everything in it.
+    #[cfg(unix)]
+    let options = FuseOptions {
+        read_only: args.read_only,
+        ..FuseOptions::owner_of(&args.target)
+    };
+    #[cfg(not(unix))]
+    let options = FuseOptions {
+        read_only: args.read_only,
+        ..FuseOptions::default()
+    };
+    info!(
+        target = %args.target.display(),
+        drives = assembled.vfs.mounts().len(),
+        read_only = args.read_only,
+        "mounting the drives; stop with Ctrl-C or by unmounting the directory"
     );
-    println!(
-        "You can run the zero-dependency WebDAV and Control-Plane gateway today via: x-disk serve"
-    );
+    let mounts = MountOptions {
+        allow_other: args.allow_other,
+    };
+    let mounting = fuse::mount(Arc::clone(&assembled.vfs), &args.target, &options, &mounts);
+    #[cfg(unix)]
+    {
+        // On a stop signal the session is already dropped here, and rfuse3 unmounts behind it.
+        match until_signalled(mounting).await? {
+            Some(result) => result,
+            None => unmounted_by_signal().await,
+        }
+    }
+    #[cfg(not(unix))]
+    mounting.await
+}
+
+/// Runs `work` until it finishes, or until Ctrl-C or a termination signal asks the process to
+/// stop. `None` then; `work` is dropped by the time this returns.
+///
+/// # Errors
+///
+/// Returns an error when the signals cannot be listened for.
+#[cfg(unix)]
+async fn until_signalled<T>(
+    work: impl std::future::Future<Output = T>,
+) -> Result<Option<T>, String> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut interrupt =
+        signal(SignalKind::interrupt()).map_err(|e| format!("cannot listen for Ctrl-C: {e}"))?;
+    let mut terminate =
+        signal(SignalKind::terminate()).map_err(|e| format!("cannot listen for SIGTERM: {e}"))?;
+    tokio::select! {
+        output = work => Ok(Some(output)),
+        _ = interrupt.recv() => Ok(None),
+        _ = terminate.recv() => Ok(None),
+    }
+}
+
+/// rfuse3 unmounts in the background once a session is dropped; it gets a moment for that
+/// before the process goes away.
+#[cfg(unix)]
+async fn unmounted_by_signal() -> Result<(), String> {
+    info!("stopping the mount; the platform is given a moment to unmount");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     Ok(())
 }
 
@@ -1362,6 +1473,7 @@ mod tests {
     use x_disk_core::conformance::{
         run_conformance_suite, run_copy_move_conformance, run_streaming_conformance,
     };
+    use x_disk_proto_fuse::{FileType, FsError, OpenFlags, UniFuseFilesystem, VfsFuse};
 
     const LARGE: &[u8] = &[b' '; 4096];
 
@@ -1498,10 +1610,10 @@ mod tests {
     fn cache_settings_default_to_what_the_contract_says() {
         let args = serve_with(&[]);
         assert!(
-            args.cache_dir.is_none(),
+            args.source.cache_dir.is_none(),
             "the cache stays off until a directory is given"
         );
-        let config = cache_config(&args, Path::new("/tmp/x-disk-cache")).unwrap();
+        let config = cache_config(&args.source, Path::new("/tmp/x-disk-cache")).unwrap();
         assert_eq!(config.capacity_bytes, 1024 * 1024 * 1024);
         assert_eq!(config.block_size, 4 * 1024 * 1024);
         assert_eq!(config.read_ahead, 3);
@@ -1522,8 +1634,11 @@ mod tests {
             "--cache-ttl",
             "5m",
         ]);
-        assert_eq!(args.cache_dir, Some(PathBuf::from("/var/cache/x-disk")));
-        let config = cache_config(&args, args.cache_dir.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            args.source.cache_dir,
+            Some(PathBuf::from("/var/cache/x-disk"))
+        );
+        let config = cache_config(&args.source, args.source.cache_dir.as_deref().unwrap()).unwrap();
         assert_eq!(config.capacity_bytes, 512_000_000);
         assert_eq!(config.block_size, 1024 * 1024);
         assert_eq!(config.read_ahead, 7);
@@ -1551,21 +1666,21 @@ mod tests {
     #[test]
     fn cache_settings_that_cannot_work_stop_the_server_with_the_reason() {
         let args = serve_with(&["--cache-block-size", "1024"]);
-        let err = cache_config(&args, Path::new("/tmp/x")).unwrap_err();
+        let err = cache_config(&args.source, Path::new("/tmp/x")).unwrap_err();
         assert!(
             err.contains("--cache-block-size") && err.contains("64KiB"),
             "{err}"
         );
 
         let args = serve_with(&["--cache-size", "1MiB"]);
-        let err = cache_config(&args, Path::new("/tmp/x")).unwrap_err();
+        let err = cache_config(&args.source, Path::new("/tmp/x")).unwrap_err();
         assert!(
             err.contains("--cache-size") && err.contains("4MiB"),
             "{err}"
         );
 
         let args = serve_with(&["--cache-ttl", "soon"]);
-        let err = cache_config(&args, Path::new("/tmp/x")).unwrap_err();
+        let err = cache_config(&args.source, Path::new("/tmp/x")).unwrap_err();
         assert!(err.contains("'soon'"), "{err}");
     }
 
@@ -1586,5 +1701,284 @@ mod tests {
         let stats = cache.stats();
         assert_eq!(stats.errors, 0);
         assert!(stats.hits > 0);
+    }
+
+    fn mount_with(words: &[&str]) -> MountArgs {
+        let mut all = vec!["x-disk", "mount", "/mnt/x-disk"];
+        all.extend_from_slice(words);
+        match Cli::try_parse_from(all)
+            .expect("the command line parses")
+            .command
+        {
+            Commands::Mount(args) => args,
+            _ => panic!("mount was asked for"),
+        }
+    }
+
+    fn source_with(words: &[String]) -> SourceArgs {
+        let all: Vec<&str> = std::iter::once("x-disk")
+            .chain(["mount", "/mnt/x-disk"])
+            .chain(words.iter().map(String::as_str))
+            .collect();
+        match Cli::try_parse_from(all)
+            .expect("the command line parses")
+            .command
+        {
+            Commands::Mount(MountArgs { source, .. }) => source,
+            _ => panic!("mount was asked for"),
+        }
+    }
+
+    /// The filesystem of a mount over the drives `source` brings up, its staging files under
+    /// `dir`.
+    async fn filesystem_over(source: &SourceArgs, dir: &Path, read_only: bool) -> VfsFuse {
+        let vfs = assemble(source).await.expect("the drives come up").vfs;
+        VfsFuse::new(
+            vfs,
+            FuseOptions {
+                read_only,
+                spool_dir: dir.to_path_buf(),
+                ..FuseOptions::default()
+            },
+        )
+    }
+
+    #[test]
+    fn mount_takes_the_drives_from_the_same_settings_as_serve() {
+        let plain = mount_with(&[]);
+        assert_eq!(plain.target, PathBuf::from("/mnt/x-disk"));
+        assert!(!plain.read_only && !plain.allow_other);
+        assert!(
+            !plain.source.no_db,
+            "the database is used unless told otherwise"
+        );
+
+        let args = mount_with(&["--read-only", "--allow-other", "--cache-size", "2GiB"]);
+        assert!(args.read_only && args.allow_other);
+        let config = cache_config(&args.source, Path::new("/tmp/x-disk-cache")).unwrap();
+        assert_eq!(config.capacity_bytes, 2 * 1024 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_mount_point_that_is_not_a_directory_is_refused_at_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let words = ["--no-db".to_owned()];
+        let missing = MountArgs {
+            target: dir.path().join("missing"),
+            source: source_with(&words),
+            read_only: false,
+            allow_other: false,
+        };
+        let err = run_mount(missing).await.unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "mount point {} is not a directory; create an empty one first",
+                dir.path().join("missing").display()
+            )
+        );
+
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let misplaced = MountArgs {
+            target: file.clone(),
+            source: source_with(&words),
+            read_only: false,
+            allow_other: false,
+        };
+        assert!(run_mount(misplaced)
+            .await
+            .unwrap_err()
+            .starts_with("mount point "));
+
+        // FUSE refuses to mount over a directory that holds something.
+        let err = run_mount(MountArgs {
+            target: dir.path().to_path_buf(),
+            source: source_with(&words),
+            read_only: false,
+            allow_other: false,
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "mount point {} is not empty; FUSE only mounts on an empty directory",
+                dir.path().display()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn the_drives_reach_a_mount_the_way_they_reach_http() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("hello.txt"), b"Hello from the disk").unwrap();
+        let words = [
+            "--no-db".to_owned(),
+            "--mount".to_owned(),
+            format!("/data={}", data.display()),
+        ];
+        let filesystem =
+            filesystem_over(&source_with(&words), &dir.path().join("staging"), false).await;
+
+        let root = filesystem.getattr(Path::new("")).await.unwrap();
+        assert_eq!(root.kind, FileType::Directory);
+        let listed: Vec<String> = filesystem
+            .readdir(Path::new(""))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(
+            listed,
+            ["data"],
+            "a drive given on the command line replaces the demo drive"
+        );
+
+        let hello = filesystem
+            .open(Path::new("data/hello.txt"), OpenFlags::read_only())
+            .await
+            .unwrap();
+        let read = filesystem
+            .read(Path::new("data/hello.txt"), hello, 6, 1024)
+            .await
+            .unwrap();
+        assert_eq!(read, b"from the disk");
+        filesystem
+            .release(Path::new("data/hello.txt"), hello)
+            .await
+            .unwrap();
+
+        // What is written through the mount lands in the directory behind the drive.
+        let creating = OpenFlags {
+            write: true,
+            create: true,
+            truncate: true,
+            ..OpenFlags::read_only()
+        };
+        let (note, _) = filesystem
+            .create(Path::new("data/note.txt"), creating, 0o644)
+            .await
+            .unwrap();
+        filesystem
+            .write(
+                Path::new("data/note.txt"),
+                note,
+                0,
+                b"written through the mount",
+            )
+            .await
+            .unwrap();
+        filesystem
+            .release(Path::new("data/note.txt"), note)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(data.join("note.txt")).unwrap(),
+            b"written through the mount"
+        );
+        filesystem
+            .mkdir(Path::new("data/folder"), 0o755)
+            .await
+            .unwrap();
+        assert!(data.join("folder").is_dir());
+        assert!(
+            std::fs::read_dir(dir.path().join("staging"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "staging files leave with their handles"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_only_mount_leaves_the_drive_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("hello.txt"), b"Hello").unwrap();
+        let words = [
+            "--no-db".to_owned(),
+            "--mount".to_owned(),
+            format!("/data={}", data.display()),
+        ];
+        let filesystem =
+            filesystem_over(&source_with(&words), &dir.path().join("staging"), true).await;
+
+        let attr = filesystem
+            .getattr(Path::new("data/hello.txt"))
+            .await
+            .unwrap();
+        assert_eq!((attr.size, attr.perm), (5, 0o444));
+        assert!(matches!(
+            filesystem
+                .create(Path::new("data/new.txt"), OpenFlags::write_only(), 0o644)
+                .await,
+            Err(FsError::ReadOnly)
+        ));
+        assert!(matches!(
+            filesystem.mkdir(Path::new("data/folder"), 0o755).await,
+            Err(FsError::ReadOnly)
+        ));
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn without_any_drive_a_mount_offers_the_demo_drive() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let words = ["--no-db".to_owned()];
+        let filesystem = filesystem_over(&source_with(&words), dir.path(), false).await;
+        let listed: Vec<String> = filesystem
+            .readdir(Path::new(""))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(listed, ["demo"]);
+    }
+    /// Records when the work it sits in is dropped.
+    struct Session(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_signal_ends_the_mount_and_the_session_is_gone_by_then() {
+        use std::sync::atomic::AtomicBool;
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let session = Session(Arc::clone(&dropped));
+        // A session that never ends on its own, like a mounted filesystem.
+        let waiting = tokio::spawn(async move {
+            let work = async {
+                let _session = session;
+                std::future::pending::<()>().await;
+            };
+            until_signalled(work).await
+        });
+        // The signals have to be listened for before this one is sent.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status();
+        assert!(sent.expect("the kill command").success());
+        let outcome = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the signal ends the wait")
+            .expect("the task joins")
+            .expect("the signals were listened for");
+        assert!(outcome.is_none());
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the session was dropped before the wait returned, which is what unmounts"
+        );
     }
 }
