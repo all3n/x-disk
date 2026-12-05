@@ -500,8 +500,29 @@ pub struct DriverSchemaDescriptor {
     pub config_schema: serde_json::Value,
 }
 
-/// Returns descriptors and JSON Schemas for all built-in driver configurations.
+/// The platform the schema document under `specs/` is written for. The contract must read the
+/// same wherever it is exported -- on the Linux of CI or on a developer's Mac -- so the one
+/// capability that follows the host is fixed to this platform in the document.
+const CONTRACT_PLATFORM: &str = "linux";
+
+/// Whether a local directory ignores the case of file names on the platform x-disk runs on:
+/// Windows and macOS do by default, Linux and the other Unix systems do not.
+const LOCAL_DRIVE_IGNORES_CASE_HERE: bool =
+    cfg!(target_os = "windows") || cfg!(target_os = "macos");
+
+/// Whether a local directory ignores the case of file names on `platform`.
+fn local_drive_ignores_case(platform: &str) -> bool {
+    matches!(platform, "windows" | "macos")
+}
+
+/// Returns descriptors and JSON Schemas for all built-in driver configurations as this host
+/// offers them.
 pub fn builtin_driver_schema_descriptors() -> Vec<DriverSchemaDescriptor> {
+    schema_descriptors(LOCAL_DRIVE_IGNORES_CASE_HERE)
+}
+
+/// The descriptors, with the one capability that follows the host given.
+fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescriptor> {
     vec![
         DriverSchemaDescriptor {
             kind: DriverKind::Memory,
@@ -537,7 +558,7 @@ pub fn builtin_driver_schema_descriptors() -> Vec<DriverSchemaDescriptor> {
                 supports_direct_link: false,
                 supports_write: true,
                 supports_range_read: true,
-                case_insensitive: cfg!(target_os = "windows") || cfg!(target_os = "macos"),
+                case_insensitive: local_drive_ignores_case,
             },
             supports_proxy: false,
             setup_guide: Some(DriverSetupGuide {
@@ -698,12 +719,14 @@ pub fn builtin_driver_schema_descriptors() -> Vec<DriverSchemaDescriptor> {
     ]
 }
 
-/// Exports all driver JSON Schemas as a single SSOT JSON document (`specs/schemas/driver-config.json`).
+/// Exports all driver JSON Schemas as a single SSOT JSON document (`specs/schemas/driver-config.json`),
+/// written for [`CONTRACT_PLATFORM`] so that it does not depend on the machine exporting it.
 pub fn export_driver_schemas_json() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft-07/schema#",
         "version": env!("CARGO_PKG_VERSION"),
-        "drivers": builtin_driver_schema_descriptors(),
+        "platform": CONTRACT_PLATFORM,
+        "drivers": schema_descriptors(local_drive_ignores_case(CONTRACT_PLATFORM)),
     })
 }
 

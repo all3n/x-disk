@@ -40,6 +40,31 @@ mod tests {
     }
 
     #[test]
+    fn the_schema_document_does_not_depend_on_the_host_it_is_exported_on() {
+        let doc = export_driver_schemas_json();
+        assert_eq!(doc["platform"], "linux");
+        let drivers = doc["drivers"].as_array().expect("drivers array");
+        let local = drivers
+            .iter()
+            .find(|entry| entry["kind"] == "local")
+            .expect("the local driver");
+        assert_eq!(
+            local["capabilities"]["case_insensitive"], false,
+            "the contract says what Linux does, not what this machine does"
+        );
+
+        // What the server itself reports is another matter: it speaks for its own host.
+        let listed = builtin_driver_schema_descriptors()
+            .into_iter()
+            .find(|descriptor| descriptor.kind == DriverKind::Local)
+            .expect("the local driver as listed");
+        assert_eq!(
+            listed.capabilities.case_insensitive,
+            cfg!(target_os = "windows") || cfg!(target_os = "macos")
+        );
+    }
+
+    #[test]
     fn exported_driver_schemas_include_all_configs_and_password_formats() {
         let doc = export_driver_schemas_json();
         let drivers = doc["drivers"].as_array().expect("drivers array");

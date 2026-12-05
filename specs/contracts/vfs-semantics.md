@@ -51,7 +51,8 @@
 ## 4. 操作系统文件语义边界拦截
 
 - **macOS Finder 噪音拦截**：任意路径段为 `.DS_Store` 或以 `._` 开头（AppleDouble 扩展属性）的请求，**必须在 `VfsService` 边界直接短路返回 `VfsError::NotFound`**，严禁穿透到底层驱动触发云端 API 请求。
-- **Windows 语义预留**：`DriverCapabilities.case_insensitive` 标明后端大小写敏感性，供上层 SMB3 / FUSE 网关按需做名称解析与锁适配。
+- **Windows 语义预留**：`DriverCapabilities.case_insensitive` 标明后端大小写敏感性，供上层 SMB3 / FUSE 网关按需做名称解析与锁适配。本地目录驱动的这一项随宿主平台而定（Windows 与 macOS 默认忽略大小写，Linux 区分）：驱动实例与 `GET /api/v1/drivers/schemas` 报告的是**当前宿主**的情况。
+- **契约文档与平台无关**：`specs/` 下的导出物必须是代码的纯函数，在哪个平台上导出都一字不差，否则 CI 的漂移检查不可复现。唯一随平台而变的 `case_insensitive`，在导出的 `driver-config.json` 里固定按参考平台书写，由文档顶层的 `platform` 字段标明（当前为 `linux`）。
 
 ## 5. 双路径读路由 (Dual-Path Read Routing)
 

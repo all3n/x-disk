@@ -59,4 +59,4 @@ jobs:
       - name: Check specs/ against the code
         run: |
           cargo run -p x-disk-cli -- spec export --out-dir specs
-          git diff --exit-code --stat -- specs
+          git diff --exit-code -- specs
