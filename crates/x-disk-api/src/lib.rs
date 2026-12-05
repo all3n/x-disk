@@ -26,15 +26,16 @@ use x_disk_core::{
 };
 use x_disk_spec::{
     parse_google_oauth_json, ApiError, AuthLoginRequest, AuthStatusResponse, BaiduDriverConfig,
-    CreateMountRequest, DatabaseKind, DriverCapabilities, DriverConfig, DriverCredentialImport,
-    DriverKind, DriverOAuthFlow, DriverSchemaDescriptor, DriverSchemasResponse, DriverSetupGuide,
-    EntryKind, EntryMeta, ExchangeBaiduOAuthCodeRequest, ExchangeBaiduOAuthCodeResponse,
-    ExchangeGoogleOAuthCodeRequest, ExchangeGoogleOAuthCodeResponse, GDriveDriverConfig,
-    HealthResponse, ListEntriesQuery, ListEntriesResponse, LocalDriverConfig, MemoryDriverConfig,
-    MetricsSnapshot, MountConfigSnapshot, MountInfo, ParseCredentialFileRequest,
-    ParseCredentialFileResponse, ProxyListResponse, ProxyProfile, ProxyProtocol, ProxySummary,
-    PutProxyRequest, PutSecretRequest, QuarkDriverConfig, S3DriverConfig, SecretListResponse,
-    SecretString, SecretSummary, UnmountQuery, VfsError, VfsResult,
+    BlockCacheStats, CreateMountRequest, DatabaseKind, DriverCapabilities, DriverConfig,
+    DriverCredentialImport, DriverKind, DriverOAuthFlow, DriverSchemaDescriptor,
+    DriverSchemasResponse, DriverSetupGuide, EntryKind, EntryMeta, ExchangeBaiduOAuthCodeRequest,
+    ExchangeBaiduOAuthCodeResponse, ExchangeGoogleOAuthCodeRequest,
+    ExchangeGoogleOAuthCodeResponse, GDriveDriverConfig, HealthResponse, ListEntriesQuery,
+    ListEntriesResponse, LocalDriverConfig, MemoryDriverConfig, MetricsSnapshot,
+    MountConfigSnapshot, MountInfo, ParseCredentialFileRequest, ParseCredentialFileResponse,
+    ProxyListResponse, ProxyProfile, ProxyProtocol, ProxySummary, PutProxyRequest,
+    PutSecretRequest, QuarkDriverConfig, S3DriverConfig, SecretListResponse, SecretString,
+    SecretSummary, UnmountQuery, VfsError, VfsResult,
 };
 
 /// Shared runtime state injected into control-plane handlers.
@@ -126,7 +127,8 @@ impl ApiState {
         EntryMeta,
         EntryKind,
         ApiError,
-        MetricsSnapshot
+        MetricsSnapshot,
+        BlockCacheStats
     )
     ),
     modifiers(&SecuritySchemes),
@@ -1584,6 +1586,7 @@ fn snapshot_for(vfs: &VfsService) -> MetricsSnapshot {
         timestamp_ms,
         active_mounts: vfs.mounts().len(),
         cache_entry_count: vfs.cache_entry_count(),
+        block_cache: vfs.block_cache_stats(),
     }
 }
 

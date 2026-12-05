@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -17,8 +18,10 @@ use tracing_subscriber::EnvFilter;
 use x_disk_api::{
     api_router, export_openapi_yaml, resolve_config_secrets, resolve_proxy_profile, ApiState,
 };
+use x_disk_cache::{BlockCache, CacheConfig, CachedDriverFactory, DEFAULT_READ_AHEAD};
 use x_disk_core::{
-    derive_master_key, DriverFactory, GatewayAuth, SecretStore, SqlSecretStore, VfsPath, VfsService,
+    derive_master_key, BlockCacheObserver, DriverFactory, GatewayAuth, SecretStore, SqlSecretStore,
+    VfsPath, VfsService,
 };
 use x_disk_drivers::{
     builtin_driver_schema_descriptors, create_local_driver, create_memory_driver,
@@ -124,6 +127,29 @@ struct ServeArgs {
     /// Optional directory containing built React web UI assets (defaults to ./web/dist if present).
     #[arg(long, env = "X_DISK_WEB_DIR", value_name = "DIR")]
     web_dir: Option<PathBuf>,
+
+    /// Directory for the block read-ahead cache in front of the cloud drivers; passing it turns
+    /// the cache on. Local directories and the in-memory demo drive never go through it.
+    #[arg(long, env = "X_DISK_CACHE_DIR", value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
+
+    /// The most the block cache may hold on disk (a number of bytes, or one with KB, MB, GB, TB
+    /// or KiB, MiB, GiB, TiB behind it).
+    #[arg(long, default_value = "1GiB", value_name = "SIZE")]
+    cache_size: String,
+
+    /// Bytes per cached block, in the same form as --cache-size.
+    #[arg(long, default_value = "4MiB", value_name = "SIZE")]
+    cache_block_size: String,
+
+    /// Blocks a sequential read pulls in beyond the one asked for.
+    #[arg(long, default_value_t = DEFAULT_READ_AHEAD, value_name = "N")]
+    cache_read_ahead: u32,
+
+    /// How long what the cache knows about a file may be used before the driver is asked about
+    /// it again (a number of seconds, or one with s, m, h or d behind it).
+    #[arg(long, default_value = "30s", value_name = "DURATION")]
+    cache_ttl: String,
 }
 
 #[derive(Args, Clone)]
@@ -370,7 +396,23 @@ fn init_tracing() {
 
 async fn run_serve(args: ServeArgs) -> Result<(), String> {
     let vfs = Arc::new(VfsService::new());
-    let factory = BuiltinDriverFactory;
+    let factory: Arc<dyn DriverFactory> = Arc::new(BuiltinDriverFactory);
+    // With a cache directory, every cloud driver this process builds gets the cache in front
+    // of it: the mounts restored from the database, and the ones added over the API later.
+    let factory: Arc<dyn DriverFactory> = match args.cache_dir.as_deref() {
+        Some(dir) => {
+            let config = cache_config(&args, dir)?;
+            let cache = BlockCache::open(config).await;
+            vfs.set_block_cache(Arc::clone(&cache) as Arc<dyn BlockCacheObserver>);
+            info!(
+                dir = %dir.display(),
+                enabled = cache.stats().enabled,
+                "block read-ahead cache configured for the cloud drives"
+            );
+            Arc::new(CachedDriverFactory::new(factory, cache))
+        }
+        None => factory,
+    };
 
     let secret_store: Option<Arc<dyn SecretStore>> = if args.no_db {
         warn!("running with --no-db; server secret store and mount persistence are disabled");
@@ -457,7 +499,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     let api_state = ApiState {
         vfs: Arc::clone(&vfs),
         driver_schemas: builtin_driver_schema_descriptors(),
-        driver_factory: Some(Arc::new(factory)),
+        driver_factory: Some(Arc::clone(&factory)),
         secret_store,
         api_token,
     };
@@ -507,6 +549,101 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     axum::serve(listener, app)
         .await
         .map_err(|e| format!("server exited with error: {e}"))
+}
+
+/// The smallest block worth having: below it, a stream costs one index entry per handful of bytes.
+const MIN_BLOCK_SIZE: u64 = 64 * 1024;
+
+/// The block cache's settings as the command line gave them.
+fn cache_config(args: &ServeArgs, dir: &Path) -> Result<CacheConfig, String> {
+    let mut config = CacheConfig::new(dir);
+    config.capacity_bytes = parse_size(&args.cache_size)?;
+    config.block_size = parse_size(&args.cache_block_size)?;
+    config.read_ahead = args.cache_read_ahead;
+    config.identity_ttl = parse_duration(&args.cache_ttl)?;
+    if config.block_size < MIN_BLOCK_SIZE {
+        return Err(format!(
+            "--cache-block-size must be at least {}",
+            format_size(MIN_BLOCK_SIZE)
+        ));
+    }
+    if config.block_size > config.capacity_bytes {
+        return Err(format!(
+            "--cache-size must hold at least one block ({}); it is {}",
+            format_size(config.block_size),
+            format_size(config.capacity_bytes)
+        ));
+    }
+    Ok(config)
+}
+
+/// A size as given on the command line: a number of bytes, or one with a unit behind it. Units
+/// count by thousands (`KB`, `MB`, `GB`, `TB`) or by 1024s (`KiB`, `MiB`, `GiB`, `TiB`).
+fn parse_size(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    let (number, unit) = text.split_at(digits);
+    let amount = number.parse::<u64>().map_err(|_| {
+        format!("'{text}' is not a size: expected a number of bytes, optionally with a unit")
+    })?;
+    let unit = unit.trim().to_ascii_lowercase();
+    let (base, power) = match unit.as_str() {
+        "" | "b" => (1u64, 0u32),
+        "kb" => (1000, 1),
+        "mb" => (1000, 2),
+        "gb" => (1000, 3),
+        "tb" => (1000, 4),
+        "kib" => (1024, 1),
+        "mib" => (1024, 2),
+        "gib" => (1024, 3),
+        "tib" => (1024, 4),
+        _ => return Err(format!("'{text}' is not a size: unknown unit '{unit}'")),
+    };
+    let scale = base
+        .checked_pow(power)
+        .ok_or_else(|| format!("'{text}' is too large"))?;
+    amount
+        .checked_mul(scale)
+        .ok_or_else(|| format!("'{text}' is too large"))
+}
+
+/// A duration as given on the command line: a number of seconds, or one with `s`, `m`, `h` or
+/// `d` behind it.
+fn parse_duration(text: &str) -> Result<Duration, String> {
+    let text = text.trim();
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    let (number, unit) = text.split_at(digits);
+    let amount = number
+        .parse::<u64>()
+        .map_err(|_| format!("'{text}' is not a duration: expected a number of seconds"))?;
+    let unit = unit.trim().to_ascii_lowercase();
+    let seconds = match unit.as_str() {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return Err(format!("'{text}' is not a duration: unknown unit '{unit}'")),
+    };
+    amount
+        .checked_mul(seconds)
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("'{text}' is too long"))
+}
+
+/// A number of bytes as a round binary unit when it is one (`4MiB`), or in bytes otherwise.
+fn format_size(bytes: u64) -> String {
+    const BINARY: [(&str, u64); 4] = [
+        ("TiB", 1 << 40),
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1 << 10),
+    ];
+    for (unit, scale) in BINARY {
+        if bytes >= scale && bytes % scale == 0 {
+            return format!("{}{unit}", bytes / scale);
+        }
+    }
+    format!("{bytes}B")
 }
 
 /// Gzip framing costs roughly 26 bytes, so smaller bodies rarely shrink and often grow; they are
@@ -1222,6 +1359,9 @@ fn run_mount(target: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use axum::body::Bytes;
+    use x_disk_core::conformance::{
+        run_conformance_suite, run_copy_move_conformance, run_streaming_conformance,
+    };
 
     const LARGE: &[u8] = &[b' '; 4096];
 
@@ -1340,5 +1480,111 @@ mod tests {
             Bytes::from_static(b"<D:multistatus/>"),
         );
         assert!(!webdav_predicate().should_compress(&tiny_listing));
+    }
+
+    fn serve_with(extra: &[&str]) -> ServeArgs {
+        let mut words = vec!["x-disk", "serve"];
+        words.extend_from_slice(extra);
+        match Cli::try_parse_from(words)
+            .expect("the command line parses")
+            .command
+        {
+            Commands::Serve(args) => args,
+            _ => panic!("serve was asked for"),
+        }
+    }
+
+    #[test]
+    fn cache_settings_default_to_what_the_contract_says() {
+        let args = serve_with(&[]);
+        assert!(
+            args.cache_dir.is_none(),
+            "the cache stays off until a directory is given"
+        );
+        let config = cache_config(&args, Path::new("/tmp/x-disk-cache")).unwrap();
+        assert_eq!(config.capacity_bytes, 1024 * 1024 * 1024);
+        assert_eq!(config.block_size, 4 * 1024 * 1024);
+        assert_eq!(config.read_ahead, 3);
+        assert_eq!(config.identity_ttl, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn cache_settings_take_units() {
+        let args = serve_with(&[
+            "--cache-dir",
+            "/var/cache/x-disk",
+            "--cache-size",
+            "512MB",
+            "--cache-block-size",
+            "1 MiB",
+            "--cache-read-ahead",
+            "7",
+            "--cache-ttl",
+            "5m",
+        ]);
+        assert_eq!(args.cache_dir, Some(PathBuf::from("/var/cache/x-disk")));
+        let config = cache_config(&args, args.cache_dir.as_deref().unwrap()).unwrap();
+        assert_eq!(config.capacity_bytes, 512_000_000);
+        assert_eq!(config.block_size, 1024 * 1024);
+        assert_eq!(config.read_ahead, 7);
+        assert_eq!(config.identity_ttl, Duration::from_secs(5 * 60));
+    }
+
+    #[test]
+    fn sizes_and_durations_that_make_no_sense_are_refused() {
+        assert_eq!(parse_size("4096").unwrap(), 4096);
+        assert_eq!(parse_size("2 GiB").unwrap(), 2 << 30);
+        assert_eq!(parse_size("1kb").unwrap(), 1000);
+        for nonsense in ["", "abc", "-5", "1.5GiB", "1XB", "18446744073709551616TiB"] {
+            assert!(parse_size(nonsense).is_err(), "{nonsense:?} is not a size");
+        }
+        assert_eq!(parse_duration("45").unwrap(), Duration::from_secs(45));
+        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
+        for nonsense in ["", "s", "5x", "1h30m", "18446744073709551616d"] {
+            assert!(
+                parse_duration(nonsense).is_err(),
+                "{nonsense:?} is not a duration"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_settings_that_cannot_work_stop_the_server_with_the_reason() {
+        let args = serve_with(&["--cache-block-size", "1024"]);
+        let err = cache_config(&args, Path::new("/tmp/x")).unwrap_err();
+        assert!(
+            err.contains("--cache-block-size") && err.contains("64KiB"),
+            "{err}"
+        );
+
+        let args = serve_with(&["--cache-size", "1MiB"]);
+        let err = cache_config(&args, Path::new("/tmp/x")).unwrap_err();
+        assert!(
+            err.contains("--cache-size") && err.contains("4MiB"),
+            "{err}"
+        );
+
+        let args = serve_with(&["--cache-ttl", "soon"]);
+        let err = cache_config(&args, Path::new("/tmp/x")).unwrap_err();
+        assert!(err.contains("'soon'"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_drive_in_front_of_the_cache_passes_the_conformance_suites() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let mut config = CacheConfig::new(root.path().join("cache"));
+        config.block_size = 64 * 1024;
+        let cache = BlockCache::open(config).await;
+        // A local drive by hand: the daemon leaves local drives uncached, but any driver may
+        // be put in front of the cache, and the real driver must still keep to the contract.
+        let driver = cache.wrap(create_local_driver("under-cache", &data, false).unwrap());
+        run_conformance_suite(driver.as_ref()).await;
+        run_streaming_conformance(driver.as_ref()).await;
+        run_copy_move_conformance(driver.as_ref()).await;
+        let stats = cache.stats();
+        assert_eq!(stats.errors, 0);
+        assert!(stats.hits > 0);
     }
 }

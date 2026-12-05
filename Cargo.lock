@@ -3283,6 +3283,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "x-disk-cache"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "crc32fast",
+ "futures",
+ "moka",
+ "redb",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "x-disk-core",
+ "x-disk-spec",
+]
+
+[[package]]
 name = "x-disk-cli"
 version = "0.1.0"
 dependencies = [
@@ -3292,11 +3310,13 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tower-http",
  "tracing",
  "tracing-subscriber",
  "x-disk-api",
+ "x-disk-cache",
  "x-disk-core",
  "x-disk-drivers",
  "x-disk-proto-webdav",

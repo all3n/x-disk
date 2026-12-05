@@ -56,7 +56,7 @@
 ## 5. 双路径读路由 (Dual-Path Read Routing)
 
 - 当协议入口允许直链（如 WebDAV 客户端 / Web 控制台下载）且驱动 `direct_link(path)` 返回签名 URL 时，`VfsService::resolve_read_route` 返回 `ReadRoute::DirectUrl`（HTTP 层可响应 `302 Found`）。
-- 当需要注入私有头（Referer / Cookie / User-Agent）、走本地分块缓存，或位于 FUSE / SMB3 随机读路径时，强制返回 `ReadRoute::ProxyStream`，经 `read_range` 通道服务。
+- 当需要注入私有头（Referer / Cookie / User-Agent）、走本地分块缓存，或位于 FUSE / SMB3 随机读路径时，强制返回 `ReadRoute::ProxyStream`，经 `read_range` 通道服务。启用了分块预读缓存（第 10 节）时，`ProxyStream` 的读取先经过缓存再到驱动；`DirectUrl` 的读取由客户端直连云端，不经过缓存。
 
 ## 6. `vfs-conformance` 合规校验清单
 
@@ -124,3 +124,18 @@
 - **比对方式**：Token 与会话 Cookie 的比较必须使用不因长度差异而短路的常数时间实现。
 - **不受影响**：驱动直链（`302` 到预签名 URL）由后端存储自行鉴权；CORS 预检请求不要求凭据。
 - **合规要求**：新增控制面接口默认受保护；只有 OpenAPI 契约中以 `security(())` 显式标注的接口才是公开接口，且必须有测试覆盖该约束。
+
+## 10. 分块预读缓存 (Block Read-Ahead Cache)
+
+分块预读缓存（`x-disk-cache`）是包装任意 `StorageDriver` 的装饰器，由守护进程在装配时插入到 `VfsService` 与云盘驱动之间（`VfsService → ReadAheadCache → 驱动`）。协议层与驱动层都不感知它的存在；装饰器对外仍是一个 `StorageDriver`。
+
+- **启用方式**：默认关闭。守护进程以 `--cache-dir <DIR>` 启用，可选 `--cache-size`（默认 1 GiB）、`--cache-block-size`（默认 4 MiB）、`--cache-read-ahead`（默认 3 个块）、`--cache-ttl`（默认 30 s）。本地目录与内存驱动不经过缓存。
+- **分块**：文件按固定大小 `B` 切块，块 `i` 覆盖字节 `[i·B, min((i+1)·B, size))`。
+- **读请求**：`read_range(path, range)` 的错误语义（`NotFound`、`IsADirectory`、`InvalidRange`、EOF 截断、空文件）与被包装驱动完全一致：对目录、缺失路径与越界的读取，装饰器不自行应答，而是把原请求原样转交被包装驱动。命中的块由缓存给出，未命中的块向驱动读取后写入缓存。
+- **预读**：一次未命中的块若紧接该文件上一次访问的块，或是该文件的首次访问，视为顺序读：向驱动**一次**读取 `1 + read_ahead` 个块并逐块写入缓存；其余情况只读取所需的块。对同一块的并发未命中合并为一次驱动读取。
+- **内存**：单次读取在内存中持有的数据不超过一个预读窗口（`(1 + read_ahead)·B`），与文件大小无关。
+- **标识与失效**：缓存块以（驱动 id、路径、文件标识、块号）为键，文件标识由 `size`、`modified_at_ms` 与 `etag` 组成，键不随进程重启变化，因此上一轮存下的块在重启后仍可命中。经网关发生的 `write` / `write_stream` / `copy` / `rename` / `delete` 无论成败，都立即丢弃受影响路径的文件状态与块（路径是目录时，连同其全部已缓存后代）；一次读取进行途中路径被改动，该次读回的块不入库，已入库的随即删除。由此，即使新内容的标识（大小、修改时间、ETag）恰好与被替换的完全相同，旧块也不会被当成新内容给出。其他客户端直接改云端（带外修改）的可见性是有界的：每个文件至多每 `cache-ttl` 向驱动重新 `stat` 一次，标识一变即丢弃旧块；`invalidate_cache()` 立即丢弃全部文件状态。
+- **磁盘 LRU**：块内容存放在缓存目录下的分片目录里，`redb` 索引记录每块的大小、最近访问时间与内容的 CRC-32；占用超过 `cache-size` 时淘汰最久未使用的块，不论它属于哪个文件。新块先写临时文件，换名与提交索引在同一步完成；读回时校验长度与 CRC，不符即丢弃并按未命中处理。启动时清扫没有索引的孤儿文件并重新核算占用。
+- **旁路与降级**：`direct_link` 原样透传。缓存自身的任何故障（目录不可写、索引损坏、文件读写失败）只记录日志并退回驱动读取，绝不让一个读请求因缓存而失败；缓存目录在启动时打不开时同样只记错误，并以直通方式运行；连续失败达到阈值后缓存停止参与读取，直到进程重启。
+- **可观测性**：随 `GET /api/v1/metrics/stream` 的 `block_cache` 字段发布——`enabled`、`hits`（无需另发驱动读取即可给出的块，含同一次预读窗口直接满足的块）、`misses`（触发驱动读取的块）、`bytes_served`、`bytes_read_from_driver`、`bytes_read_ahead`、`evicted_blocks`、`stored_blocks`、`stored_bytes`、`capacity_bytes`、`block_size`、`read_ahead_blocks`、`errors`；未启用时该字段缺省。
+- **合规**：装饰器必须让被包装的驱动原样通过第 6 节的全部合规套件；预读窗口、失效与容量淘汰另有单元测试。

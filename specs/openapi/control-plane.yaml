@@ -777,6 +777,89 @@ components:
           - string
           - 'null'
           description: 代理拉取固定 User-Agent（默认 pan.baidu.com）
+    BlockCacheStats:
+      type: object
+      description: |-
+        How the block read-ahead cache in front of the drivers is doing (`vfs-semantics.md`,
+        section 10).
+      required:
+      - enabled
+      - hits
+      - misses
+      - bytes_served
+      - bytes_read_from_driver
+      - bytes_read_ahead
+      - evicted_blocks
+      - stored_blocks
+      - stored_bytes
+      - capacity_bytes
+      - block_size
+      - read_ahead_blocks
+      - errors
+      properties:
+        block_size:
+          type: integer
+          format: int64
+          description: Bytes per block.
+          minimum: 0
+        bytes_read_ahead:
+          type: integer
+          format: int64
+          description: The part of those read ahead of the block that was asked for.
+          minimum: 0
+        bytes_read_from_driver:
+          type: integer
+          format: int64
+          description: Bytes read from the drivers for cached files.
+          minimum: 0
+        bytes_served:
+          type: integer
+          format: int64
+          description: Bytes handed to readers.
+          minimum: 0
+        capacity_bytes:
+          type: integer
+          format: int64
+          description: The most the store may hold, in bytes.
+          minimum: 0
+        enabled:
+          type: boolean
+          description: Whether reads are going through the cache at all.
+        errors:
+          type: integer
+          format: int64
+          description: Times the cache failed and left the reading to the driver.
+          minimum: 0
+        evicted_blocks:
+          type: integer
+          format: int64
+          description: Blocks the store dropped to stay within `capacity_bytes`.
+          minimum: 0
+        hits:
+          type: integer
+          format: int64
+          description: Blocks handed out without a driver read of their own, read-ahead included.
+          minimum: 0
+        misses:
+          type: integer
+          format: int64
+          description: Blocks that made the cache read from the driver.
+          minimum: 0
+        read_ahead_blocks:
+          type: integer
+          format: int32
+          description: How many blocks a sequential read pulls in beyond the one asked for.
+          minimum: 0
+        stored_blocks:
+          type: integer
+          format: int64
+          description: Blocks the store holds right now.
+          minimum: 0
+        stored_bytes:
+          type: integer
+          format: int64
+          description: The bytes those blocks take on disk.
+          minimum: 0
     CreateMountRequest:
       type: object
       description: Request payload for `POST /api/v1/mounts` to dynamically mount a storage driver.
@@ -1258,6 +1341,11 @@ components:
         active_mounts:
           type: integer
           minimum: 0
+        block_cache:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/BlockCacheStats'
+            description: Only there while the block read-ahead cache is configured.
         cache_entry_count:
           type: integer
           format: int64

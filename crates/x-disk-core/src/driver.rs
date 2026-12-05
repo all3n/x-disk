@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::{stream::BoxStream, StreamExt};
 use x_disk_spec::{
-    DriverCapabilities, DriverConfig, DriverKind, EntryMeta, ProxyProfile, ReadRange, VfsError,
-    VfsResult,
+    BlockCacheStats, DriverCapabilities, DriverConfig, DriverKind, EntryMeta, ProxyProfile,
+    ReadRange, VfsError, VfsResult,
 };
 
 use crate::path::VfsPath;
@@ -103,4 +103,11 @@ pub trait DriverFactory: Send + Sync {
         let _ = proxy;
         self.build(driver_id, config)
     }
+}
+
+/// Reports how the block read-ahead cache in front of the drivers is doing. The daemon sets it
+/// on the [`VfsService`](crate::VfsService) when it inserts the cache, and the control plane
+/// reads it for the metrics stream.
+pub trait BlockCacheObserver: Send + Sync {
+    fn block_cache_stats(&self) -> BlockCacheStats;
 }

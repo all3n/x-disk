@@ -1,6 +1,7 @@
 import { CopyOutlined, DatabaseOutlined, HddOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { Button, Card, Descriptions, Space, Statistic, Tag, Typography, message } from "antd";
 import type { HealthResponse, MetricsSnapshot, MountInfo } from "../api/types";
+import { BlockCacheCard } from "../components/BlockCacheCard";
 import { MetricsChart, type TelemetryPoint } from "../components/MetricsChart";
 
 interface OverviewPageProps {
@@ -72,6 +73,8 @@ export function OverviewPage({
           </Space>
         </Card>
       </div>
+
+      <BlockCacheCard stats={latestMetric?.block_cache} />
 
       <Card
         title={

@@ -8,11 +8,12 @@ pub mod proxy;
 pub mod vfs;
 
 pub use api::{
-    AuthLoginRequest, AuthStatusResponse, CreateMountRequest, DriverSchemasResponse,
-    ExchangeBaiduOAuthCodeRequest, ExchangeBaiduOAuthCodeResponse, ExchangeGoogleOAuthCodeRequest,
-    ExchangeGoogleOAuthCodeResponse, HealthResponse, ListEntriesQuery, ListEntriesResponse,
-    MetricsSnapshot, MountConfigSnapshot, MountInfo, ParseCredentialFileRequest,
-    ParseCredentialFileResponse, PutSecretRequest, SecretListResponse, SecretSummary, UnmountQuery,
+    AuthLoginRequest, AuthStatusResponse, BlockCacheStats, CreateMountRequest,
+    DriverSchemasResponse, ExchangeBaiduOAuthCodeRequest, ExchangeBaiduOAuthCodeResponse,
+    ExchangeGoogleOAuthCodeRequest, ExchangeGoogleOAuthCodeResponse, HealthResponse,
+    ListEntriesQuery, ListEntriesResponse, MetricsSnapshot, MountConfigSnapshot, MountInfo,
+    ParseCredentialFileRequest, ParseCredentialFileResponse, PutSecretRequest, SecretListResponse,
+    SecretSummary, UnmountQuery,
 };
 pub use driver::{
     build_baidu_oauth_authorize_url, builtin_driver_schema_descriptors, export_driver_schemas_json,

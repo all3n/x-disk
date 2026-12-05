@@ -6,6 +6,7 @@ members = [
     "crates/x-disk-drivers",
     "crates/x-disk-proto-webdav",
     "crates/x-disk-api",
+    "crates/x-disk-cache",
     "crates/x-disk-cli",
 ]
 
@@ -21,6 +22,7 @@ x-disk-core = { path = "crates/x-disk-core" }
 x-disk-drivers = { path = "crates/x-disk-drivers" }
 x-disk-proto-webdav = { path = "crates/x-disk-proto-webdav" }
 x-disk-api = { path = "crates/x-disk-api" }
+x-disk-cache = { path = "crates/x-disk-cache" }
 
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
@@ -47,6 +49,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 redb = "2"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 sha2 = "0.10"
+crc32fast = "1"
 percent-encoding = "2"
 mime_guess = "2"
 md-5 = "0.10"

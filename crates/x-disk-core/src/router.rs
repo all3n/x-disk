@@ -8,12 +8,14 @@ use futures::{stream, StreamExt};
 use moka::future::Cache;
 use tokio::sync::OwnedMutexGuard;
 use tracing::{debug, instrument};
-use x_disk_spec::{EntryKind, EntryMeta, MountInfo, ReadRange, ReadRoute, VfsError, VfsResult};
+use x_disk_spec::{
+    BlockCacheStats, EntryKind, EntryMeta, MountInfo, ReadRange, ReadRoute, VfsError, VfsResult,
+};
 
 #[cfg(test)]
 mod transfer;
 
-use crate::driver::{ByteStream, StorageDriver};
+use crate::driver::{BlockCacheObserver, ByteStream, StorageDriver};
 use crate::path::VfsPath;
 
 const DEFAULT_METADATA_TTL: Duration = Duration::from_secs(5 * 60);
@@ -100,6 +102,8 @@ pub struct VfsService {
     epoch: AtomicU64,
     list_locks: KeyedLocks,
     stat_locks: KeyedLocks,
+    /// Reports the block read-ahead cache in front of the drivers, when one was inserted.
+    block_cache: RwLock<Option<Arc<dyn BlockCacheObserver>>>,
 }
 
 impl Default for VfsService {
@@ -130,6 +134,7 @@ impl VfsService {
             epoch: AtomicU64::new(0),
             list_locks: KeyedLocks::default(),
             stat_locks: KeyedLocks::default(),
+            block_cache: RwLock::new(None),
         }
     }
 
@@ -217,6 +222,23 @@ impl VfsService {
     /// Returns approximate total cached metadata entries across `stat` and `list` caches.
     pub fn cache_entry_count(&self) -> u64 {
         self.stat_cache.entry_count() + self.list_cache.entry_count()
+    }
+
+    /// Lets the block read-ahead cache in front of the drivers report itself through the
+    /// metrics stream.
+    pub fn set_block_cache(&self, observer: Arc<dyn BlockCacheObserver>) {
+        if let Ok(mut slot) = self.block_cache.write() {
+            *slot = Some(observer);
+        }
+    }
+
+    /// The counters of the block read-ahead cache, when one reports to this service.
+    pub fn block_cache_stats(&self) -> Option<BlockCacheStats> {
+        self.block_cache
+            .read()
+            .ok()?
+            .as_ref()
+            .map(|observer| observer.block_cache_stats())
     }
 
     /// Decides whether a read should redirect via a 302 direct URL or stream via `ProxyStream`.
