@@ -29,36 +29,134 @@
 ## 3. 幂等性与读写边界
 
 - **`stat("/")`**：任何合规驱动必须支持对自身根路径 `/` 返回 `EntryKind::Directory` 元数据。
-- **`mkdir(path)`**：父目录必须存在（否则返回 `NotFound` 或 `NotADirectory`）；目标若已存在（无论文件或目录），必须返回 `VfsError::AlreadyExists`。
-- **`write(path, data)`**：默认覆盖写入文件并创建/更新元数据；若目标路径是已存在目录，返回 `IsADirectory`；若父目录不存在，返回 `NotFound`。
+- **目录的识别**：目录必须可由 `stat` 识别为 `EntryKind::Directory`。对象存储（S3 / R2 等）中仅由对象前缀隐含、没有 `dir/` 标记对象的目录同样是合法目录：前缀下存在对象即视为目录存在。
+- **`mkdir(path)`**：父目录必须存在且是目录——父目录缺失返回 `NotFound`，父路径是文件返回 `NotADirectory`；目标若已存在（无论文件或目录），必须返回 `VfsError::AlreadyExists`；`mkdir("/")` 返回 `AlreadyExists`。底层接口无法区分“父目录缺失”与“父路径是文件”时（如百度 xpan 对二者均返回 `errno -9`），驱动必须在创建前解析父目录并给出正确的错误码。
+- **`write(path, data)`**：默认覆盖写入文件并创建/更新元数据；覆盖必须**整体替换**内容，较短的新内容不得残留旧数据的尾部；返回的 `EntryMeta` 必须与随后 `stat` 的结果一致。若目标路径是已存在目录，返回 `IsADirectory`（含根目录 `/`）；父目录缺失返回 `NotFound`，父路径是文件返回 `NotADirectory`。
 - **`read_range(path, range)`**：
   - `range.offset == 0 && range.length == None` 表示读取全文（空文件返回空 `Bytes`）。
   - 若 `range.offset > file_size`（或非空读时 `range.offset >= file_size` 且 `file_size > 0`），返回 `VfsError::InvalidRange`。
-  - 若 `range.offset + len > file_size`，返回截断至 `file_size` 的有效字节切片。
-- **`delete(path)`**：删除已存在的文件或空/递归目录；删除不存在的路径返回 `VfsError::NotFound`；禁止删除根目录 `/`。
+  - 若 `range.offset + len > file_size`，返回截断至 `file_size` 的有效字节切片；`range.offset == file_size && range.length == None` 返回空 `Bytes`。
+  - 对空文件，`range.offset == 0` 的读取返回空 `Bytes`，`range.offset > 0` 返回 `InvalidRange`。
+  - 对目录读取返回 `IsADirectory`，对不存在的路径返回 `NotFound`。
+- **`list(path)`**：返回 `path` 的全部直接子项（不递归，顺序不作约束）；每一项的 `path` 必须是 `path` 的直接子路径、`name` 等于其文件名，`kind` 与 `size` 必须与对该项执行 `stat` 的结果一致（目录恒为 0）。对文件执行 `list` 返回 `NotADirectory`，对不存在的路径返回 `NotFound`。底层服务的列表接口不返回大小时（如 OpenDAL 的 Memory、Google Drive 列表器），驱动必须补齐（逐项 `stat`），不得把文件报告为 0 字节。
+- **`delete(path)`**：删除已存在的文件或空/递归目录（目录删除必须连同全部后代）；删除不存在的路径返回 `VfsError::NotFound`；删除根目录 `/` 返回 `PermissionDenied`。
+- **名称无损往返**：无需转义即可在本地磁盘使用的字符（空格、非 ASCII 字符、`+`、`%`、`&`、`?`、`'`）组成的文件名与目录名，必须在所有驱动的全部操作中保持一致，不得因 URL / 查询参数 / 表单编码而被改写。
+- **缓存失效钩子**：`invalidate_cache()` 被调用后，后续 `stat` / `list` / 读取 / 变更必须反映后端的当前状态，持有内部身份或元数据缓存的驱动不得继续返回已失效的条目（见第 8 节）。
+- **`write_stream(path, body, size_hint)`**：以有序字节块流写入 `path`，语义与 `write` 相同（覆盖写入、错误码），但**不得把整个对象缓冲在内存里**：驱动必须边收边传，内存占用只与分块大小和并发度相关，与对象大小无关。`size_hint` 是调用方声明的总长度（HTTP `Content-Length`），可能缺失。`body` 不借用调用方的任何数据（它是 `'static` 的），驱动可以直接把它交给 HTTP 客户端，而不必自己拉取分片。需要总长度或全量摘要才能发起上传的网盘（百度 `precreate` 的 `block_list`、夸克 `upload/pre` 的 `size`）必须先把流落到本地临时文件再分块上传，同样不得整体驻留内存。流中途失败时不得在 `path` 留下半成品：原有内容保持不变，远端的临时上传（multipart 会话等）必须中止，本地临时文件必须清理。
+- **`copy(from, to)`**：在同一驱动内把**文件** `from` 复制为 `to`，由后端完成（S3 `CopyObject`、Drive `files.copy`、百度 `filemanager copy` 等），数据不得经过网关。`to` 的父目录必须存在且是目录（否则 `NotFound` / `NotADirectory`）；`to` 已存在为目录时返回 `IsADirectory`，已存在为文件时覆盖。返回 `to` 的元数据。驱动不支持时返回 `Unsupported`，由 `VfsService` 改走数据面。目录的递归复制由 `VfsService` 完成，驱动只需处理单个文件。
+- **`rename(from, to)`**：在同一驱动内移动或重命名文件**或目录**，由后端完成；目的地规则与 `copy` 相同，成功后 `from` 不再存在。驱动不支持时返回 `Unsupported`，由 `VfsService` 以“递归复制后删除源”回退。
+- **VFS 的复制 / 移动**：`VfsService::copy` / `rename` 接受文件或目录。源不存在返回 `NotFound`；源等于目的地是空操作；目的地位于源目录内部返回 `InvalidPath`；挂载根目录自身不可复制或移动（`PermissionDenied`）。源与目的地属于同一驱动时优先使用驱动的服务端操作，否则（跨驱动或 `Unsupported`）走数据面回退：递归列出目录、逐个复制文件，读写均以固定大小的分块进行（默认 8 MiB），内存占用与文件大小无关。目的地已存在同名目录时合并其内容；`rename` 在全部复制成功后才删除源。
+- **WebDAV 入口**：`PUT` 必须把请求体以流交给 `write_stream`（不得整包缓冲）；`COPY` / `MOVE` 调用 `VfsService::copy` / `rename`，`Depth: 0` 只复制集合本身，其余按 `infinity` 递归；`GET` 的代理流以分块方式输出，不得整体读入内存。
 
 ## 4. 操作系统文件语义边界拦截
 
 - **macOS Finder 噪音拦截**：任意路径段为 `.DS_Store` 或以 `._` 开头（AppleDouble 扩展属性）的请求，**必须在 `VfsService` 边界直接短路返回 `VfsError::NotFound`**，严禁穿透到底层驱动触发云端 API 请求。
-- **Windows 语义预留**：`DriverCapabilities.case_insensitive` 标明后端大小写敏感性，供上层 SMB3 / FUSE 网关按需做名称解析与锁适配。
+- **Windows 语义预留**：`DriverCapabilities.case_insensitive` 标明后端大小写敏感性，供上层 SMB3 / FUSE 网关按需做名称解析与锁适配。本地目录驱动的这一项随宿主平台而定（Windows 与 macOS 默认忽略大小写，Linux 区分）：驱动实例与 `GET /api/v1/drivers/schemas` 报告的是**当前宿主**的情况。
+- **契约文档与平台无关**：`specs/` 下的导出物必须是代码的纯函数，在哪个平台上导出都一字不差，否则 CI 的漂移检查不可复现。唯一随平台而变的 `case_insensitive`，在导出的 `driver-config.json` 里固定按参考平台书写，由文档顶层的 `platform` 字段标明（当前为 `linux`）。
 
 ## 5. 双路径读路由 (Dual-Path Read Routing)
 
 - 当协议入口允许直链（如 WebDAV 客户端 / Web 控制台下载）且驱动 `direct_link(path)` 返回签名 URL 时，`VfsService::resolve_read_route` 返回 `ReadRoute::DirectUrl`（HTTP 层可响应 `302 Found`）。
-- 当需要注入私有头（Referer / Cookie / User-Agent）、走本地分块缓存，或位于 FUSE / SMB3 随机读路径时，强制返回 `ReadRoute::ProxyStream`，经 `read_range` 通道服务。
+- 当需要注入私有头（Referer / Cookie / User-Agent）、走本地分块缓存，或位于 FUSE / SMB3 随机读路径时，强制返回 `ReadRoute::ProxyStream`，经 `read_range` 通道服务。启用了分块预读缓存（第 10 节）时，`ProxyStream` 的读取先经过缓存再到驱动；`DirectUrl` 的读取由客户端直连云端，不经过缓存。
 
 ## 6. `vfs-conformance` 合规校验清单
 
-所有存储驱动在合入前必须通过 `x_disk_core::conformance::run_conformance_suite`：
-1. 根目录 `stat("/")` 返回目录属性
-2. `mkdir` 创建目录与重复创建返回 `AlreadyExists`
-3. `write` 写入内容、`stat` 校验字节长度与类型
-4. `read_range` 全文读取、子区间读取与越界 `InvalidRange`
-5. `list` 列举目录条目名称与属性一致性
-6. `delete` 删除文件与目录后再次 `stat` 返回 `NotFound`
+所有存储驱动在合入前必须通过 `x_disk_core::conformance::run_conformance_suite`。结构化入口 `verify_conformance` 返回首个失败检查的名称与驱动的实际应答，便于定位。套件需要一个**可写**的驱动实例，只在 `/conformance-*` 路径下写入，并容忍后端已有的其他条目。检查项对应第 3 节的语义：
+
+1. **根目录与拒止操作**：`stat("/")`、`list("/")` 成功；对 `/` 的读取与写入返回 `IsADirectory`，`mkdir` 返回 `AlreadyExists`，`delete` 返回 `PermissionDenied`。
+2. **缺失路径**：对不存在路径的 `stat` / `read_range` / `list` / `delete` 返回 `NotFound`；在缺失的父目录下 `mkdir`、`write` 返回 `NotFound`。
+3. **目录**：`mkdir` 创建目录且元数据正确；重复创建或覆盖已有文件返回 `AlreadyExists`；在文件之下 `mkdir`、`write` 返回 `NotADirectory`；向目录 `write` 返回 `IsADirectory`；支持嵌套创建。
+4. **文件读写**：`write` 返回的元数据与随后的 `stat` 一致；全文读取与区间读取逐字节一致；跨 EOF 的区间读取截断至 EOF；从 EOF 起的开放读取返回空、带长度的读取返回 `InvalidRange`；越过 EOF 返回 `InvalidRange`；覆盖写入整体替换内容；空文件的读写边界；读取目录返回 `IsADirectory`。
+5. **大对象与并发**：跨多个 I/O 分块的对象（256 KiB）在单分块内、跨分块边界与全文读取时逐字节一致，8 个并发区间读取各自正确。
+6. **列表**：目录内容的 `kind` / `size` 精确一致；空目录返回空列表；每一项的路径是目录的直接子路径且与 `stat` 一致；对文件 `list` 返回 `NotADirectory`。
+7. **删除**：删除文件后 `stat` / `read_range` 为 `NotFound` 且列表不再包含；重复删除返回 `NotFound`；删除非空目录后其自身与后代文件的 `stat` 均为 `NotFound`，对其 `list` 为 `NotFound`；套件创建的条目全部清理干净。
+8. **特殊名称**：含空格、非 ASCII 字符与 `+`、`%`、`&`、`?` 的文件名、目录名在 `write` / `mkdir` / `stat` / `read_range` / `list` / `delete` 中无损往返。
+9. **缓存失效**（第 8 节）：`invalidate_cache()` 之后 `stat` 与 `list` 仍与后端一致。
+
+可选的扩展套件（`verify_streaming_conformance`、`verify_copy_move_conformance`）覆盖实现了对应能力的驱动：
+
+10. **流式写入**：以远小于对象的分块流写入跨多个 I/O 分块的对象，内容逐字节一致；流中途出错时 `path` 既没有半成品、原有内容也保持不变。
+11. **服务端复制 / 移动**：复制文件后源与目的地内容逐字节一致；覆盖已存在的目的地；移动文件与目录后源消失、后代随之移动；源缺失 `NotFound`、目的地父目录缺失 `NotFound`、目的地是目录 `IsADirectory`。
+
+内置驱动的接入方式：
+
+| 驱动 | 合规测试 | 后端 |
+| :--- | :--- | :--- |
+| Memory | `crates/x-disk-drivers/tests/conformance.rs` | 进程内 |
+| Local | 同上 | 临时目录 |
+| OpenDAL Memory | 同上 | OpenDAL 内存服务 |
+| S3 / R2 | `s3::conformance::s3_driver_passes_vfs_conformance` | 本地有状态 S3 mock：ListObjectsV2、HEAD、GET Range、PUT、DeleteObject(s)、multipart、CopyObject |
+| Google Drive | `gdrive::tests::gdrive_driver_passes_vfs_conformance` | 本地有状态 Drive API mock：files.list / get、`alt=media`、multipart / media / resumable 上传会话、`files.copy`、`files.update` |
+| 百度网盘 | `baidu::conformance::baidu_driver_passes_vfs_conformance` | 本地有状态 xpan mock：list、filemetas + dlink、precreate / superfile2 / create、filemanager（delete / copy / move） |
+| 夸克网盘 | `quark::conformance::quark_driver_passes_vfs_conformance` | 本地有状态 Web API mock：sort、download、upload pre / PUT / finish、mkdir、delete、rename、copy / move 任务与 task 轮询 |
+
+云盘驱动的 mock 必须是**有状态的**（真实维护文件树：写入可读回、列表反映变更、删除连带后代），并额外覆盖一条带外变更用例——后端被其他客户端修改后调用 `invalidate_cache()`，驱动的 `stat` / `mkdir` 必须反映该变更。实现了扩展套件的驱动（S3、Google Drive、百度网盘、夸克网盘）另外以 mock 的请求记录证明两件事：上传的分片在请求体结束之前就已经到达后端（流式转发而非整体缓冲），以及服务端复制 / 移动期间没有任何一次下载请求（数据不经过网关）。套件自身由 `suite_rejects_a_driver_that_violates_the_contract` 自检：注入已知违规的驱动必须以对应的检查名被拒绝。CI（`.github/workflows/ci.yml`）在每次推送与 Pull Request 上运行 `./manager check`，并校验 `spec export` 不产生差异。
 
 ## 7. 控制面动态挂载与多数据库加密存储
 
 - **动态挂载/卸载与持久化**：控制面支持运行时 `POST /api/v1/mounts` 与 `DELETE /api/v1/mounts?path=...` 动态挂载或卸载驱动实例，并持久化到服务端配置的数据库（支持 **SQLite** 默认本地库、**PostgreSQL** 与 **MySQL**）。挂载表变更后立即清空元数据缓存，且挂载路径冲突必须返回 `VfsError::AlreadyExists`（HTTP `409`）。
 - **服务端统一凭据管理与静态加密**：控制面提供 `/api/v1/secrets`（`GET` / `PUT` / `DELETE`）管理命名凭据，支持在驱动配置中通过 `secret://<key>` 引用服务端凭据；所有敏感凭据与持久化挂载配置在写入 SQLite / PostgreSQL / MySQL 前，必须使用 `XChaCha20Poly1305` 配合独立随机 24 字节 `XNonce` 加密后落盘，严禁明文写入磁盘或在日志/API 响应中回显。
-- **控制面鉴权**：当服务端配置 `--api-token` / `X_DISK_API_TOKEN` 时，凭据管理与动态挂载变更接口必须校验 `Authorization: Bearer <token>`，未授权返回 `401 Unauthorized`。
+- **访问控制**：当服务端配置 `--api-token` / `X_DISK_API_TOKEN` 时，除健康检查与登录状态接口外的全部控制面接口以及 WebDAV 入口都必须校验调用方凭据，详见第 9 节。
+
+## 8. 元数据缓存与刷新语义 (Metadata Caching & Refresh)
+
+`VfsService` 在驱动之上维护 `stat` 与 `list` 两级 TTL 元数据缓存，所有协议入口（控制面 API、WebDAV、后续 FUSE / SMB3）共享同一份缓存：
+
+- **新鲜窗口**：`stat` 与 `list` 共用 5 分钟 TTL（与 rclone 默认 `dir-cache-ttl` 对齐）。窗口内的重复访问（如浏览器前进/后退、WebDAV 客户端重复 `PROPFIND`）不得穿透到云端。
+- **并发合并 (Single-Flight)**：同一虚拟路径上的并发冷请求必须合并为**一次**驱动调用；不同路径之间不得相互阻塞。
+- **父目录列表回填**：对已缓存目录的直接子项执行 `stat` 时，直接复用该列表中的元数据（并继承列表的获取时间），不得额外触发驱动 `stat`。
+- **失效与一致性**：
+  - `write` / `mkdir` / `delete` 以及挂载表变更后，受影响条目（自身、父目录列表；目录删除时还包括其全部后代缓存）必须立即失效。
+  - 任何在失效/变更之前发起、却在之后才返回的驱动请求，其结果**不得**写回缓存（epoch 守卫），避免把过期列表重新缓存。
+- **强制刷新**：`GET /api/v1/fs/list?path=...&refresh=true` 与 `GET /api/v1/fs/stat?...&refresh=true` 必须绕过 VFS 缓存重新向后端校验；`list` 的刷新同时失效该目录整棵子树缓存。即便此刻已有同路径的普通请求在途，强制刷新也必须发起新的驱动调用，不得复用在途结果。
+- **驱动缓存钩子**：强制刷新会调用驱动的 `StorageDriver::invalidate_cache()`（默认空实现），持有内部身份/元数据缓存（如网盘 `FileID ↔ Path` 映射）的驱动必须实现该钩子，保证刷新可以穿透到底层缓存。
+
+## 9. 访问控制语义 (Access Control)
+
+网关只有一个调用方凭据：运行方通过 `--api-token` / `X_DISK_API_TOKEN` 配置的 API Token。未配置时网关处于**开放模式**（所有入口免鉴权，仅供本机或可信网络使用）；配置后，除下列公开接口外，**所有入口都必须先校验凭据**：
+
+- **公开接口**：`GET /api/v1/health`、`GET /api/v1/auth/status`、`POST /api/v1/auth/login`、`POST /api/v1/auth/logout`，以及 WebDAV 的 `OPTIONS`（供客户端在登录前探测能力）。
+- **受保护范围**：其余全部 `/api/v1/*`（含目录列表、`stat`、指标流、挂载 / 代理 / 密钥的只读接口与 OpenAPI 文档）以及 `/dav` 下的全部方法。
+- **可接受的凭据形式**（三选一）：
+  1. `Authorization: Bearer <token>`；
+  2. `Authorization: Basic base64(<任意用户名>:<token>)`——密码即 Token、用户名忽略，用于 Finder / 资源管理器 / rclone 等 WebDAV 客户端；
+  3. 控制台登录后签发的 `HttpOnly` 会话 Cookie `x_disk_session`（值为 Token 的 SHA-256 派生值，不携带 Token 本身）。
+- **未通过校验**：控制面接口返回 `401` 与 `ApiError(code = VFS_AUTH_EXPIRED)`；WebDAV 返回 `401` 并附带 `WWW-Authenticate: Basic realm="x-disk", Bearer realm="x-disk"` 质询。
+- **比对方式**：Token 与会话 Cookie 的比较必须使用不因长度差异而短路的常数时间实现。
+- **不受影响**：驱动直链（`302` 到预签名 URL）由后端存储自行鉴权；CORS 预检请求不要求凭据。
+- **合规要求**：新增控制面接口默认受保护；只有 OpenAPI 契约中以 `security(())` 显式标注的接口才是公开接口，且必须有测试覆盖该约束。
+
+## 10. 分块预读缓存 (Block Read-Ahead Cache)
+
+分块预读缓存（`x-disk-cache`）是包装任意 `StorageDriver` 的装饰器，由守护进程在装配时插入到 `VfsService` 与云盘驱动之间（`VfsService → ReadAheadCache → 驱动`）。协议层与驱动层都不感知它的存在；装饰器对外仍是一个 `StorageDriver`。
+
+- **启用方式**：默认关闭。守护进程以 `--cache-dir <DIR>` 启用，可选 `--cache-size`（默认 1 GiB）、`--cache-block-size`（默认 4 MiB）、`--cache-read-ahead`（默认 3 个块）、`--cache-ttl`（默认 30 s）。本地目录与内存驱动不经过缓存。
+- **分块**：文件按固定大小 `B` 切块，块 `i` 覆盖字节 `[i·B, min((i+1)·B, size))`。
+- **读请求**：`read_range(path, range)` 的错误语义（`NotFound`、`IsADirectory`、`InvalidRange`、EOF 截断、空文件）与被包装驱动完全一致：对目录、缺失路径与越界的读取，装饰器不自行应答，而是把原请求原样转交被包装驱动。命中的块由缓存给出，未命中的块向驱动读取后写入缓存。
+- **预读**：一次未命中的块若紧接该文件上一次访问的块，或是该文件的首次访问，视为顺序读：向驱动**一次**读取 `1 + read_ahead` 个块并逐块写入缓存；其余情况只读取所需的块。对同一块的并发未命中合并为一次驱动读取。
+- **内存**：单次读取在内存中持有的数据不超过一个预读窗口（`(1 + read_ahead)·B`），与文件大小无关。
+- **标识与失效**：缓存块以（驱动 id、路径、文件标识、块号）为键，文件标识由 `size`、`modified_at_ms` 与 `etag` 组成，键不随进程重启变化，因此上一轮存下的块在重启后仍可命中。经网关发生的 `write` / `write_stream` / `copy` / `rename` / `delete` 无论成败，都立即丢弃受影响路径的文件状态与块（路径是目录时，连同其全部已缓存后代）；一次读取进行途中路径被改动，该次读回的块不入库，已入库的随即删除。由此，即使新内容的标识（大小、修改时间、ETag）恰好与被替换的完全相同，旧块也不会被当成新内容给出。其他客户端直接改云端（带外修改）的可见性是有界的：每个文件至多每 `cache-ttl` 向驱动重新 `stat` 一次，标识一变即丢弃旧块；`invalidate_cache()` 立即丢弃全部文件状态。
+- **磁盘 LRU**：块内容存放在缓存目录下的分片目录里，`redb` 索引记录每块的大小、最近访问时间与内容的 CRC-32；占用超过 `cache-size` 时淘汰最久未使用的块，不论它属于哪个文件。新块先写临时文件，换名与提交索引在同一步完成；读回时校验长度与 CRC，不符即丢弃并按未命中处理。启动时清扫没有索引的孤儿文件并重新核算占用。
+- **旁路与降级**：`direct_link` 原样透传。缓存自身的任何故障（目录不可写、索引损坏、文件读写失败）只记录日志并退回驱动读取，绝不让一个读请求因缓存而失败；缓存目录在启动时打不开时同样只记错误，并以直通方式运行；连续失败达到阈值后缓存停止参与读取，直到进程重启。
+- **可观测性**：随 `GET /api/v1/metrics/stream` 的 `block_cache` 字段发布——`enabled`、`hits`（无需另发驱动读取即可给出的块，含同一次预读窗口直接满足的块）、`misses`（触发驱动读取的块）、`bytes_served`、`bytes_read_from_driver`、`bytes_read_ahead`、`evicted_blocks`、`stored_blocks`、`stored_bytes`、`capacity_bytes`、`block_size`、`read_ahead_blocks`、`errors`；未启用时该字段缺省。
+- **合规**：装饰器必须让被包装的驱动原样通过第 6 节的全部合规套件；预读窗口、失效与容量淘汰另有单元测试。
+
+## 11. FUSE 挂载语义 (FUSE Mount)
+
+`x-disk-proto-fuse` 把 `VfsService` 命名空间经 `unifuse`（Linux / macOS 走 rfuse3，Windows 走 WinFsp）挂载为本地目录，是 VFS 之上的薄翻译层：除下列明确列出的本地行为外，每个操作都落到 `VfsService`。`VfsError` 映射为对应 errno——`NotFound → ENOENT`、`AlreadyExists → EEXIST`、`IsADirectory → EISDIR`、`NotADirectory → ENOTDIR`、`PermissionDenied → EACCES`、`Unsupported → ENOTSUP`，其余一律 `EIO`，并把原因写入日志（挂载内的程序只看得到 `EIO`）。
+
+- **读路径**：读取一律经 `VfsService::read_range`（代理流；启用分块预读缓存时先命中缓存），不使用直链。起始于文件末尾或之后的读取返回空，不报错。
+- **写入暂存 (Staged Write)**：对象存储只能整体替换对象，所以文件在句柄上第一次被写时，先把当前内容以固定分块（8 MiB）拉取到本地暂存文件，写请求落在暂存文件上；`flush` / `fsync` / `release` 时把暂存内容以 `write_stream` 整体上传。内存占用与文件大小无关。首次改写已有的大文件必须先完整拉取，耗时与文件大小成正比。暂存文件放在系统临时目录的 `x-disk-fuse/` 下，句柄关闭时删除。
+- **延迟创建**：`create` 不访问云端。新文件以“空的、待上传的句柄”出现，其他进程此时 `getattr` 看到的是暂存长度而不是“不存在”；内容在首次 `flush` 时上传，因此建好没写就被删除的临时文件不会在云端留下对象。`mknod` 没有 `open` 跟随，立即写入空对象，目标已存在时返回 `EEXIST`。尚未上传的文件同样出现在目录列表里。
+- **重命名前先上传**：`rename` 之前先把源路径（目录则含全部后代）尚未上传的内容上传完毕，应用“写完直接 rename、尚未 close”的原子保存因此不会丢数据。
+- **句柄之间**：同一文件的多个句柄看到同一份内容。没有暂存内容的句柄读取时，读到的是最近一次改动的句柄所暂存的内容，而不是云端旧内容；某个句柄首次写入前，先把其他句柄尚未上传的内容上传，再拉取文件，彼此的改动不会互相覆盖。
+- **脱链与跟随**：文件在打开期间被 `unlink`，或被 `rename` 的目标所替换，其句柄成为孤儿——仍可读已暂存的内容，关闭时不上传，被删、被替换的文件不会“复活”。`rename` 之后，打开的句柄跟随新路径。被删除或被改名的文件在句柄关闭前仍应答原来的名字（适配器在 `flush` 时按 `open` 那一刻的路径查询属性），但不出现在目录列表中，句柄关闭后即消失。
+- **截断**：`truncate(n)` 作用于该路径全部已暂存的句柄。没有暂存句柄时：`n = 0` 直接写入空对象；`0 < n < size` 拉取前 `n` 字节后整体上传；`n > size` 拉取全文后以零填充。对 `atime` / `mtime` / `mode` 的修改被接受但不落盘（对象存储没有对应语义），文件或目录不存在时仍返回 `ENOENT`。
+- **目录**：`rmdir` 遵循 POSIX——目标非空返回 `ENOTEMPTY`，不递归删除；`unlink` 目录返回 `EISDIR`，`rmdir` 文件返回 `ENOTDIR`。`rename` 把目录移到已存在的空目录上时先删除后者；目标非空返回 `ENOTEMPTY`。目录里存在尚未上传到云端的文件时，同样视为非空。
+- **不可写的网盘**：驱动不支持写入时，以写方式 `open`（含带截断的只读打开）与 `create` 直接返回 `EACCES`，不会等到内容写完、`flush` 时才失败。
+- **OS 噪音**：`.DS_Store` 与 `._*` 路径（第 4 节）的查找与读取在 FUSE 层直接回答 `ENOENT`；对它们的写入（`create` / `write` / `flush` / `unlink` / `rename`）被接受并丢弃；`readdir` 不列出它们。任何情况下都不触达 `VfsService` 与云端。
+- **只读挂载**：`--read-only` 时文件与目录分别报告 `0444` / `0555`，所有改动请求（写、创建、删除、重命名、截断、建目录）返回 `EROFS`，并以只读方式挂进内核。
+- **属主与可见范围**：条目的 uid / gid 取挂载点目录的属主（即运行命令的用户）。挂载默认只有挂载者可见；`--allow-other` 开放给其他用户后，他们拥有与挂载者相同的访问权（网关不再按用户区分权限）。
+- **环境检测与降级**：挂载前先检查宿主，标准与 rfuse3 实际依赖的一致——Linux 要求 `/dev/fuse` 可访问且 `fusermount3` 在搜索路径中（不论是否 root，挂载与卸载都经由它）；macOS 要求 macFUSE 的 `mount_macfuse` 存在且带 setuid 位、`/dev/macfuse*` 设备存在（缺失时先触发一次内核扩展加载，最多等 5 s 再复查）；Windows 要求 WinFsp DLL。检查不通过时立即返回，说明缺什么、怎么装，并指出 WebDAV 等网关不受影响。
+- **挂载点与超时**：挂载点必须是已存在的空目录。平台自身的失败会立刻上报；平台迟迟没有把文件系统挂到挂载点上（以挂载点的设备号变化为准）超过 45 s 时，同样给出明确提示后退出，而不是无限挂起。挂载建立之后不再有超时，直到被卸载；Ctrl-C 与 SIGTERM 会让 `x-disk mount` 卸载并退出。
+- **已知限制（unifuse 0.3 适配层）**：内核的 `forget` 通知被忽略，已访问路径的 inode 映射在挂载期间不会因此释放；属性缓存有效期 60 s，带外修改的可见性受它与第 8 节的 5 分钟元数据缓存共同约束；不支持符号链接、硬链接与扩展属性（`ENOTSUP`）。

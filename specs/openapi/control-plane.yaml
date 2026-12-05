@@ -30,6 +30,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+      security:
+      - {}
   /api/v1/auth/logout:
     post:
       tags: []
@@ -41,17 +43,21 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthStatusResponse'
+      security:
+      - {}
   /api/v1/auth/status:
     get:
       tags: []
       operationId: get_auth_status
       responses:
         '200':
-          description: Current authentication status via Bearer header or HttpOnly session cookie
+          description: Current authentication status via Bearer header, Basic password or HttpOnly session cookie
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthStatusResponse'
+      security:
+      - {}
   /api/v1/drivers/baidu/exchange-code:
     post:
       tags: []
@@ -145,6 +151,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/drivers/schemas:
     get:
       tags: []
@@ -156,6 +168,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DriverSchemasResponse'
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/fs/list:
     get:
       tags: []
@@ -169,15 +187,29 @@ paths:
           type:
           - string
           - 'null'
+      - name: refresh
+        in: query
+        description: When `true`, bypasses the VFS metadata cache and revalidates against the storage backend.
+        required: false
+        schema:
+          type:
+          - boolean
+          - 'null'
       responses:
         '200':
-          description: Directory listing at virtual path
+          description: Directory listing at virtual path (served from the VFS metadata cache unless `refresh=true`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ListEntriesResponse'
         '400':
           description: Invalid virtual path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid credentials
           content:
             application/json:
               schema:
@@ -201,15 +233,29 @@ paths:
           type:
           - string
           - 'null'
+      - name: refresh
+        in: query
+        description: When `true`, bypasses the VFS metadata cache and revalidates against the storage backend.
+        required: false
+        schema:
+          type:
+          - boolean
+          - 'null'
       responses:
         '200':
-          description: Metadata for virtual path
+          description: Metadata for virtual path (served from the VFS metadata cache unless `refresh=true`)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/EntryMeta'
         '400':
           description: Invalid virtual path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid credentials
           content:
             application/json:
               schema:
@@ -231,6 +277,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HealthResponse'
+      security:
+      - {}
   /api/v1/metrics/stream:
     get:
       tags: []
@@ -242,6 +290,12 @@ paths:
             text/event-stream:
               schema:
                 $ref: '#/components/schemas/MetricsSnapshot'
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/mounts:
     get:
       tags: []
@@ -255,6 +309,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/MountInfo'
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
     put:
       tags: []
       operationId: update_mount
@@ -421,6 +481,12 @@ paths:
       responses:
         '200':
           description: OpenAPI 3.1 JSON contract
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/proxies:
     get:
       tags: []
@@ -711,6 +777,89 @@ components:
           - string
           - 'null'
           description: 代理拉取固定 User-Agent（默认 pan.baidu.com）
+    BlockCacheStats:
+      type: object
+      description: |-
+        How the block read-ahead cache in front of the drivers is doing (`vfs-semantics.md`,
+        section 10).
+      required:
+      - enabled
+      - hits
+      - misses
+      - bytes_served
+      - bytes_read_from_driver
+      - bytes_read_ahead
+      - evicted_blocks
+      - stored_blocks
+      - stored_bytes
+      - capacity_bytes
+      - block_size
+      - read_ahead_blocks
+      - errors
+      properties:
+        block_size:
+          type: integer
+          format: int64
+          description: Bytes per block.
+          minimum: 0
+        bytes_read_ahead:
+          type: integer
+          format: int64
+          description: The part of those read ahead of the block that was asked for.
+          minimum: 0
+        bytes_read_from_driver:
+          type: integer
+          format: int64
+          description: Bytes read from the drivers for cached files.
+          minimum: 0
+        bytes_served:
+          type: integer
+          format: int64
+          description: Bytes handed to readers.
+          minimum: 0
+        capacity_bytes:
+          type: integer
+          format: int64
+          description: The most the store may hold, in bytes.
+          minimum: 0
+        enabled:
+          type: boolean
+          description: Whether reads are going through the cache at all.
+        errors:
+          type: integer
+          format: int64
+          description: Times the cache failed and left the reading to the driver.
+          minimum: 0
+        evicted_blocks:
+          type: integer
+          format: int64
+          description: Blocks the store dropped to stay within `capacity_bytes`.
+          minimum: 0
+        hits:
+          type: integer
+          format: int64
+          description: Blocks handed out without a driver read of their own, read-ahead included.
+          minimum: 0
+        misses:
+          type: integer
+          format: int64
+          description: Blocks that made the cache read from the driver.
+          minimum: 0
+        read_ahead_blocks:
+          type: integer
+          format: int32
+          description: How many blocks a sequential read pulls in beyond the one asked for.
+          minimum: 0
+        stored_blocks:
+          type: integer
+          format: int64
+          description: Blocks the store holds right now.
+          minimum: 0
+        stored_bytes:
+          type: integer
+          format: int64
+          description: The bytes those blocks take on disk.
+          minimum: 0
     CreateMountRequest:
       type: object
       description: Request payload for `POST /api/v1/mounts` to dynamically mount a storage driver.
@@ -1192,6 +1341,11 @@ components:
         active_mounts:
           type: integer
           minimum: 0
+        block_cache:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/BlockCacheStats'
+            description: Only there while the block read-ahead cache is configured.
         cache_entry_count:
           type: integer
           format: int64
@@ -1506,3 +1660,18 @@ components:
         updated_at_ms:
           type: integer
           format: int64
+  securitySchemes:
+    basic_auth:
+      type: http
+      scheme: basic
+    bearer_auth:
+      type: http
+      scheme: bearer
+    cookie_auth:
+      type: apiKey
+      in: cookie
+      name: x_disk_session
+security:
+- bearer_auth: []
+- basic_auth: []
+- cookie_auth: []

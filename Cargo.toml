@@ -6,6 +6,8 @@ members = [
     "crates/x-disk-drivers",
     "crates/x-disk-proto-webdav",
     "crates/x-disk-api",
+    "crates/x-disk-cache",
+    "crates/x-disk-proto-fuse",
     "crates/x-disk-cli",
 ]
 
@@ -21,13 +23,16 @@ x-disk-core = { path = "crates/x-disk-core" }
 x-disk-drivers = { path = "crates/x-disk-drivers" }
 x-disk-proto-webdav = { path = "crates/x-disk-proto-webdav" }
 x-disk-api = { path = "crates/x-disk-api" }
+x-disk-cache = { path = "crates/x-disk-cache" }
+x-disk-proto-fuse = { path = "crates/x-disk-proto-fuse" }
 
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace", "cors"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"] }
 http = "1"
 http-body-util = "0.1"
+base64 = "0.22"
 utoipa = { version = "5", features = ["axum_extras", "yaml"] }
 schemars = "0.8"
 serde = { version = "1", features = ["derive"] }
@@ -42,11 +47,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tempfile = "3"
 opendal = { version = "0.53", features = ["services-memory"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "stream"] }
 redb = "2"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 sha2 = "0.10"
+crc32fast = "1"
 percent-encoding = "2"
+unifuse = "0.3"
 mime_guess = "2"
 md-5 = "0.10"
 hex = "0.4"

@@ -183,10 +183,33 @@ export interface SecretListResponse {
   secrets: SecretSummary[];
 }
 
+/** How the block read-ahead cache in front of the cloud drives is doing. */
+export interface BlockCacheStats {
+  enabled: boolean;
+  /** Blocks handed out without a driver read of their own, read-ahead included. */
+  hits: number;
+  /** Blocks that made the cache read from the driver. */
+  misses: number;
+  bytes_served: number;
+  bytes_read_from_driver: number;
+  /** The part of those read ahead of the block that was asked for. */
+  bytes_read_ahead: number;
+  evicted_blocks: number;
+  stored_blocks: number;
+  stored_bytes: number;
+  capacity_bytes: number;
+  block_size: number;
+  read_ahead_blocks: number;
+  /** Times the cache failed and left the reading to the driver. */
+  errors: number;
+}
+
 export interface MetricsSnapshot {
   timestamp_ms: number;
   active_mounts: number;
   cache_entry_count: number;
+  /** Only there while the server runs with a cache directory. */
+  block_cache?: BlockCacheStats;
 }
 
 export interface ApiError {

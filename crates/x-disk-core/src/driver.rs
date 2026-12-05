@@ -1,12 +1,18 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use futures::{stream::BoxStream, StreamExt};
 use x_disk_spec::{
-    DriverCapabilities, DriverConfig, DriverKind, EntryMeta, ProxyProfile, ReadRange, VfsResult,
+    BlockCacheStats, DriverCapabilities, DriverConfig, DriverKind, EntryMeta, ProxyProfile,
+    ReadRange, VfsError, VfsResult,
 };
 
 use crate::path::VfsPath;
+
+/// Ordered byte chunks of an upload, each `Err` aborting it. The stream owns everything it
+/// reads, so drivers can hand it straight to their HTTP client.
+pub type ByteStream = BoxStream<'static, VfsResult<Bytes>>;
 
 /// Unified asynchronous storage backend contract implemented by OpenDAL wrappers,
 /// native Rust cloud drivers, and WASM Component host adapters.
@@ -38,11 +44,47 @@ pub trait StorageDriver: Send + Sync {
     /// Writes (creates or overwrites) a regular file at `path`.
     async fn write(&self, path: &VfsPath, data: Bytes) -> VfsResult<EntryMeta>;
 
+    /// Streams `body` into (creates or overwrites) the file at `path`, with the semantics of
+    /// [`write`](Self::write) but without holding the whole object in memory. `size_hint` is
+    /// the total length the caller announced, when it knows it. Implementations that cannot
+    /// stream keep the default, which buffers the chunks first.
+    async fn write_stream(
+        &self,
+        path: &VfsPath,
+        mut body: ByteStream,
+        size_hint: Option<u64>,
+    ) -> VfsResult<EntryMeta> {
+        let _ = size_hint;
+        let mut data = BytesMut::new();
+        while let Some(chunk) = body.next().await {
+            data.extend_from_slice(&chunk?);
+        }
+        self.write(path, data.freeze()).await
+    }
+
+    /// Copies the file `from` to `to` inside the backend, so the bytes never pass through this
+    /// process (`vfs-semantics.md`, section 3). Fails with [`VfsError::Unsupported`] when the
+    /// backend cannot, which lets the caller copy through the gateway instead.
+    async fn copy(&self, _from: &VfsPath, _to: &VfsPath) -> VfsResult<EntryMeta> {
+        Err(VfsError::Unsupported("server-side copy".to_string()))
+    }
+
+    /// Moves or renames the file or directory `from` to `to` inside the backend, so the bytes
+    /// never pass through this process. Fails with [`VfsError::Unsupported`] when the backend
+    /// cannot.
+    async fn rename(&self, _from: &VfsPath, _to: &VfsPath) -> VfsResult<EntryMeta> {
+        Err(VfsError::Unsupported("server-side rename".to_string()))
+    }
+
     /// Creates a new directory at `path` (fails with `AlreadyExists` if present).
     async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta>;
 
     /// Deletes a file or directory at `path`.
     async fn delete(&self, path: &VfsPath) -> VfsResult<()>;
+
+    /// Drops any internal metadata / identity caches so subsequent operations revalidate against
+    /// the backend. Invoked by the VFS forced-refresh path; stateless drivers may keep the default.
+    async fn invalidate_cache(&self) {}
 }
 
 /// Abstract factory invoked by the control plane (`x-disk-api`) to instantiate
@@ -61,4 +103,11 @@ pub trait DriverFactory: Send + Sync {
         let _ = proxy;
         self.build(driver_id, config)
     }
+}
+
+/// Reports how the block read-ahead cache in front of the drivers is doing. The daemon sets it
+/// on the [`VfsService`](crate::VfsService) when it inserts the cache, and the control plane
+/// reads it for the metrics stream.
+pub trait BlockCacheObserver: Send + Sync {
+    fn block_cache_stats(&self) -> BlockCacheStats;
 }

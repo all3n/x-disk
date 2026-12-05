@@ -222,14 +222,37 @@ export function deleteProxy(id: string): Promise<void> {
   });
 }
 
-export function listFs(path: string): Promise<ListEntriesResponse> {
-  const params = new URLSearchParams({ path });
-  return apiFetch<ListEntriesResponse>(`/api/v1/fs/list?${params.toString()}`);
+export interface FsReadOptions {
+  /** Bypass the server-side VFS metadata cache and revalidate against the backend. */
+  refresh?: boolean;
 }
 
-export function statFs(path: string): Promise<EntryMeta> {
+export function listFs(
+  path: string,
+  options?: FsReadOptions
+): Promise<ListEntriesResponse> {
   const params = new URLSearchParams({ path });
-  return apiFetch<EntryMeta>(`/api/v1/fs/stat?${params.toString()}`);
+  if (options?.refresh) {
+    params.set("refresh", "true");
+  }
+  return apiFetch<ListEntriesResponse>(
+    `/api/v1/fs/list?${params.toString()}`,
+    // Never let the browser HTTP cache serve a stale listing.
+    { cache: "no-store" }
+  );
+}
+
+export function statFs(
+  path: string,
+  options?: FsReadOptions
+): Promise<EntryMeta> {
+  const params = new URLSearchParams({ path });
+  if (options?.refresh) {
+    params.set("refresh", "true");
+  }
+  return apiFetch<EntryMeta>(`/api/v1/fs/stat?${params.toString()}`, {
+    cache: "no-store",
+  });
 }
 
 export function encodeDavPath(vfsPath: string): string {
@@ -309,13 +332,123 @@ export async function davMkcol(vfsPath: string): Promise<void> {
   }
 }
 
-export async function davUploadFile(vfsPath: string, file: Blob): Promise<void> {
-  const resp = await fetch(encodeDavPath(vfsPath), {
-    method: "PUT",
-    body: file,
+/** An upload in progress: `done` settles when the server answered, `abort` cancels it. */
+export interface DavUpload {
+  done: Promise<void>;
+  abort: () => void;
+}
+
+/**
+ * Streams `file` to `vfsPath` and reports how many bytes left the browser. The request carries
+ * `Content-Length`, which lets the server pass the body straight on to the storage backend.
+ * `XMLHttpRequest` is used because `fetch` cannot report upload progress.
+ */
+export function davUpload(
+  vfsPath: string,
+  file: Blob,
+  onProgress?: (loaded: number, total: number) => void
+): DavUpload {
+  const xhr = new XMLHttpRequest();
+  const done = new Promise<void>((resolve, reject) => {
+    xhr.open("PUT", encodeDavPath(vfsPath));
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) {
+        onProgress?.(ev.loaded, ev.total);
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+      } else {
+        reject(
+          new ApiClientError(
+            xhr.status,
+            "WEBDAV_PUT_ERROR",
+            (xhr.responseText || `HTTP ${xhr.status}`).slice(0, 300)
+          )
+        );
+      }
+    };
+    xhr.onerror = () =>
+      reject(new ApiClientError(0, "WEBDAV_PUT_ERROR", "网络错误：上传中断"));
+    xhr.onabort = () => reject(new ApiClientError(0, "UPLOAD_ABORTED", "已取消"));
+    xhr.send(file);
   });
+  return { done, abort: () => xhr.abort() };
+}
+
+export interface DavTransferOptions {
+  /** Replace a file that already sits at the destination (WebDAV `Overwrite`). */
+  overwrite?: boolean;
+}
+
+async function davTransfer(
+  method: "MOVE" | "COPY",
+  from: string,
+  to: string,
+  options?: DavTransferOptions
+): Promise<void> {
+  const headers: Record<string, string> = { Destination: encodeDavPath(to) };
+  if (!options?.overwrite) {
+    headers.Overwrite = "F";
+  }
+  const resp = await fetch(encodeDavPath(from), { method, headers });
   if (!resp.ok) {
-    throw new ApiClientError(resp.status, "WEBDAV_PUT_ERROR", await resp.text());
+    throw new ApiClientError(
+      resp.status,
+      `WEBDAV_${method}_ERROR`,
+      await resp.text()
+    );
+  }
+}
+
+/** Moves or renames `from` to `to`; a move across two mounts copies every file through the gateway and removes the source at the end. */
+export function davMove(from: string, to: string, options?: DavTransferOptions): Promise<void> {
+  return davTransfer("MOVE", from, to, options);
+}
+
+/** Copies `from` to `to`; a destination directory that exists already receives the children. */
+export function davCopy(from: string, to: string, options?: DavTransferOptions): Promise<void> {
+  return davTransfer("COPY", from, to, options);
+}
+
+/** Creates the directory unless it exists already; a file of that name is left to the upload to report. */
+export async function davEnsureDir(vfsPath: string): Promise<void> {
+  try {
+    await davMkcol(vfsPath);
+  } catch (err) {
+    if (!(err instanceof ApiClientError) || err.status !== 409) {
+      throw err;
+    }
+  }
+}
+
+/** Puts a failed WebDAV call into the words the console shows, from the status the gateway answered. */
+export function describeDavError(err: unknown, fallback: string): string {
+  if (!(err instanceof ApiClientError)) {
+    return err instanceof Error ? `${fallback}：${err.message}` : fallback;
+  }
+  if (err.code === "UPLOAD_ABORTED") {
+    return "已取消";
+  }
+  const reason = err.status === 0
+    ? err.message
+    : err.message.trim().split("\n")[0].slice(0, 160);
+  switch (err.status) {
+    case 403:
+      return `${fallback}：没有权限（挂载根目录不能移动，或存储源只读）`;
+    case 404:
+      return `${fallback}：源路径不存在`;
+    case 409:
+      return `${fallback}：目标已存在，或与已有目录同名`;
+    case 412:
+      return `${fallback}：目标已存在（未选择覆盖）`;
+    case 501:
+      return `${fallback}：存储源不支持该操作`;
+    case 502:
+      return `${fallback}：存储源出错（${reason}）`;
+    default:
+      return reason ? `${fallback}：${reason}` : fallback;
   }
 }
 

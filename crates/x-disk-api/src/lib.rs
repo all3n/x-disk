@@ -15,26 +15,28 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
 use futures::StreamExt;
-use sha2::{Digest, Sha256};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
+use utoipa::openapi::security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, SecurityScheme};
 use utoipa::OpenApi;
-use x_disk_core::{DriverFactory, SecretStore, VfsPath, VfsService};
+use x_disk_core::auth::{www_authenticate, Unauthenticated};
+use x_disk_core::{
+    AuthStatus, CacheMode, DriverFactory, GatewayAuth, SecretStore, VfsPath, VfsService,
+    SESSION_COOKIE_NAME,
+};
 use x_disk_spec::{
     parse_google_oauth_json, ApiError, AuthLoginRequest, AuthStatusResponse, BaiduDriverConfig,
-    CreateMountRequest, DatabaseKind, DriverCapabilities, DriverConfig, DriverCredentialImport,
-    DriverKind, DriverOAuthFlow, DriverSchemaDescriptor, DriverSchemasResponse, DriverSetupGuide,
-    EntryKind, EntryMeta, ExchangeBaiduOAuthCodeRequest, ExchangeBaiduOAuthCodeResponse,
-    ExchangeGoogleOAuthCodeRequest, ExchangeGoogleOAuthCodeResponse, GDriveDriverConfig,
-    HealthResponse, ListEntriesQuery, ListEntriesResponse, LocalDriverConfig, MemoryDriverConfig,
-    MetricsSnapshot, MountConfigSnapshot, MountInfo, ParseCredentialFileRequest,
-    ParseCredentialFileResponse, ProxyListResponse, ProxyProfile, ProxyProtocol, ProxySummary,
-    PutProxyRequest, PutSecretRequest, QuarkDriverConfig, S3DriverConfig, SecretListResponse,
-    SecretString, SecretSummary, UnmountQuery, VfsError, VfsResult,
+    BlockCacheStats, CreateMountRequest, DatabaseKind, DriverCapabilities, DriverConfig,
+    DriverCredentialImport, DriverKind, DriverOAuthFlow, DriverSchemaDescriptor,
+    DriverSchemasResponse, DriverSetupGuide, EntryKind, EntryMeta, ExchangeBaiduOAuthCodeRequest,
+    ExchangeBaiduOAuthCodeResponse, ExchangeGoogleOAuthCodeRequest,
+    ExchangeGoogleOAuthCodeResponse, GDriveDriverConfig, HealthResponse, ListEntriesQuery,
+    ListEntriesResponse, LocalDriverConfig, MemoryDriverConfig, MetricsSnapshot,
+    MountConfigSnapshot, MountInfo, ParseCredentialFileRequest, ParseCredentialFileResponse,
+    ProxyListResponse, ProxyProfile, ProxyProtocol, ProxySummary, PutProxyRequest,
+    PutSecretRequest, QuarkDriverConfig, S3DriverConfig, SecretListResponse, SecretString,
+    SecretSummary, UnmountQuery, VfsError, VfsResult,
 };
-
-const SESSION_COOKIE_NAME: &str = "x_disk_session";
-const SESSION_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// Shared runtime state injected into control-plane handlers.
 #[derive(Clone)]
@@ -44,6 +46,13 @@ pub struct ApiState {
     pub driver_factory: Option<Arc<dyn DriverFactory>>,
     pub secret_store: Option<Arc<dyn SecretStore>>,
     pub api_token: Option<SecretString>,
+}
+
+impl ApiState {
+    /// The access-control view of this server: open, or guarding every protected route.
+    pub fn auth(&self) -> GatewayAuth {
+        GatewayAuth::new(self.api_token.clone())
+    }
 }
 
 /// Compile-time derived OpenAPI 3.1 specification for the `x-disk` control plane.
@@ -118,10 +127,36 @@ pub struct ApiState {
         EntryMeta,
         EntryKind,
         ApiError,
-        MetricsSnapshot
-    ))
+        MetricsSnapshot,
+        BlockCacheStats
+    )
+    ),
+    modifiers(&SecuritySchemes),
+    // Every operation is protected unless it opts out with `security(())`.
+    security(("bearer_auth" = []), ("basic_auth" = []), ("cookie_auth" = []))
 )]
 pub struct ApiDoc;
+
+/// Registers the three credential forms of `vfs-semantics.md` section 9 in the contract.
+struct SecuritySchemes;
+
+impl utoipa::Modify for SecuritySchemes {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "bearer_auth",
+            SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)),
+        );
+        components.add_security_scheme(
+            "basic_auth",
+            SecurityScheme::Http(Http::new(HttpAuthScheme::Basic)),
+        );
+        components.add_security_scheme(
+            "cookie_auth",
+            SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::new(SESSION_COOKIE_NAME))),
+        );
+    }
+}
 
 /// Exports the OpenAPI 3.1 contract as a YAML string (`specs/openapi/control-plane.yaml`).
 pub fn export_openapi_yaml() -> Result<String, String> {
@@ -198,6 +233,7 @@ pub fn api_router(state: ApiState) -> Router {
 #[utoipa::path(
     get,
     path = "/api/v1/health",
+    security(()),
     responses(
         (status = 200, description = "Service health status", body = HealthResponse)
     )
@@ -214,47 +250,61 @@ async fn get_health(State(state): State<ApiState>) -> Json<HealthResponse> {
 #[utoipa::path(
     get,
     path = "/api/v1/auth/status",
+    security(()),
     responses(
-        (status = 200, description = "Current authentication status via Bearer header or HttpOnly session cookie", body = AuthStatusResponse)
+        (status = 200, description = "Current authentication status via Bearer header, Basic password or HttpOnly session cookie", body = AuthStatusResponse)
     )
 )]
 async fn get_auth_status(
     State(state): State<ApiState>,
     headers: HeaderMap,
 ) -> Json<AuthStatusResponse> {
-    Json(inspect_auth(&state, &headers))
+    Json(auth_status_response(state.auth().inspect(&headers)))
+}
+
+/// Shapes the gateway's view of one request for `GET /api/v1/auth/status`.
+fn auth_status_response(status: AuthStatus) -> AuthStatusResponse {
+    let auth_method = match (status.required, status.method) {
+        (true, Some(method)) => Some(method.as_str().to_string()),
+        (true, None) => None,
+        (false, _) => Some("none".to_string()),
+    };
+    AuthStatusResponse {
+        auth_required: status.required,
+        authenticated: status.authenticated,
+        auth_method,
+    }
 }
 
 #[utoipa::path(
     post,
     path = "/api/v1/auth/login",
     request_body = AuthLoginRequest,
+    security(()),
     responses(
         (status = 200, description = "Authenticated; issues 30-day HttpOnly SameSite=Lax session cookie", body = AuthStatusResponse),
         (status = 401, description = "Invalid API token", body = ApiError)
     )
 )]
 async fn login_auth(State(state): State<ApiState>, Json(req): Json<AuthLoginRequest>) -> Response {
-    let Some(expected) = &state.api_token else {
+    let auth = state.auth();
+    if !auth.is_required() {
         return Json(AuthStatusResponse {
             auth_required: false,
             authenticated: true,
             auth_method: Some("none".to_string()),
         })
         .into_response();
-    };
-
-    if !constant_time_eq(
-        req.token.expose_secret().trim().as_bytes(),
-        expected.expose_secret().as_bytes(),
-    ) {
-        return api_error_response(&VfsError::AuthExpired("invalid API token".to_string()));
     }
 
-    let cookie_val = derive_session_cookie_value(expected.expose_secret());
-    let set_cookie = format!(
-        "{SESSION_COOKIE_NAME}={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_MAX_AGE_SECS}"
-    );
+    if !auth.verifies(req.token.expose_secret().trim()) {
+        return api_error_response(&VfsError::AuthExpired("invalid API token".to_string()));
+    }
+    let Some(set_cookie) = auth.session_cookie() else {
+        return api_error_response(&VfsError::Internal(
+            "session cookie could not be issued".to_string(),
+        ));
+    };
     (
         [(header::SET_COOKIE, set_cookie)],
         Json(AuthStatusResponse {
@@ -269,6 +319,7 @@ async fn login_auth(State(state): State<ApiState>, Json(req): Json<AuthLoginRequ
 #[utoipa::path(
     post,
     path = "/api/v1/auth/logout",
+    security(()),
     responses(
         (status = 200, description = "Clears HttpOnly browser session cookie", body = AuthStatusResponse)
     )
@@ -295,10 +346,14 @@ async fn logout_auth(State(state): State<ApiState>) -> Response {
     get,
     path = "/api/v1/drivers/schemas",
     responses(
-        (status = 200, description = "Dynamic JSON Schema catalog for all supported storage drivers", body = DriverSchemasResponse)
+        (status = 200, description = "Dynamic JSON Schema catalog for all supported storage drivers", body = DriverSchemasResponse),
+        (status = 401, description = "Missing or invalid credentials", body = ApiError),
     )
 )]
-async fn get_driver_schemas(State(state): State<ApiState>) -> Json<DriverSchemasResponse> {
+async fn get_driver_schemas(
+    _auth: RequireAuth,
+    State(state): State<ApiState>,
+) -> Json<DriverSchemasResponse> {
     Json(DriverSchemasResponse {
         drivers: state.driver_schemas,
     })
@@ -310,10 +365,14 @@ async fn get_driver_schemas(State(state): State<ApiState>) -> Json<DriverSchemas
     request_body = ParseCredentialFileRequest,
     responses(
         (status = 200, description = "Recognized Google OAuth / ADC JSON fields and optional consent URL", body = ParseCredentialFileResponse),
-        (status = 400, description = "Invalid or unsupported JSON credential file", body = ApiError)
+        (status = 400, description = "Invalid or unsupported JSON credential file", body = ApiError),
+        (status = 401, description = "Missing or invalid credentials", body = ApiError),
     )
 )]
-async fn parse_google_oauth_json_handler(Json(req): Json<ParseCredentialFileRequest>) -> Response {
+async fn parse_google_oauth_json_handler(
+    _auth: RequireAuth,
+    Json(req): Json<ParseCredentialFileRequest>,
+) -> Response {
     match parse_google_oauth_json(req.raw_json.expose_secret()) {
         Ok(parsed) => (
             StatusCode::OK,
@@ -614,10 +673,11 @@ async fn exchange_baidu_oauth_code(
     get,
     path = "/api/v1/mounts",
     responses(
-        (status = 200, description = "Active VFS mount points", body = Vec<MountInfo>)
+        (status = 200, description = "Active VFS mount points", body = Vec<MountInfo>),
+        (status = 401, description = "Missing or invalid credentials", body = ApiError),
     )
 )]
-async fn get_mounts(State(state): State<ApiState>) -> Json<Vec<MountInfo>> {
+async fn get_mounts(_auth: RequireAuth, State(state): State<ApiState>) -> Json<Vec<MountInfo>> {
     Json(state.vfs.mounts())
 }
 
@@ -1212,12 +1272,14 @@ async fn delete_proxy(
     path = "/api/v1/fs/list",
     params(ListEntriesQuery),
     responses(
-        (status = 200, description = "Directory listing at virtual path", body = ListEntriesResponse),
+        (status = 200, description = "Directory listing at virtual path (served from the VFS metadata cache unless `refresh=true`)", body = ListEntriesResponse),
         (status = 400, description = "Invalid virtual path", body = ApiError),
+        (status = 401, description = "Missing or invalid credentials", body = ApiError),
         (status = 404, description = "Path not found", body = ApiError)
     )
 )]
 async fn list_fs_entries(
+    _auth: RequireAuth,
     State(state): State<ApiState>,
     Query(query): Query<ListEntriesQuery>,
 ) -> Response {
@@ -1227,7 +1289,11 @@ async fn list_fs_entries(
         Err(err) => return api_error_response(&err),
     };
 
-    match state.vfs.list(&vfs_path).await {
+    match state
+        .vfs
+        .list_with(&vfs_path, cache_mode(query.refresh))
+        .await
+    {
         Ok(entries) => Json(ListEntriesResponse {
             path: vfs_path.as_str().to_string(),
             entries,
@@ -1242,12 +1308,14 @@ async fn list_fs_entries(
     path = "/api/v1/fs/stat",
     params(ListEntriesQuery),
     responses(
-        (status = 200, description = "Metadata for virtual path", body = EntryMeta),
+        (status = 200, description = "Metadata for virtual path (served from the VFS metadata cache unless `refresh=true`)", body = EntryMeta),
         (status = 400, description = "Invalid virtual path", body = ApiError),
+        (status = 401, description = "Missing or invalid credentials", body = ApiError),
         (status = 404, description = "Path not found", body = ApiError)
     )
 )]
 async fn stat_fs_entry(
+    _auth: RequireAuth,
     State(state): State<ApiState>,
     Query(query): Query<ListEntriesQuery>,
 ) -> Response {
@@ -1257,9 +1325,22 @@ async fn stat_fs_entry(
         Err(err) => return api_error_response(&err),
     };
 
-    match state.vfs.stat(&vfs_path).await {
+    match state
+        .vfs
+        .stat_with(&vfs_path, cache_mode(query.refresh))
+        .await
+    {
         Ok(meta) => Json(meta).into_response(),
         Err(err) => api_error_response(&err),
+    }
+}
+
+/// Maps the `refresh` query flag onto the VFS cache mode.
+fn cache_mode(refresh: Option<bool>) -> CacheMode {
+    if refresh.unwrap_or(false) {
+        CacheMode::Bypass
+    } else {
+        CacheMode::Use
     }
 }
 
@@ -1267,10 +1348,14 @@ async fn stat_fs_entry(
     get,
     path = "/api/v1/openapi.json",
     responses(
-        (status = 200, description = "OpenAPI 3.1 JSON contract")
+        (status = 200, description = "OpenAPI 3.1 JSON contract"),
+        (status = 401, description = "Missing or invalid credentials", body = ApiError),
     )
 )]
-async fn get_openapi_json() -> Json<utoipa::openapi::OpenApi> {
+async fn get_openapi_json(
+    _auth: RequireAuth,
+    State(_state): State<ApiState>,
+) -> Json<utoipa::openapi::OpenApi> {
     Json(ApiDoc::openapi())
 }
 
@@ -1278,10 +1363,12 @@ async fn get_openapi_json() -> Json<utoipa::openapi::OpenApi> {
     get,
     path = "/api/v1/metrics/stream",
     responses(
-        (status = 200, description = "Server-Sent Events stream of MetricsSnapshot JSON events", content_type = "text/event-stream", body = MetricsSnapshot)
+        (status = 200, description = "Server-Sent Events stream of MetricsSnapshot JSON events", content_type = "text/event-stream", body = MetricsSnapshot),
+        (status = 401, description = "Missing or invalid credentials", body = ApiError),
     )
 )]
 async fn stream_metrics(
+    _auth: RequireAuth,
     State(state): State<ApiState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let initial = snapshot_for(&state.vfs);
@@ -1322,6 +1409,7 @@ pub async fn resolve_config_secrets(
         .await
 }
 
+/// Extractor rejecting requests that did not authenticate (`vfs-semantics.md`, section 9).
 struct RequireAuth;
 
 impl FromRequestParts<ApiState> for RequireAuth {
@@ -1331,95 +1419,21 @@ impl FromRequestParts<ApiState> for RequireAuth {
         parts: &mut Parts,
         state: &ApiState,
     ) -> Result<Self, Self::Rejection> {
-        authorize(state, &parts.headers)?;
+        state
+            .auth()
+            .authorize(&parts.headers)
+            .map_err(|_| unauthenticated())?;
         Ok(Self)
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-            == 0
-}
-
-fn derive_session_cookie_value(api_token: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"x-disk-session-v1:");
-    hasher.update(api_token.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-fn extract_cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    for raw_header in headers.get_all(header::COOKIE) {
-        let Ok(header_str) = raw_header.to_str() else {
-            continue;
-        };
-        for pair in header_str.split(';') {
-            let trimmed = pair.trim();
-            if let Some((k, v)) = trimmed.split_once('=') {
-                if k.trim() == name {
-                    return Some(v.trim());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn inspect_auth(state: &ApiState, headers: &HeaderMap) -> AuthStatusResponse {
-    let Some(expected) = &state.api_token else {
-        return AuthStatusResponse {
-            auth_required: false,
-            authenticated: true,
-            auth_method: Some("none".to_string()),
-        };
-    };
-
-    if let Some(supplied_bearer) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    {
-        if constant_time_eq(
-            supplied_bearer.as_bytes(),
-            expected.expose_secret().as_bytes(),
-        ) {
-            return AuthStatusResponse {
-                auth_required: true,
-                authenticated: true,
-                auth_method: Some("bearer".to_string()),
-            };
-        }
-    }
-
-    if let Some(cookie_val) = extract_cookie_value(headers, SESSION_COOKIE_NAME) {
-        let expected_cookie = derive_session_cookie_value(expected.expose_secret());
-        if constant_time_eq(cookie_val.as_bytes(), expected_cookie.as_bytes()) {
-            return AuthStatusResponse {
-                auth_required: true,
-                authenticated: true,
-                auth_method: Some("cookie".to_string()),
-            };
-        }
-    }
-
-    AuthStatusResponse {
-        auth_required: true,
-        authenticated: false,
-        auth_method: None,
-    }
-}
-
-fn authorize(state: &ApiState, headers: &HeaderMap) -> Result<(), Response> {
-    if inspect_auth(state, headers).authenticated {
-        Ok(())
-    } else {
-        Err(api_error_response(&VfsError::AuthExpired(
-            "missing or invalid bearer token / session cookie".to_string(),
-        )))
-    }
+/// `401` carrying the challenge API clients expect next to the JSON error body.
+fn unauthenticated() -> Response {
+    let mut response = api_error_response(&VfsError::AuthExpired(Unauthenticated.to_string()));
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, www_authenticate());
+    response
 }
 
 async fn resolve_secret_key(
@@ -1572,6 +1586,7 @@ fn snapshot_for(vfs: &VfsService) -> MetricsSnapshot {
         timestamp_ms,
         active_mounts: vfs.mounts().len(),
         cache_entry_count: vfs.cache_entry_count(),
+        block_cache: vfs.block_cache_stats(),
     }
 }
 
@@ -1838,6 +1853,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/fs/stat?path=/r2")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1882,6 +1898,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/drivers/schemas")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1903,6 +1920,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/openapi.json")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1945,6 +1963,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/api/v1/drivers/g_drive/parse-oauth-json")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({ "raw_json": installed.to_string() }).to_string(),
@@ -1970,6 +1989,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/api/v1/drivers/g_drive/parse-oauth-json")
+                    .header(header::AUTHORIZATION, "Bearer test-token")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::json!({
@@ -2706,5 +2726,263 @@ mod tests {
             }
             _ => panic!("expected g_drive"),
         }
+    }
+
+    fn guarded_app(token: Option<&str>) -> Router {
+        api_router(ApiState {
+            vfs: Arc::new(VfsService::new()),
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: None,
+            secret_store: None,
+            api_token: token.map(SecretString::new),
+        })
+    }
+
+    async fn send(app: &Router, method: &str, uri: &str, headers: &[(&str, &str)]) -> StatusCode {
+        let request = headers.iter().fold(
+            Request::builder().method(method).uri(uri),
+            |request, (name, value)| request.header(*name, *value),
+        );
+        app.clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    fn basic_authorization(user: &str, password: &str) -> String {
+        format!(
+            "Basic {}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                format!("{user}:{password}")
+            )
+        )
+    }
+
+    /// Endpoints that used to answer anyone who could reach the port.
+    const READ_ONLY_ROUTES: [(&str, &str); 5] = [
+        ("GET", "/api/v1/fs/list?path=/"),
+        ("GET", "/api/v1/fs/stat?path=/"),
+        ("GET", "/api/v1/mounts"),
+        ("GET", "/api/v1/drivers/schemas"),
+        ("GET", "/api/v1/openapi.json"),
+    ];
+
+    #[tokio::test]
+    async fn read_only_routes_require_credentials_in_any_supported_form() {
+        let app = guarded_app(Some("read-token"));
+        let basic = basic_authorization("finder", "read-token");
+
+        for (method, uri) in READ_ONLY_ROUTES {
+            let anonymous = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            assert!(
+                anonymous.headers().contains_key(header::WWW_AUTHENTICATE),
+                "{uri} must carry a challenge"
+            );
+
+            assert_eq!(
+                send(&app, method, uri, &[("authorization", "Bearer read-token")]).await,
+                StatusCode::OK,
+                "bearer: {uri}"
+            );
+            assert_eq!(
+                send(&app, method, uri, &[("authorization", basic.as_str())]).await,
+                StatusCode::OK,
+                "basic: {uri}"
+            );
+        }
+
+        // The session cookie the console obtains at login works for the very same routes.
+        let login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"token":"read-token"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let set_cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .expect("session cookie")
+            .to_string();
+        for (method, uri) in READ_ONLY_ROUTES {
+            assert_eq!(
+                send(&app, method, uri, &[("cookie", set_cookie.as_str())]).await,
+                StatusCode::OK,
+                "cookie: {uri}"
+            );
+        }
+
+        // Health, auth status and CORS preflights stay reachable without credentials.
+        assert_eq!(
+            send(&app, "GET", "/api/v1/health", &[]).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&app, "GET", "/api/v1/auth/status", &[]).await,
+            StatusCode::OK
+        );
+        let preflight = send(
+            &app,
+            "OPTIONS",
+            "/api/v1/fs/list?path=/",
+            &[
+                ("origin", "https://console.example.org"),
+                ("access-control-request-method", "GET"),
+            ],
+        )
+        .await;
+        assert_ne!(preflight, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn open_gateway_keeps_read_only_routes_public() {
+        let app = guarded_app(None);
+        for (method, uri) in READ_ONLY_ROUTES {
+            assert_eq!(send(&app, method, uri, &[]).await, StatusCode::OK, "{uri}");
+        }
+        let status = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status: AuthStatusResponse =
+            serde_json::from_slice(&status.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            (
+                status.auth_required,
+                status.authenticated,
+                status.auth_method.as_deref()
+            ),
+            (false, true, Some("none"))
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_status_reports_the_credential_form_used() {
+        let app = guarded_app(Some("read-token"));
+        let status_of = |headers: &[(&str, &str)]| {
+            let app = app.clone();
+            let headers: Vec<(String, String)> = headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            async move {
+                let request = headers.iter().fold(
+                    Request::builder().uri("/api/v1/auth/status"),
+                    |request, (name, value)| request.header(name.as_str(), value.as_str()),
+                );
+                let response = app
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<AuthStatusResponse>(
+                    &response.into_body().collect().await.unwrap().to_bytes(),
+                )
+                .unwrap()
+                .auth_method
+            }
+        };
+
+        let basic = basic_authorization("finder", "read-token");
+        assert_eq!(status_of(&[]).await, None);
+        assert_eq!(
+            status_of(&[("authorization", "Bearer read-token")]).await,
+            Some("bearer".to_string())
+        );
+        assert_eq!(
+            status_of(&[("authorization", basic.as_str())]).await,
+            Some("basic".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn every_non_public_operation_in_the_contract_rejects_unauthenticated_requests() {
+        /// The only operations `vfs-semantics.md` section 9 allows without credentials.
+        const PUBLIC: [(&str, &str); 4] = [
+            ("GET", "/api/v1/health"),
+            ("GET", "/api/v1/auth/status"),
+            ("POST", "/api/v1/auth/login"),
+            ("POST", "/api/v1/auth/logout"),
+        ];
+
+        let contract = ApiDoc::openapi();
+        let schemes: Vec<&String> = contract
+            .components
+            .as_ref()
+            .map(|components| components.security_schemes.keys().collect())
+            .expect("the contract declares its security schemes");
+        assert_eq!(
+            schemes,
+            vec!["basic_auth", "bearer_auth", "cookie_auth"],
+            "every credential form of vfs-semantics.md section 9 is documented"
+        );
+        assert_eq!(
+            contract.security.as_ref().map(Vec::len),
+            Some(3),
+            "the contract requires credentials by default"
+        );
+
+        let app = guarded_app(Some("contract-token"));
+        let mut checked = 0usize;
+        for (path, item) in &ApiDoc::openapi().paths.paths {
+            for (method, operation) in [
+                ("GET", &item.get),
+                ("POST", &item.post),
+                ("PUT", &item.put),
+                ("DELETE", &item.delete),
+                ("PATCH", &item.patch),
+            ] {
+                let Some(operation) = operation else {
+                    continue;
+                };
+                // Protected operations inherit the document-level requirement; `security(())`
+                // opts out and is emitted as a single empty requirement (`{}`).
+                let public =
+                    serde_json::to_value(&operation.security).ok() == Some(serde_json::json!([{}]));
+                assert_eq!(
+                    public,
+                    PUBLIC.contains(&(method, path.as_str())),
+                    "{method} {path}: security annotation does not match the allowlist"
+                );
+                let target = path.replace("{key}", "probe").replace("{id}", "probe");
+                let status = send(&app, method, &target, &[]).await;
+                if public {
+                    assert_ne!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+                } else {
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(
+            checked >= READ_ONLY_ROUTES.len() + 10,
+            "the contract walk must actually cover the protected surface ({checked})"
+        );
     }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import {
   CloudServerOutlined,
   DashboardOutlined,
@@ -11,10 +11,12 @@ import {
 import {
   Badge,
   Button,
+  Card,
   ConfigProvider,
   Input,
   Modal,
   Space,
+  Spin,
   Tag,
   Typography,
   message,
@@ -35,12 +37,19 @@ import type {
   MountInfo,
 } from "./api/types";
 import type { TelemetryPoint } from "./components/MetricsChart";
-import { AnalyticsPage } from "./pages/AnalyticsPage";
 import { FilesPage } from "./pages/FilesPage";
 import { MountsPage } from "./pages/MountsPage";
-import { OverviewPage } from "./pages/OverviewPage";
 import { ProxiesPage } from "./pages/ProxiesPage";
 import { SecretsPage } from "./pages/SecretsPage";
+
+// The chart bundles (AntV G2/S2) are only needed on these two pages: load them on demand so
+// the file browser does not pay for them on first paint.
+const OverviewPage = lazy(() =>
+  import("./pages/OverviewPage").then((module) => ({ default: module.OverviewPage }))
+);
+const AnalyticsPage = lazy(() =>
+  import("./pages/AnalyticsPage").then((module) => ({ default: module.AnalyticsPage }))
+);
 
 type TabKey = "overview" | "files" | "mounts" | "proxies" | "secrets" | "analytics";
 
@@ -66,15 +75,24 @@ export function App() {
   const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const [tokenDraft, setTokenDraft] = useState("");
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authRevision, setAuthRevision] = useState(0);
+  // FilesPage keeps its directory position and listing cache once opened.
+  const [filesVisited, setFilesVisited] = useState(false);
 
   const refreshAuth = useCallback(async () => {
     try {
       const st = await fetchAuthStatus();
       setAuthStatus(st);
+      // Nothing protected loads until a session exists, so ask for the token right away.
+      if (st.auth_required && !st.authenticated) {
+        setTokenModalOpen(true);
+      }
     } catch {
       setAuthStatus(null);
+    } finally {
+      setAuthChecked(true);
     }
   }, []);
 
@@ -93,6 +111,7 @@ export function App() {
     void refreshAuth();
   }, [refreshGlobal, refreshAuth]);
 
+  // Re-subscribed whenever the session changes: an unauthenticated stream is refused with 401.
   useEffect(() => {
     const unsubscribe = subscribeMetrics(
       (snap) => {
@@ -115,7 +134,7 @@ export function App() {
       }
     );
     return unsubscribe;
-  }, []);
+  }, [authRevision]);
 
   const handleLogin = async () => {
     const trimmed = tokenDraft.trim();
@@ -157,6 +176,11 @@ export function App() {
     }
   };
 
+  // While the gateway requires a login, protected pages are not rendered at all: they would
+  // only produce a wall of 401 errors behind the login dialog.
+  const needsLogin =
+    authStatus?.auth_required === true && authStatus.authenticated === false;
+
   return (
     <ConfigProvider
       locale={zhCN}
@@ -181,7 +205,12 @@ export function App() {
                 type="button"
                 className="xd-nav-btn"
                 aria-current={activeTab === item.key ? "page" : undefined}
-                onClick={() => setActiveTab(item.key)}
+                onClick={() => {
+                  setActiveTab(item.key);
+                  if (item.key === "files") {
+                    setFilesVisited(true);
+                  }
+                }}
               >
                 {item.icon}
                 <span>{item.label}</span>
@@ -235,30 +264,66 @@ export function App() {
         </header>
 
         <main className="xd-main">
-          {activeTab === "overview" && (
-            <OverviewPage
-              health={health}
-              mounts={mounts}
-              latestMetric={latestMetric}
-              telemetryPoints={telemetryPoints}
-              sseConnected={sseConnected}
-            />
+          {!authChecked && <Spin />}
+          {authChecked && needsLogin && (
+            <Card className="xd-login-gate">
+              <Space direction="vertical" size={16}>
+                <Typography.Title level={4} style={{ margin: 0 }}>
+                  此控制台已启用访问控制
+                </Typography.Title>
+                <Typography.Text type="secondary">
+                  文件浏览、挂载与密钥管理均需登录。请输入服务端{" "}
+                  <code className="xd-mono">X_DISK_API_TOKEN</code> 建立会话；WebDAV
+                  客户端请使用同一 Token 作为密码。
+                </Typography.Text>
+                <Button
+                  type="primary"
+                  icon={<LockOutlined />}
+                  onClick={() => {
+                    setTokenDraft("");
+                    setTokenModalOpen(true);
+                  }}
+                >
+                  登录控制面
+                </Button>
+              </Space>
+            </Card>
           )}
-          {activeTab === "files" && <FilesPage />}
-          {activeTab === "mounts" && (
+          {authChecked && !needsLogin && activeTab === "overview" && (
+            <Suspense fallback={<Spin />}>
+              <OverviewPage
+                health={health}
+                mounts={mounts}
+                latestMetric={latestMetric}
+                telemetryPoints={telemetryPoints}
+                sseConnected={sseConnected}
+              />
+            </Suspense>
+          )}
+          {authChecked && !needsLogin && filesVisited && (
+            <div hidden={activeTab !== "files"}>
+              {/* Remounted on login/logout so a listing fetched under the old session never lingers. */}
+              <FilesPage key={authRevision} active={activeTab === "files"} />
+            </div>
+          )}
+          {authChecked && !needsLogin && activeTab === "mounts" && (
             <MountsPage
               key={`mounts-${authRevision}`}
               mounts={mounts}
               onRefreshMounts={refreshGlobal}
             />
           )}
-          {activeTab === "proxies" && (
+          {authChecked && !needsLogin && activeTab === "proxies" && (
             <ProxiesPage key={`proxies-${authRevision}`} />
           )}
-          {activeTab === "secrets" && (
+          {authChecked && !needsLogin && activeTab === "secrets" && (
             <SecretsPage key={`secrets-${authRevision}`} />
           )}
-          {activeTab === "analytics" && <AnalyticsPage mounts={mounts} />}
+          {authChecked && !needsLogin && activeTab === "analytics" && (
+            <Suspense fallback={<Spin />}>
+              <AnalyticsPage mounts={mounts} />
+            </Suspense>
+          )}
         </main>
       </div>
 
