@@ -4,17 +4,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use bytes::Bytes;
-use futures::StreamExt;
+use bytes::{Bytes, BytesMut};
+use futures::{stream, StreamExt};
 use moka::future::Cache;
 use opendal::raw::{parse_datetime_from_rfc3339, HttpClient};
 use opendal::services::Gdrive;
 use opendal::Operator;
 use reqwest::Client;
 use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::RwLock;
 use tracing::debug;
-use x_disk_core::{StorageDriver, VfsPath};
+use x_disk_core::{ByteStream, StorageDriver, VfsPath};
 use x_disk_spec::{
     DriverCapabilities, DriverKind, EntryKind, EntryMeta, GDriveDriverConfig, ProxyProfile,
     ReadRange, SecretString, VfsError, VfsResult,
@@ -22,6 +23,7 @@ use x_disk_spec::{
 
 use crate::opendal_adapter::{map_opendal_err, OpenDalDriver};
 use crate::proxy::build_http_client;
+use crate::spool::{spool_body, StagingFile};
 
 const DEFAULT_GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
@@ -39,6 +41,11 @@ const NATIVE_ENTRY_CAPACITY: u64 = 64_000;
 /// How long a listed directory is trusted to know which children exist. It matches the VFS
 /// listing TTL, so both agree on what a directory contains.
 const LISTED_CHILDREN_TTL: Duration = Duration::from_secs(5 * 60);
+/// Bytes a resumable upload sends per request: a multiple of the 256 KiB Drive insists on, and
+/// the most an upload ever holds in memory.
+const RESUMABLE_CHUNK: usize = 8 * 1024 * 1024;
+/// How often one piece of a resumable upload is sent when Drive answers with a hiccup.
+const RESUMABLE_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone)]
 struct CachedToken {
@@ -257,8 +264,10 @@ struct DriveSizeOnly {
 
 /// Google Drive storage driver: every operation talks to the Drive API directly with a native
 /// `Path <-> FileID` cache, so a directory listing costs one request per page and a mutation
-/// costs a single request once its parent was listed. The read paths keep Apache OpenDAL
-/// `services-gdrive` as a fallback, whose operator is reused across calls.
+/// costs a single request once its parent was listed. Streamed uploads go through resumable
+/// upload sessions in bounded pieces; copies and moves are `files.copy` / `files.update`. The
+/// read paths keep Apache OpenDAL `services-gdrive` as a fallback, whose operator is reused
+/// across calls.
 pub struct GDriveDriver {
     id: String,
     root_folder_id: Option<String>,
@@ -496,6 +505,23 @@ impl GDriveDriver {
         payload: Option<DrivePayload>,
         range_header: Option<&str>,
     ) -> VfsResult<reqwest::Response> {
+        let mut headers = Vec::new();
+        if let Some(range) = range_header {
+            headers.push((reqwest::header::RANGE, header_value(range, "Range")?));
+        }
+        self.send_with_token(method, url, query, payload, &headers)
+            .await
+    }
+
+    /// [`drive_request`](Self::drive_request) with any further `headers`.
+    async fn send_with_token(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        query: &[(&str, &str)],
+        payload: Option<DrivePayload>,
+        headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+    ) -> VfsResult<reqwest::Response> {
         let mut refreshed = false;
         loop {
             let token = self.token_manager.access_token().await?;
@@ -504,8 +530,8 @@ impl GDriveDriver {
                 .request(method.clone(), url)
                 .bearer_auth(&token)
                 .query(query);
-            if let Some(range) = range_header {
-                request = request.header(reqwest::header::RANGE, range);
+            for (name, value) in headers {
+                request = request.header(name, value);
             }
             if let Some(payload) = payload.clone() {
                 let content_length = payload.content_length();
@@ -854,6 +880,51 @@ impl GDriveDriver {
 
     /// Stores `data` at `path`: a new revision when the file exists, a new file otherwise.
     async fn write_native(&self, path: &VfsPath, data: Bytes) -> VfsResult<EntryMeta> {
+        let target = self.write_target(path).await?;
+        let file = self.store_at(&target, path, data).await?;
+        self.finish_write(&target, path, file).await
+    }
+
+    /// Streams `body` into `path` through a resumable upload session, `RESUMABLE_CHUNK` bytes
+    /// per request. Drive cuts such an upload to the byte, so the total length has to be known:
+    /// a body that arrives without one is parked on disk first and streamed back from there.
+    async fn write_stream_native(
+        &self,
+        path: &VfsPath,
+        mut body: ByteStream,
+        size_hint: Option<u64>,
+    ) -> VfsResult<EntryMeta> {
+        let target = self.write_target(path).await?;
+        // Keeps the parked file alive until the last piece has left it.
+        let mut staging = None;
+        let (mut body, size): (ByteStream, u64) = match size_hint {
+            Some(size) => (body, size),
+            None => {
+                let park = StagingFile::in_temp_dir().await?;
+                let mut file = park.open().await?;
+                let size = spool_body(&mut file, &mut body).await?;
+                file.rewind().await.map_err(|err| {
+                    VfsError::Backend(format!("upload staging file failed: {err}"))
+                })?;
+                staging = Some(park);
+                (spooled_chunks(file), size)
+            }
+        };
+        if size == 0 {
+            // An empty file needs no session.
+            let file = self.store_at(&target, path, Bytes::new()).await?;
+            return self.finish_write(&target, path, file).await;
+        }
+        let session = self.open_session(&target, size).await?;
+        let file = self
+            .upload_resumable(&session, path, &mut body, size)
+            .await?;
+        drop(staging);
+        self.finish_write(&target, path, file).await
+    }
+
+    /// Where a write to `path` lands: its folder, its name and the file already there.
+    async fn write_target<'a>(&self, path: &'a VfsPath) -> VfsResult<WriteTarget<'a>> {
         if path.is_root() {
             return Err(VfsError::IsADirectory(path.to_string()));
         }
@@ -871,8 +942,22 @@ impl GDriveDriver {
                 Err(err) => return Err(err),
             }
         };
+        Ok(WriteTarget {
+            parent_path,
+            parent,
+            name,
+            existing,
+        })
+    }
 
-        let file = match existing {
+    /// Stores `data` at the target through the simple upload of the Drive API.
+    async fn store_at(
+        &self,
+        target: &WriteTarget<'_>,
+        path: &VfsPath,
+        data: Bytes,
+    ) -> VfsResult<DriveFile> {
+        match &target.existing {
             Some(entry) => {
                 let url = format!("{}/files/{}", self.upload_base, entry.id);
                 let query = [
@@ -894,17 +979,334 @@ impl GDriveDriver {
                         // The cached id no longer resolves (the file was removed elsewhere), so
                         // storing the content means creating it again.
                         self.entries.invalidate(path.as_str()).await;
-                        self.create_file(&parent, name, path, data).await?
+                        self.create_file(&target.parent, target.name, path, data)
+                            .await
                     }
-                    result => result?,
+                    result => result,
                 }
             }
-            None => self.create_file(&parent, name, path, data).await?,
-        };
+            None => {
+                self.create_file(&target.parent, target.name, path, data)
+                    .await
+            }
+        }
+    }
+
+    /// Remembers the file a finished write produced, under its path and below its folder.
+    async fn finish_write(
+        &self,
+        target: &WriteTarget<'_>,
+        path: &VfsPath,
+        file: DriveFile,
+    ) -> VfsResult<EntryMeta> {
         let entry = file.into_entry();
         let meta = entry.to_meta(path);
         self.entries.insert(path.as_str().to_string(), entry).await;
-        self.update_listed_children(&parent_path, name, true).await;
+        self.update_listed_children(&target.parent_path, target.name, true)
+            .await;
+        Ok(meta)
+    }
+
+    /// Opens a resumable upload session for `total` bytes at the target and returns its URI.
+    async fn open_session(&self, target: &WriteTarget<'_>, total: u64) -> VfsResult<String> {
+        let query = [
+            ("uploadType", "resumable"),
+            ("fields", DRIVE_FILE_FIELDS),
+            ("supportsAllDrives", "true"),
+        ];
+        let headers = [
+            (
+                reqwest::header::HeaderName::from_static("x-upload-content-type"),
+                header_value("application/octet-stream", "X-Upload-Content-Type")?,
+            ),
+            (
+                reqwest::header::HeaderName::from_static("x-upload-content-length"),
+                header_value(&total.to_string(), "X-Upload-Content-Length")?,
+            ),
+        ];
+        match &target.existing {
+            // A rewrite needs no metadata; an empty patch body is still a JSON document.
+            Some(entry) => {
+                let url = format!("{}/files/{}", self.upload_base, entry.id);
+                self.session_uri(reqwest::Method::PATCH, &url, &query, &headers, "{}")
+                    .await
+            }
+            None => {
+                let metadata = serde_json::json!({
+                    "name": target.name,
+                    "parents": [target.parent.id.as_str()],
+                });
+                let url = format!("{}/files", self.upload_base);
+                self.session_uri(
+                    reqwest::Method::POST,
+                    &url,
+                    &query,
+                    &headers,
+                    &metadata.to_string(),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Announces an upload with `metadata` and returns the URI of the session Drive opened.
+    async fn session_uri(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        query: &[(&str, &str)],
+        headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+        metadata: &str,
+    ) -> VfsResult<String> {
+        let resp = self
+            .send_with_token(
+                method,
+                url,
+                query,
+                Some(DrivePayload::Json(Bytes::from(metadata.to_string()))),
+                headers,
+            )
+            .await?;
+        let status = resp.status();
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(drive_error(status, &body, &VfsPath::root()));
+        }
+        location.ok_or_else(|| {
+            VfsError::Backend(
+                "google drive opened a resumable upload without a location".to_string(),
+            )
+        })
+    }
+
+    /// Pushes `body` into the session `session`, one piece per request, and returns the file
+    /// Drive reports once it has every byte. A session that does not complete is cancelled.
+    async fn upload_resumable(
+        &self,
+        session: &str,
+        path: &VfsPath,
+        body: &mut ByteStream,
+        total: u64,
+    ) -> VfsResult<DriveFile> {
+        let outcome = self.push_pieces(session, path, body, total).await;
+        if outcome.is_err() {
+            // Drive would keep the half upload around for a week otherwise.
+            let _ = self
+                .send_with_token(reqwest::Method::DELETE, session, &[], None, &[])
+                .await;
+        }
+        outcome
+    }
+
+    async fn push_pieces(
+        &self,
+        session: &str,
+        path: &VfsPath,
+        body: &mut ByteStream,
+        total: u64,
+    ) -> VfsResult<DriveFile> {
+        let mut buffered = BytesMut::new();
+        let mut sent = 0u64;
+        let mut ended = false;
+        loop {
+            // Fill up one piece; the piece that ends the body may be shorter.
+            while !ended && buffered.len() < RESUMABLE_CHUNK {
+                match body.next().await {
+                    Some(chunk) => buffered.extend_from_slice(&chunk?),
+                    None => ended = true,
+                }
+            }
+            let held = sent + buffered.len() as u64;
+            // With every announced byte in hand the body has to end here.
+            if !ended && held >= total {
+                loop {
+                    match body.next().await {
+                        None => {
+                            ended = true;
+                            break;
+                        }
+                        Some(Ok(chunk)) if chunk.is_empty() => continue,
+                        Some(Ok(_)) => {
+                            return Err(VfsError::Backend(format!(
+                                "{path}: upload body is longer than the {total} bytes announced"
+                            )))
+                        }
+                        Some(Err(err)) => return Err(err),
+                    }
+                }
+            }
+            let complete = ended && held == total;
+            if !complete && (ended || held > total) {
+                let held = if ended { held } else { total };
+                return Err(VfsError::Backend(format!(
+                    "{path}: upload body held {held} bytes, {total} were announced"
+                )));
+            }
+            // Every piece but the last is exactly one chunk: Drive wants multiples of 256 KiB.
+            let piece = if complete {
+                buffered.split().freeze()
+            } else {
+                buffered.split_to(RESUMABLE_CHUNK).freeze()
+            };
+            let piece_len = piece.len() as u64;
+            let last = sent + piece_len - 1;
+            let content_range = format!("bytes {sent}-{last}/{total}");
+            let resp = self.put_piece(session, piece, &content_range).await?;
+            let status = resp.status();
+            if complete {
+                return self.decode_file(resp, path, "upload").await;
+            }
+            if status.as_u16() != 308 {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(drive_error(status, &body, path));
+            }
+            // Drive says how far it got; it has to agree with what was sent.
+            let stored = resp
+                .headers()
+                .get(reqwest::header::RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("bytes=0-"))
+                .and_then(|last| last.parse::<u64>().ok());
+            match stored {
+                Some(stored) if stored == last => {}
+                _ => {
+                    return Err(VfsError::Backend(format!(
+                        "{path}: resumable upload stored {stored:?} bytes, {piece_len} were sent"
+                    )))
+                }
+            }
+            sent = last + 1;
+        }
+    }
+
+    /// Puts one piece to the session, sending it again when Drive answers with a hiccup.
+    async fn put_piece(
+        &self,
+        session: &str,
+        piece: Bytes,
+        content_range: &str,
+    ) -> VfsResult<reqwest::Response> {
+        let headers = [
+            (
+                reqwest::header::CONTENT_TYPE,
+                header_value("application/octet-stream", "Content-Type")?,
+            ),
+            (
+                reqwest::header::HeaderName::from_static("content-range"),
+                header_value(content_range, "Content-Range")?,
+            ),
+        ];
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let result = self
+                .send_with_token(
+                    reqwest::Method::PUT,
+                    session,
+                    &[],
+                    Some(DrivePayload::Media(piece.clone())),
+                    &headers,
+                )
+                .await;
+            let again = match &result {
+                // The request did not get through, or Drive asked to come back later.
+                Err(VfsError::Backend(_)) => true,
+                Ok(resp) => matches!(resp.status().as_u16(), 429 | 500..=599),
+                _ => false,
+            };
+            if again && attempt < RESUMABLE_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(100 * (1 << attempt))).await;
+                continue;
+            }
+            return result;
+        }
+    }
+
+    /// Copies the file `from` to `to` inside Drive (`files.copy`): no byte is downloaded.
+    async fn copy_native(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        let entry = self.resolve_entry(from).await?;
+        if entry.is_dir {
+            // Directories are walked and copied file by file by the VFS.
+            return Err(VfsError::Unsupported("copying a directory".to_string()));
+        }
+        let target = self.write_target(to).await?;
+        // Drive would keep two files of the same name; the contract says the copy replaces one.
+        if target.existing.is_some() {
+            self.delete_native(to).await?;
+        }
+        let body = serde_json::json!({
+            "name": target.name,
+            "parents": [target.parent.id.as_str()],
+        });
+        let url = format!("{}/files/{}/copy", self.api_base, entry.id);
+        let resp = self
+            .drive_request(
+                reqwest::Method::POST,
+                &url,
+                &[("fields", DRIVE_FILE_FIELDS), ("supportsAllDrives", "true")],
+                Some(DrivePayload::Json(Bytes::from(body.to_string()))),
+                None,
+            )
+            .await?;
+        let file = self.decode_file(resp, to, "copy").await?;
+        self.finish_write(&target, to, file).await
+    }
+
+    /// Moves or renames `from` to `to` inside Drive (`files.update`); a folder takes everything
+    /// below it along in the one request.
+    async fn rename_native(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        if from.is_root() {
+            return Err(VfsError::PermissionDenied(from.to_string()));
+        }
+        if from == to {
+            return self
+                .resolve_entry(from)
+                .await
+                .map(|entry| entry.to_meta(from));
+        }
+        let entry = self.resolve_entry(from).await?;
+        let (source_path, source_name) = parent_and_name(from);
+        if entry.is_dir && to.strip_prefix(from).is_some() {
+            return Err(VfsError::InvalidPath(format!("{to} is inside {from}")));
+        }
+        let source_parent = self.dir_entry(&source_path).await?;
+        let target = self.write_target(to).await?;
+        // A file in the way gives way, as with every other driver's move.
+        if target.existing.is_some() {
+            self.delete_native(to).await?;
+        }
+        let mut body = serde_json::json!({ "name": target.name });
+        if target.parent.id != source_parent.id {
+            body["addParents"] = serde_json::json!([target.parent.id.as_str()]);
+            body["removeParents"] = serde_json::json!([source_parent.id.as_str()]);
+        }
+        let url = format!("{}/files/{}", self.api_base, entry.id);
+        let resp = self
+            .drive_request(
+                reqwest::Method::PATCH,
+                &url,
+                &[("fields", DRIVE_FILE_FIELDS), ("supportsAllDrives", "true")],
+                Some(DrivePayload::Json(Bytes::from(body.to_string()))),
+                None,
+            )
+            .await?;
+        let file = self.decode_file(resp, to, "move").await?;
+        let entry = file.into_entry();
+        let meta = entry.to_meta(to);
+        self.invalidate_entry_tree(from).await;
+        self.entries.insert(to.as_str().to_string(), entry).await;
+        self.update_listed_children(&source_path, source_name, false)
+            .await;
+        self.update_listed_children(&target.parent_path, target.name, true)
+            .await;
+        // OpenDAL keeps its own `Path <-> FileID` map for the read fallback; none of it may
+        // outlive the subtree that moved.
+        self.drop_operator().await;
         Ok(meta)
     }
 
@@ -934,6 +1336,45 @@ impl GDriveDriver {
             .await?;
         self.decode_file(resp, path, "upload").await
     }
+}
+
+/// What a write addresses: its folder, its name and the file already there.
+struct WriteTarget<'a> {
+    parent_path: VfsPath,
+    parent: GdEntry,
+    name: &'a str,
+    existing: Option<GdEntry>,
+}
+
+/// A header value, or an internal error naming the header it was meant for.
+fn header_value(raw: &str, header: &str) -> VfsResult<reqwest::header::HeaderValue> {
+    raw.parse()
+        .map_err(|_| VfsError::Internal(format!("{header} header could not be built from {raw:?}")))
+}
+
+/// The parked upload read back in chunks of 1 MiB from wherever its cursor is, never as a whole.
+fn spooled_chunks(file: tokio::fs::File) -> ByteStream {
+    const PIECE: usize = 1024 * 1024;
+    stream::unfold(file, |mut file| async move {
+        let mut buffer = vec![0u8; PIECE];
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match file.read(&mut buffer[filled..]).await {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(err) => {
+                    let error = VfsError::Backend(format!("upload staging file failed: {err}"));
+                    return Some((Err(error), file));
+                }
+            }
+        }
+        if filled == 0 {
+            return None;
+        }
+        buffer.truncate(filled);
+        Some((Ok(Bytes::from(buffer)), file))
+    })
+    .boxed()
 }
 
 /// Splits a non-root path into its parent directory and file name.
@@ -1182,6 +1623,26 @@ impl StorageDriver for GDriveDriver {
         self.write_native(path, data).await
     }
 
+    async fn write_stream(
+        &self,
+        path: &VfsPath,
+        body: ByteStream,
+        size_hint: Option<u64>,
+    ) -> VfsResult<EntryMeta> {
+        self.ensure_token().await?;
+        self.write_stream_native(path, body, size_hint).await
+    }
+
+    async fn copy(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        self.ensure_token().await?;
+        self.copy_native(from, to).await
+    }
+
+    async fn rename(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        self.ensure_token().await?;
+        self.rename_native(from, to).await
+    }
+
     async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
         self.ensure_token().await?;
         self.mkdir_native(path).await
@@ -1204,17 +1665,21 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use axum::extract::{Path, Query, Request, State};
+    use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
     use axum::http::{header, HeaderMap, StatusCode};
     use axum::middleware::{self, Next};
     use axum::response::{IntoResponse, Response};
     use axum::routing::{get, patch, post};
     use axum::{Json, Router};
+    use futures::{stream, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::Mutex;
-    use x_disk_core::conformance::run_conformance_suite;
+    use tokio::sync::{Mutex, Notify};
+    use x_disk_core::conformance::{
+        run_conformance_suite, run_copy_move_conformance, run_streaming_conformance,
+    };
 
     use super::*;
+    use crate::spool::test_support::{assert_staging_removed, staging_files};
 
     #[tokio::test]
     async fn oauth_token_manager_fetches_caches_and_rotates_via_local_mock() {
@@ -1297,6 +1762,8 @@ mod tests {
         content: Option<Vec<u8>>,
         modified: Option<String>,
         trashed: bool,
+        /// Zero bytes the file holds beyond `content`, for sizes the mock refuses to allocate.
+        bulk: u64,
     }
 
     impl MockNode {
@@ -1307,7 +1774,16 @@ mod tests {
                 content: None,
                 modified: None,
                 trashed: false,
+                bulk: 0,
             }
+        }
+
+        /// The size Drive reports for the node.
+        fn size(&self) -> u64 {
+            self.content
+                .as_ref()
+                .map_or(0, |content| content.len() as u64)
+                + self.bulk
         }
 
         fn file(name: &str, parent: &str, content: &[u8], modified: Option<&str>) -> Self {
@@ -1367,7 +1843,7 @@ mod tests {
             } else {
                 "application/octet-stream"
             },
-            "size": node.content.as_ref().map(|content| content.len().to_string()),
+            "size": node.content.as_ref().map(|_| node.size().to_string()),
             "modifiedTime": node.modified,
         }))
     }
@@ -1385,6 +1861,43 @@ mod tests {
         fail_native: Arc<AtomicBool>,
         /// Answers the next upload with `401` without storing anything.
         reject_next_upload: Arc<AtomicBool>,
+        /// Resumable upload sessions, by the id their URI carries.
+        sessions: Arc<SessionLog>,
+        /// `files/{id}/copy` requests received.
+        copies: Arc<AtomicUsize>,
+        /// Answers the next session piece with a `503` and keeps nothing of it.
+        fail_next_piece: Arc<AtomicBool>,
+        /// Origin the URIs of upload sessions point back at.
+        origin: Arc<Mutex<String>>,
+    }
+
+    /// `(first byte, last byte, total)` of one piece of a resumable upload.
+    type SessionPiece = (Option<u64>, u64, Option<u64>);
+
+    /// What the mock saw of resumable upload sessions.
+    #[derive(Default)]
+    struct SessionLog {
+        open: Mutex<HashMap<String, MockSession>>,
+        /// `(first byte, last byte, total)` of every piece received, in arrival order.
+        chunks: Mutex<Vec<SessionPiece>>,
+        /// Bytes the sessions received so far.
+        received: Arc<AtomicUsize>,
+        /// Raised whenever a session receives a piece.
+        arrived: Arc<Notify>,
+    }
+
+    #[derive(Clone, Debug)]
+    enum SessionTarget {
+        Create { parent: String, name: String },
+        Rewrite(String),
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockSession {
+        target: SessionTarget,
+        /// The length the session was opened for, when it was announced.
+        total: Option<u64>,
+        received: Vec<u8>,
     }
 
     impl MockDrive {
@@ -1522,6 +2035,7 @@ mod tests {
         };
         if q.get("alt").map(String::as_str) == Some("media") {
             drive.media.fetch_add(1, Ordering::SeqCst);
+            let total = node.size();
             let content = node.content.unwrap_or_default();
             let range = parse_range_header(
                 headers
@@ -1529,29 +2043,36 @@ mod tests {
                     .and_then(|value| value.to_str().ok()),
             );
             let (status, start, end) = match range {
-                None => (StatusCode::OK, 0, content.len()),
-                Some((start, _)) if start >= content.len() => {
+                None => (StatusCode::OK, 0u64, total),
+                Some((start, _)) if start as u64 >= total => {
                     return (
                         StatusCode::RANGE_NOT_SATISFIABLE,
-                        [(header::CONTENT_RANGE, format!("bytes */{}", content.len()))],
+                        [(header::CONTENT_RANGE, format!("bytes */{total}"))],
                     )
                         .into_response();
                 }
                 Some((start, end)) => {
-                    let last = end.unwrap_or(content.len() - 1).min(content.len() - 1);
-                    (StatusCode::PARTIAL_CONTENT, start, last + 1)
+                    let last = end.map_or(total - 1, |end| (end as u64).min(total - 1));
+                    (StatusCode::PARTIAL_CONTENT, start as u64, last + 1)
                 }
             };
+            // The bytes the node really holds, then the bulk region as zeros.
+            let mut served = BytesMut::with_capacity((end - start) as usize);
+            let held = end.min(content.len() as u64) as usize;
+            if (start as usize) < held {
+                served.extend_from_slice(&content[start as usize..held]);
+            }
+            served.resize((end - start) as usize, 0);
             let mut response = (
                 status,
                 [(header::CONTENT_TYPE, "application/octet-stream")],
-                Bytes::copy_from_slice(&content[start..end]),
+                served.freeze(),
             )
                 .into_response();
             if status == StatusCode::PARTIAL_CONTENT {
                 response.headers_mut().insert(
                     header::CONTENT_RANGE,
-                    format!("bytes {start}-{}/{}", end - 1, content.len())
+                    format!("bytes {start}-{}/{}", end - 1, total)
                         .parse()
                         .unwrap(),
                 );
@@ -1656,14 +2177,15 @@ mod tests {
         (StatusCode::OK, Json(file)).into_response()
     }
 
-    /// `PATCH /drive/v3/files/{id}`: moves a node, and everything below it, to the trash.
+    /// `PATCH /drive/v3/files/{id}`: moves a node, and everything below it, to the trash, or
+    /// gives it a new name and other parents.
     async fn trash_file(
         State(drive): State<MockDrive>,
         Path(id): Path<String>,
         Json(body): Json<serde_json::Value>,
     ) -> Response {
         if body["trashed"] != serde_json::json!(true) {
-            return StatusCode::BAD_REQUEST.into_response();
+            return patch_file(State(drive), Path(id), Json(body)).await;
         }
         let mut state = drive.state.lock().await;
         if state.live(&id).is_none() {
@@ -1688,6 +2210,97 @@ mod tests {
         (StatusCode::OK, Json(serde_json::json!({ "id": id }))).into_response()
     }
 
+    /// `PATCH /drive/v3/files/{id}` without `trashed`: a rename, a move to other parents, or both.
+    async fn patch_file(
+        State(drive): State<MockDrive>,
+        Path(id): Path<String>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Response {
+        let mut state = drive.state.lock().await;
+        if state.live(&id).is_none() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if let Some(name) = body["name"].as_str() {
+            state.nodes.get_mut(&id).unwrap().name = name.to_string();
+        }
+        let added = body["addParents"]
+            .as_array()
+            .and_then(|parents| parents.first())
+            .and_then(|parent| parent.as_str());
+        if let Some(parent) = added {
+            if !state.live(parent).is_some_and(MockNode::is_folder) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            state.nodes.get_mut(&id).unwrap().parent = parent.to_string();
+        }
+        let file = file_json_of(&state, &id).expect("node is live");
+        (StatusCode::OK, Json(file)).into_response()
+    }
+
+    /// `POST /drive/v3/files/{id}/copy`: a file or folder, with everything below it, under a
+    /// new id inside another (or the same) folder.
+    async fn copy_file(
+        State(drive): State<MockDrive>,
+        Path(id): Path<String>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Response {
+        drive.copies.fetch_add(1, Ordering::SeqCst);
+        let (Some(name), Some(parent)) = (
+            body["name"].as_str(),
+            body["parents"]
+                .as_array()
+                .and_then(|parents| parents.first())
+                .and_then(|parent| parent.as_str()),
+        ) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let mut state = drive.state.lock().await;
+        if state.live(&id).is_none() || !state.live(parent).is_some_and(MockNode::is_folder) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        // Parents first, so that every copy finds the copy of its parent.
+        let mut tree = vec![id.clone()];
+        let mut index = 0;
+        while index < tree.len() {
+            let parent = tree[index].clone();
+            index += 1;
+            tree.extend(
+                state
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| node.parent == parent && !node.trashed)
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let mut fresh: HashMap<String, String> = HashMap::new();
+        let mut copy = None;
+        for old in tree {
+            let source = state.nodes[&old].clone();
+            let copy_parent = if old == id {
+                parent.to_string()
+            } else {
+                fresh[&source.parent].clone()
+            };
+            let new = state.insert(MockNode {
+                name: if old == id {
+                    name.to_string()
+                } else {
+                    source.name.clone()
+                },
+                parent: copy_parent,
+                content: source.content.clone(),
+                modified: source.modified.clone(),
+                trashed: false,
+                bulk: source.bulk,
+            });
+            fresh.insert(old, new.clone());
+            copy = Some(new);
+        }
+        let file = file_json_of(&state, &copy.expect("one node at least")).expect("just inserted");
+        (StatusCode::OK, Json(file)).into_response()
+    }
+
     /// `POST /upload/drive/v3/files?uploadType=multipart`: metadata and media, creates a file.
     async fn upload_multipart(
         State(drive): State<MockDrive>,
@@ -1695,6 +2308,9 @@ mod tests {
         headers: HeaderMap,
         body: Bytes,
     ) -> Response {
+        if q.get("uploadType").map(String::as_str) == Some("resumable") {
+            return open_session(State(drive), None, headers, body).await;
+        }
         if q.get("uploadType").map(String::as_str) != Some("multipart") {
             return StatusCode::BAD_REQUEST.into_response();
         }
@@ -1741,8 +2357,12 @@ mod tests {
         State(drive): State<MockDrive>,
         Path(id): Path<String>,
         Query(q): Query<HashMap<String, String>>,
+        headers: HeaderMap,
         body: Bytes,
     ) -> Response {
+        if q.get("uploadType").map(String::as_str) == Some("resumable") {
+            return open_session(State(drive), Some(id), headers, body).await;
+        }
         if q.get("uploadType").map(String::as_str) != Some("media") {
             return StatusCode::BAD_REQUEST.into_response();
         }
@@ -1760,6 +2380,184 @@ mod tests {
     /// Modification time the mock stamps on every uploaded or rewritten file.
     const UPLOAD_MTIME: &str = "2026-01-02T03:04:05.000Z";
 
+    /// Opens a resumable upload session: for a new file below the folder the metadata names
+    /// (`rewrite` is `None`), or to replace the content of the file `rewrite`.
+    async fn open_session(
+        State(drive): State<MockDrive>,
+        rewrite: Option<String>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let target = match rewrite {
+            Some(id) => {
+                if drive
+                    .state
+                    .lock()
+                    .await
+                    .live(&id)
+                    .is_none_or(MockNode::is_folder)
+                {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                SessionTarget::Rewrite(id)
+            }
+            None => {
+                let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let (Some(name), Some(parent)) = (
+                    metadata["name"].as_str(),
+                    metadata["parents"]
+                        .as_array()
+                        .and_then(|parents| parents.first())
+                        .and_then(|parent| parent.as_str()),
+                ) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let state = drive.state.lock().await;
+                if !state.live(parent).is_some_and(MockNode::is_folder) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                SessionTarget::Create {
+                    parent: parent.to_string(),
+                    name: name.to_string(),
+                }
+            }
+        };
+        let total = headers
+            .get("x-upload-content-length")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        let id = {
+            let mut state = drive.state.lock().await;
+            state.next_id += 1;
+            format!("session-{}", state.next_id)
+        };
+        let origin = drive.origin.lock().await.clone();
+        drive.sessions.open.lock().await.insert(
+            id.clone(),
+            MockSession {
+                target,
+                total,
+                received: Vec::new(),
+            },
+        );
+        (
+            StatusCode::OK,
+            [(
+                header::LOCATION,
+                format!("{origin}/upload/drive/v3/files?uploadType=resumable&upload_id={id}"),
+            )],
+        )
+            .into_response()
+    }
+
+    /// `Content-Range: bytes first-last/total`, with `*` allowed in place of the first byte
+    /// and of the total.
+    fn parse_content_range(value: &str) -> Option<(Option<u64>, u64, Option<u64>)> {
+        let (bytes, total) = value.split_once('/')?;
+        let (first, last) = bytes.strip_prefix("bytes ")?.split_once('-')?;
+        let first = if first == "*" {
+            None
+        } else {
+            Some(first.parse().ok()?)
+        };
+        let total = if total == "*" {
+            None
+        } else {
+            Some(total.parse().ok()?)
+        };
+        Some((first, last.parse().ok()?, total))
+    }
+
+    /// `PUT <session URI>`: one piece of a resumable upload. Every piece but the last is
+    /// answered with `308` and the bytes Drive holds so far.
+    async fn put_piece(
+        State(drive): State<MockDrive>,
+        Query(q): Query<HashMap<String, String>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let Some(id) = q.get("upload_id") else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Some(range) = headers
+            .get(header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_content_range)
+        else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        drive.sessions.chunks.lock().await.push(range);
+        if drive.fail_next_piece.swap(false, Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let mut sessions = drive.sessions.open.lock().await;
+        let Some(session) = sessions.get_mut(id) else {
+            return StatusCode::GONE.into_response();
+        };
+        // Pieces arrive in order and whole.
+        if range.0 != Some(session.received.len() as u64) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        session.received.extend_from_slice(&body);
+        let held = session.received.len() as u64;
+        drive
+            .sessions
+            .received
+            .fetch_add(body.len(), Ordering::SeqCst);
+        drive.sessions.arrived.notify_one();
+        if range.1 + 1 != held {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let total = session.total.or(range.2);
+        if Some(held) != total {
+            return (
+                StatusCode::PERMANENT_REDIRECT,
+                [(header::RANGE, format!("bytes=0-{}", held - 1))],
+            )
+                .into_response();
+        }
+        // The piece completed the announced length: the file comes to be.
+        let MockSession {
+            target, received, ..
+        } = sessions.remove(id).expect("held above");
+        drop(sessions);
+        let mut state = drive.state.lock().await;
+        let stored = match target {
+            SessionTarget::Create { parent, name } => state.insert(MockNode::file(
+                &name,
+                &parent,
+                &received,
+                Some(UPLOAD_MTIME),
+            )),
+            SessionTarget::Rewrite(id) => {
+                let node = state.nodes.get_mut(&id).expect("checked when opened");
+                node.content = Some(received);
+                node.bulk = 0;
+                node.modified = Some(UPLOAD_MTIME.to_string());
+                id
+            }
+        };
+        let file = file_json_of(&state, &stored).expect("just stored");
+        (StatusCode::OK, Json(file)).into_response()
+    }
+
+    /// `DELETE <session URI>`: gives up on an upload; Drive forgets what it held.
+    async fn cancel_session(
+        State(drive): State<MockDrive>,
+        Query(q): Query<HashMap<String, String>>,
+    ) -> Response {
+        match q.get("upload_id") {
+            Some(id) => drive.sessions.open.lock().await.remove(id).map(|_| ()),
+            None => None,
+        }
+        .map_or_else(
+            || StatusCode::GONE.into_response(),
+            |()| StatusCode::NO_CONTENT.into_response(),
+        )
+    }
+
     fn mock_drive_router() -> Router<MockDrive> {
         Router::new()
             .route(
@@ -1769,9 +2567,15 @@ mod tests {
                 }),
             )
             .route("/drive/v3/files/{id}", get(get_file).patch(trash_file))
+            .route("/drive/v3/files/{id}/copy", post(copy_file))
             .route("/drive/v3/files", get(list_files).post(create_folder))
-            .route("/upload/drive/v3/files", post(upload_multipart))
+            .route(
+                "/upload/drive/v3/files",
+                post(upload_multipart).put(put_piece).delete(cancel_session),
+            )
             .route("/upload/drive/v3/files/{id}", patch(upload_media))
+            // A piece of a resumable upload is a whole `RESUMABLE_CHUNK`.
+            .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
     }
 
     async fn mock_gdrive_driver() -> (GDriveDriver, MockDrive) {
@@ -1823,6 +2627,7 @@ mod tests {
             .await
             .expect("bind mock google");
         let addr = listener.local_addr().unwrap();
+        *drive.origin.lock().await = format!("http://{addr}");
         let app =
             mock_drive_router()
                 .with_state(drive.clone())
@@ -2413,6 +3218,269 @@ mod tests {
                 == "CONNECT www.googleapis.com:443 HTTP/1.1"
                 && *has_credentials),
             "{entries:?}"
+        );
+    }
+
+    /// `RESUMABLE_CHUNK` as the driver cuts it.
+    const CHUNK: usize = 8 * 1024 * 1024;
+    const MIB: usize = 1024 * 1024;
+
+    fn at(path: &str) -> VfsPath {
+        VfsPath::parse(path).unwrap()
+    }
+
+    /// `len` bytes starting at `from`: byte `i` is `i % 251`.
+    fn pattern(len: usize, from: usize) -> Bytes {
+        Bytes::from(
+            (from..from + len)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<u8>>(),
+        )
+    }
+
+    /// `payload` in `piece`-sized chunks, as an upload body.
+    fn pieces(payload: &[u8], piece: usize) -> Vec<VfsResult<Bytes>> {
+        payload
+            .chunks(piece)
+            .map(|piece| Ok(Bytes::copy_from_slice(piece)))
+            .collect()
+    }
+
+    /// A body made of `head` at once and of `tail` once `counter` has reached `threshold`:
+    /// still unfinished while its first bytes are under way. `arrived` is raised when it moves.
+    fn gated(
+        head: Bytes,
+        tail: Bytes,
+        counter: Arc<AtomicUsize>,
+        threshold: usize,
+        arrived: Arc<Notify>,
+    ) -> ByteStream {
+        let rest = async move {
+            // `notify_one` keeps a permit for a waiter that is not registered yet.
+            while counter.load(Ordering::SeqCst) < threshold {
+                arrived.notified().await;
+            }
+            Ok(tail)
+        };
+        stream::iter(vec![Ok::<_, VfsError>(head)])
+            .chain(stream::once(rest))
+            .boxed()
+    }
+
+    async fn session_pieces(drive: &MockDrive) -> Vec<SessionPiece> {
+        drive.sessions.chunks.lock().await.clone()
+    }
+
+    async fn open_sessions(drive: &MockDrive) -> usize {
+        drive.sessions.open.lock().await.len()
+    }
+
+    #[tokio::test]
+    async fn gdrive_driver_streams_uploads_in_resumable_pieces() {
+        let (driver, drive) = mock_gdrive_driver_with(HashMap::new()).await;
+        let staged = staging_files();
+        run_streaming_conformance(&driver).await;
+        assert_eq!(
+            open_sessions(&drive).await,
+            0,
+            "the upload that failed half way was cancelled"
+        );
+
+        // A sized body travels piece by piece: Drive holds the first piece while the rest of
+        // the body is still held back.
+        let size = 2 * CHUNK + 5;
+        let payload = pattern(size, 0);
+        let piece_at = drive.sessions.received.load(Ordering::SeqCst) + CHUNK;
+        let body = gated(
+            payload.slice(..CHUNK + 1),
+            payload.slice(CHUNK + 1..),
+            Arc::clone(&drive.sessions.received),
+            piece_at,
+            Arc::clone(&drive.sessions.arrived),
+        );
+        let file = at("/resumable.bin");
+        let stored = tokio::time::timeout(
+            Duration::from_secs(10),
+            driver.write_stream(&file, body, Some(size as u64)),
+        )
+        .await
+        .expect("the first piece must reach Drive before the body ends")
+        .unwrap();
+        assert_eq!(stored.size, size as u64);
+        let received = session_pieces(&drive).await;
+        assert!(
+            received.ends_with(&[
+                (Some(0), CHUNK as u64 - 1, Some(size as u64)),
+                (Some(CHUNK as u64), size as u64 - 1, Some(size as u64)),
+            ]),
+            "{received:?}"
+        );
+        assert_eq!(
+            open_sessions(&drive).await,
+            0,
+            "a finished upload closes its session"
+        );
+        assert_eq!(
+            driver
+                .read_range(&file, ReadRange::slice(CHUNK as u64, 4096))
+                .await
+                .unwrap(),
+            pattern(4096, CHUNK)
+        );
+
+        // Rewriting an existing file opens a session of its own and replaces the content.
+        let smaller = pattern(MIB + 3, 11);
+        driver
+            .write_stream(
+                &file,
+                stream::iter(pieces(&smaller, 256 * 1024)).boxed(),
+                Some(smaller.len() as u64),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            session_pieces(&drive).await.last(),
+            Some(&(
+                Some(0),
+                smaller.len() as u64 - 1,
+                Some(smaller.len() as u64)
+            ))
+        );
+        assert_eq!(
+            driver.read_range(&file, ReadRange::full()).await.unwrap(),
+            smaller
+        );
+
+        // Without a length the body is parked on disk and streamed back from there.
+        driver
+            .write_stream(
+                &file,
+                stream::iter(pieces(&smaller, 64 * 1024)).boxed(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            driver.read_range(&file, ReadRange::full()).await.unwrap(),
+            smaller
+        );
+
+        // A piece Drive turns away is sent again.
+        drive.fail_next_piece.store(true, Ordering::SeqCst);
+        let before = session_pieces(&drive).await.len();
+        driver
+            .write_stream(
+                &file,
+                stream::iter(pieces(&smaller, 64 * 1024)).boxed(),
+                Some(smaller.len() as u64),
+            )
+            .await
+            .unwrap();
+        let attempts = session_pieces(&drive).await[before..]
+            .iter()
+            .filter(|piece| piece.0 == Some(0))
+            .count();
+        assert!(attempts >= 2, "the piece went out {attempts} times");
+
+        // A body longer than announced is refused and changes nothing.
+        let longer = stream::iter(pieces(&smaller, 64 * 1024)).boxed();
+        assert!(driver
+            .write_stream(&file, longer, Some(MIB as u64))
+            .await
+            .is_err());
+        assert_eq!(
+            driver.read_range(&file, ReadRange::full()).await.unwrap(),
+            smaller,
+            "nothing of the refused body was stored"
+        );
+        assert_eq!(
+            open_sessions(&drive).await,
+            0,
+            "the refused upload was cancelled"
+        );
+        assert_staging_removed(staged).await;
+    }
+
+    #[tokio::test]
+    async fn gdrive_driver_copies_and_moves_inside_drive() {
+        // One file stands in for a large one: its first megabyte are real bytes, the rest is
+        // a size the mock holds without allocating it.
+        let huge = 1 << 30;
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            "id-huge".to_string(),
+            MockNode {
+                name: "huge.bin".to_string(),
+                parent: "root".to_string(),
+                content: Some(pattern(MIB, 0).to_vec()),
+                modified: None,
+                trashed: false,
+                bulk: huge - MIB as u64,
+            },
+        );
+        let (driver, drive) = mock_gdrive_driver_with(nodes).await;
+        run_copy_move_conformance(&driver).await;
+
+        // A copy is one `files.copy` request and a move one `files.update`: a gigabyte changes
+        // place without a single download.
+        let (downloads, copies) = (
+            drive.media.load(Ordering::SeqCst),
+            drive.copies.load(Ordering::SeqCst),
+        );
+        let copied = driver
+            .copy(&at("/huge.bin"), &at("/copy.bin"))
+            .await
+            .unwrap();
+        assert_eq!(copied.size, huge);
+        let moved = driver
+            .rename(&at("/copy.bin"), &at("/moved.bin"))
+            .await
+            .unwrap();
+        assert_eq!(moved.size, huge);
+        assert_eq!(drive.media.load(Ordering::SeqCst), downloads);
+        assert_eq!(drive.copies.load(Ordering::SeqCst), copies + 1);
+        assert!(matches!(
+            driver.stat(&at("/copy.bin")).await,
+            Err(VfsError::NotFound(_))
+        ));
+
+        assert_eq!(driver.stat(&at("/huge.bin")).await.unwrap().size, huge);
+        assert_eq!(
+            drive.media.load(Ordering::SeqCst),
+            downloads,
+            "copying and moving must not read the bytes"
+        );
+        assert_eq!(
+            driver
+                .read_range(&at("/moved.bin"), ReadRange::slice(MIB as u64, 4096))
+                .await
+                .unwrap(),
+            Bytes::from(vec![0u8; 4096]),
+            "the bulk region moved along as zeros"
+        );
+        let downloads = drive.media.load(Ordering::SeqCst);
+        // Moving a folder takes its children along in the same request.
+        driver.mkdir(&at("/from")).await.unwrap();
+        driver
+            .write(&at("/from/leaf.txt"), Bytes::from_static(b"leaf"))
+            .await
+            .unwrap();
+        driver.mkdir(&at("/to")).await.unwrap();
+        driver
+            .rename(&at("/from"), &at("/to/renamed"))
+            .await
+            .unwrap();
+        assert_eq!(
+            drive.media.load(Ordering::SeqCst),
+            downloads,
+            "copying and moving must not read the bytes"
+        );
+        assert_eq!(
+            driver
+                .read_range(&at("/to/renamed/leaf.txt"), ReadRange::full())
+                .await
+                .unwrap(),
+            Bytes::from_static(b"leaf")
         );
     }
 }

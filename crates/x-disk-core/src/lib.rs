@@ -11,9 +11,9 @@ pub mod vault;
 pub mod conformance;
 
 pub use auth::{AuthMethod, AuthStatus, GatewayAuth, SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECS};
-pub use driver::{DriverFactory, StorageDriver};
+pub use driver::{ByteStream, DriverFactory, StorageDriver};
 pub use path::VfsPath;
-pub use router::{CacheMode, VfsService};
+pub use router::{CacheMode, VfsService, GATEWAY_CHUNK};
 pub use store::{detect_database_kind, PersistedMount, SecretStore, SqlSecretStore};
 pub use vault::{derive_master_key, CredentialVault};
 

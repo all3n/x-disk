@@ -1,16 +1,18 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::StreamExt;
 use moka::future::Cache;
-use reqwest::header::{COOKIE, ORIGIN, RANGE, REFERER, USER_AGENT};
-use reqwest::Client;
+use reqwest::header::{CONTENT_LENGTH, COOKIE, ORIGIN, RANGE, REFERER, USER_AGENT};
+use reqwest::{Body, Client};
 use serde::Deserialize;
+use tokio::io::AsyncSeekExt;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
-use x_disk_core::{StorageDriver, VfsPath};
+use x_disk_core::{ByteStream, StorageDriver, VfsPath};
 use x_disk_spec::{
     DriverCapabilities, DriverKind, EntryKind, EntryMeta, ProxyProfile, QuarkDriverConfig,
     ReadRange, SecretString, VfsError, VfsResult,
@@ -20,6 +22,7 @@ use x_disk_spec::{
 mod conformance;
 
 use crate::proxy::build_http_client;
+use crate::spool::{spool_body, StagingFile};
 
 const DEFAULT_QUARK_API_BASE: &str = "https://drive-pc.quark.cn";
 const DEFAULT_QUARK_REFERER: &str = "https://pan.quark.cn/";
@@ -32,6 +35,9 @@ const QUARK_PAGE_SIZE: usize = 200;
 const MAX_LIST_PAGES: usize = 500;
 /// Freshness window for path -> `fid` / metadata entries, matching the VFS metadata TTL.
 const ENTRY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+/// How often a copy or move task is asked for its result, and how long that may go on.
+const TASK_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const TASK_POLL_LIMIT: usize = 1200;
 
 #[derive(Debug, Clone)]
 struct QuarkEntry {
@@ -102,6 +108,52 @@ struct QuarkCreateData {
     fid: Option<String>,
     upload_url: Option<String>,
     task_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QuarkTaskResp {
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    status: i64,
+    #[serde(default)]
+    message: Option<String>,
+    data: Option<QuarkTaskData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QuarkTaskData {
+    #[serde(default)]
+    finish: bool,
+    #[serde(default)]
+    task_resp: QuarkTaskResult,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QuarkTaskResult {
+    #[serde(default)]
+    list: Vec<QuarkTaskItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QuarkTaskItem {
+    status: i64,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// A child of a folder as a listing just reported it.
+#[derive(Clone, Debug)]
+struct ListedChild {
+    path: VfsPath,
+    entry: QuarkEntry,
+}
+
+/// What an upload sends to its upload URL.
+enum UploadBody {
+    Memory(Bytes),
+    Stream(ByteStream),
+    File(tokio::fs::File),
 }
 
 /// Native Rust Quark Netdisk storage driver with Cookie keepalive heartbeat alerts
@@ -386,6 +438,319 @@ impl QuarkDriver {
             .ok_or_else(|| VfsError::NotFound(path.to_string()))
     }
 
+    /// Makes sure a file may be stored at `path`: not the root, a directory as the parent and
+    /// no directory in the way. Returns the parent's `fid` and the file name.
+    async fn ensure_writable(&self, path: &VfsPath) -> VfsResult<(String, String)> {
+        if path.is_root() {
+            return Err(VfsError::IsADirectory(path.to_string()));
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| VfsError::InvalidPath(path.to_string()))?;
+        let parent_entry = self.resolve_entry(&parent).await?;
+        if !parent_entry.is_dir {
+            return Err(VfsError::NotADirectory(parent.to_string()));
+        }
+        // A folder cannot be replaced by a file. Listing the folder once makes its children
+        // authoritative in `entry_cache`, which this driver keeps current with its own changes.
+        if !self.listed_dirs.contains_key(parent.as_str()) {
+            self.list_by_fid(&parent, &parent_entry.fid).await?;
+        }
+        if self
+            .entry_cache
+            .get(path.as_str())
+            .await
+            .is_some_and(|entry| entry.is_dir)
+        {
+            return Err(VfsError::IsADirectory(path.to_string()));
+        }
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| VfsError::InvalidPath(path.to_string()))?;
+        Ok((parent_entry.fid, file_name.to_string()))
+    }
+
+    /// Announces an upload of `size` bytes to `path`, sends `body` to the upload URL and files
+    /// the result under its folder.
+    async fn store(&self, path: &VfsPath, size: u64, body: UploadBody) -> VfsResult<EntryMeta> {
+        let (parent_fid, file_name) = self.ensure_writable(path).await?;
+
+        let pre_url = format!("{}/1/clouddrive/file/upload/pre", self.api_base);
+        let pre_resp = self
+            .apply_quark_headers(self.http.post(&pre_url))
+            .query(&[("pr", "ucpro"), ("fr", "pc")])
+            .json(&serde_json::json!({
+                "pdir_fid": parent_fid,
+                "file_name": file_name,
+                "size": size,
+                "format_type": "application/octet-stream"
+            }))
+            .send()
+            .await
+            .map_err(|e| VfsError::Backend(format!("quark upload pre failed: {e}")))?;
+        let pre_parsed: QuarkGenericResp = pre_resp
+            .json()
+            .await
+            .map_err(|e| VfsError::Backend(format!("quark upload pre JSON invalid: {e}")))?;
+        check_quark_status(
+            pre_parsed.code,
+            pre_parsed.status,
+            pre_parsed.message.as_deref(),
+        )?;
+
+        let data_obj = pre_parsed.data.ok_or_else(|| {
+            VfsError::Unsupported("quark upload pre returned no data".to_string())
+        })?;
+        let upload_url = data_obj.upload_url.ok_or_else(|| {
+            VfsError::Unsupported("quark upload requires signed upload_url".to_string())
+        })?;
+        let fid = data_obj.fid.unwrap_or_default();
+
+        // A stream is only as long as the caller said: count what leaves, the length was announced.
+        let sent = Arc::new(AtomicU64::new(0));
+        let streamed = matches!(body, UploadBody::Stream(_));
+        let request = match body {
+            UploadBody::Memory(data) => self.http.put(&upload_url).body(data),
+            UploadBody::Stream(body) => {
+                let sent = Arc::clone(&sent);
+                let counted = body.inspect(move |chunk| {
+                    if let Ok(chunk) = chunk {
+                        sent.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+                    }
+                });
+                self.http
+                    .put(&upload_url)
+                    .header(CONTENT_LENGTH, size)
+                    .body(Body::wrap_stream(counted))
+            }
+            UploadBody::File(file) => self
+                .http
+                .put(&upload_url)
+                .header(CONTENT_LENGTH, size)
+                .body(Body::from(file)),
+        };
+        let put_resp = request
+            .send()
+            .await
+            .map_err(|e| VfsError::Backend(format!("quark upload PUT failed: {e}")))?;
+        if !put_resp.status().is_success() {
+            return Err(VfsError::Backend(format!(
+                "quark upload PUT returned HTTP {}",
+                put_resp.status()
+            )));
+        }
+        if streamed && sent.load(Ordering::SeqCst) != size {
+            // Nothing is filed, so the announced upload is simply left behind.
+            return Err(VfsError::Backend(format!(
+                "upload body held {} bytes, {size} were announced",
+                sent.load(Ordering::SeqCst)
+            )));
+        }
+
+        let finish_url = format!("{}/1/clouddrive/file/upload/finish", self.api_base);
+        let fin_resp = self
+            .apply_quark_headers(self.http.post(&finish_url))
+            .query(&[("pr", "ucpro"), ("fr", "pc")])
+            .json(&serde_json::json!({
+                "obj_key": fid,
+                "task_id": data_obj.task_id,
+            }))
+            .send()
+            .await
+            .map_err(|e| VfsError::Backend(format!("quark upload finish failed: {e}")))?;
+        if !fin_resp.status().is_success() {
+            return Err(VfsError::Backend(format!(
+                "quark upload finish returned HTTP {}",
+                fin_resp.status()
+            )));
+        }
+
+        let entry = QuarkEntry {
+            fid,
+            size,
+            is_dir: false,
+            updated_at_ms: None,
+        };
+        self.entry_cache
+            .insert(path.as_str().to_string(), entry.clone())
+            .await;
+        Ok(entry_to_meta(path, &entry))
+    }
+
+    /// The folder `to` lands in and its path: the parent must be a directory and `to` must
+    /// not be one.
+    async fn transfer_target(&self, to: &VfsPath) -> VfsResult<(String, VfsPath)> {
+        let parent = to
+            .parent()
+            .ok_or_else(|| VfsError::InvalidPath(to.to_string()))?;
+        let parent_entry = self.resolve_entry(&parent).await?;
+        if !parent_entry.is_dir {
+            return Err(VfsError::NotADirectory(parent.to_string()));
+        }
+        if self.resolve_entry(to).await.is_ok_and(|entry| entry.is_dir) {
+            return Err(VfsError::IsADirectory(to.to_string()));
+        }
+        Ok((parent_entry.fid, parent))
+    }
+
+    /// Removes whatever file sits at `to`, because a copy or a move never replaces one. A
+    /// directory in the way was refused before, and `to` being the source itself is left alone.
+    async fn clear_the_way(&self, to: &VfsPath, source_fid: &str) -> VfsResult<()> {
+        match self.resolve_entry(to).await {
+            Ok(existing) if existing.fid != source_fid => self.delete(to).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// Lists `dir` once more and returns its children as they are now.
+    async fn children_of(&self, dir: &VfsPath, dir_fid: &str) -> VfsResult<Vec<ListedChild>> {
+        let listed = self.list_by_fid(dir, dir_fid).await?;
+        let mut children = Vec::with_capacity(listed.len());
+        for meta in listed {
+            // The listing has just cached every child under its path.
+            let entry = self
+                .entry_cache
+                .get(meta.path.as_str())
+                .await
+                .ok_or_else(|| {
+                    VfsError::Internal(format!("{} is missing from the entry cache", meta.path))
+                })?;
+            children.push(ListedChild {
+                path: VfsPath::parse(&meta.path)?,
+                entry,
+            });
+        }
+        Ok(children)
+    }
+
+    /// Renames one file or folder in place (`file/rename`).
+    async fn rename_entry(&self, fid: &str, new_name: &str) -> VfsResult<()> {
+        let url = format!("{}/1/clouddrive/file/rename", self.api_base);
+        let resp = self
+            .send_checked(
+                self.apply_quark_headers(self.http.post(&url))
+                    .query(&[("pr", "ucpro"), ("fr", "pc")])
+                    .json(&serde_json::json!({ "fid": fid, "file_name": new_name })),
+                "rename",
+            )
+            .await?;
+        let parsed: QuarkGenericResp = resp
+            .json()
+            .await
+            .map_err(|e| VfsError::Backend(format!("quark rename JSON invalid: {e}")))?;
+        self.note_expiry(check_quark_status(
+            parsed.code,
+            parsed.status,
+            parsed.message.as_deref(),
+        ))
+    }
+
+    /// Starts a server-side copy or move and returns the task the API works on it in, when it
+    /// does not finish the request at once.
+    async fn start_task(&self, kind: &str, body: serde_json::Value) -> VfsResult<Option<String>> {
+        let url = format!("{}/1/clouddrive/file/{kind}", self.api_base);
+        let resp = self
+            .send_checked(
+                self.apply_quark_headers(self.http.post(&url))
+                    .query(&[("pr", "ucpro"), ("fr", "pc")])
+                    .json(&body),
+                kind,
+            )
+            .await?;
+        let parsed: QuarkGenericResp = resp
+            .json()
+            .await
+            .map_err(|e| VfsError::Backend(format!("quark {kind} JSON invalid: {e}")))?;
+        self.note_expiry(check_quark_status(
+            parsed.code,
+            parsed.status,
+            parsed.message.as_deref(),
+        ))?;
+        Ok(parsed.data.and_then(|data| data.task_id))
+    }
+
+    /// Asks for the outcome of the `kind` task `task_id` until the API reports it finished, and
+    /// fails when any entry of the task did.
+    async fn wait_task(&self, task_id: Option<&str>, kind: &str) -> VfsResult<()> {
+        let Some(task_id) = task_id else {
+            return Ok(());
+        };
+        let url = format!("{}/1/clouddrive/task", self.api_base);
+        for _ in 0..TASK_POLL_LIMIT {
+            let resp = self
+                .send_checked(
+                    self.apply_quark_headers(self.http.get(&url)).query(&[
+                        ("pr", "ucpro"),
+                        ("fr", "pc"),
+                        ("task_id", task_id),
+                        ("retry_index", "0"),
+                    ]),
+                    "task",
+                )
+                .await?;
+            let parsed: QuarkTaskResp = resp
+                .json()
+                .await
+                .map_err(|e| VfsError::Backend(format!("quark task JSON invalid: {e}")))?;
+            self.note_expiry(check_quark_status(
+                parsed.code,
+                parsed.status,
+                parsed.message.as_deref(),
+            ))?;
+            let Some(data) = parsed.data else {
+                continue;
+            };
+            if !data.finish {
+                tokio::time::sleep(TASK_POLL_INTERVAL).await;
+                continue;
+            }
+            for item in data.task_resp.list {
+                if item.status != 200 {
+                    return Err(VfsError::Backend(format!(
+                        "quark {kind} task failed with status {}: {}",
+                        item.status,
+                        item.message.as_deref().unwrap_or("no detail")
+                    )));
+                }
+            }
+            return Ok(());
+        }
+        Err(VfsError::Backend(format!(
+            "quark {kind} task {task_id} did not finish in time"
+        )))
+    }
+
+    /// Sends `request` and refuses an expired Cookie or a failed status alike.
+    async fn send_checked(
+        &self,
+        request: reqwest::RequestBuilder,
+        what: &str,
+    ) -> VfsResult<reqwest::Response> {
+        let resp = request
+            .send()
+            .await
+            .map_err(|e| VfsError::Backend(format!("quark {what} failed: {e}")))?;
+        let status = resp.status();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            self.mark_expired();
+            return Err(VfsError::AuthExpired(format!("quark {what} HTTP {status}")));
+        }
+        if !status.is_success() {
+            return Err(VfsError::Backend(format!(
+                "quark {what} returned HTTP {status}"
+            )));
+        }
+        Ok(resp)
+    }
+
+    /// Flags the Cookie as expired when `result` says the API rejected it.
+    fn note_expiry(&self, result: VfsResult<()>) -> VfsResult<()> {
+        if matches!(result, Err(VfsError::AuthExpired(_))) {
+            self.mark_expired();
+        }
+        result
+    }
+
     /// Drops the cached entry of `path` and, because removing a directory removes its children
     /// as well, every cached descendant.
     async fn invalidate_entry_tree(&self, path: &VfsPath) {
@@ -569,106 +934,146 @@ impl StorageDriver for QuarkDriver {
     }
 
     async fn write(&self, path: &VfsPath, data: Bytes) -> VfsResult<EntryMeta> {
-        if path.is_root() {
-            return Err(VfsError::IsADirectory(path.to_string()));
+        let size = data.len() as u64;
+        self.store(path, size, UploadBody::Memory(data)).await
+    }
+
+    /// Streams `body` into `path`. `upload/pre` has to announce the length up front: a body that
+    /// arrives without one is parked on disk first, while a sized body travels straight on to
+    /// the upload URL, chunk by chunk.
+    async fn write_stream(
+        &self,
+        path: &VfsPath,
+        mut body: ByteStream,
+        size_hint: Option<u64>,
+    ) -> VfsResult<EntryMeta> {
+        match size_hint {
+            Some(size) => self.store(path, size, UploadBody::Stream(body)).await,
+            None => {
+                self.ensure_writable(path).await?;
+                let staging = StagingFile::in_temp_dir().await?;
+                let mut file = staging.open().await?;
+                let size = spool_body(&mut file, &mut body).await?;
+                file.rewind().await.map_err(spool_err)?;
+                self.store(path, size, UploadBody::File(file)).await
+            }
         }
-        let parent = path
+    }
+
+    /// Copies the file `from` to `to` inside the account: a `file/copy` task the API works on
+    /// by itself, so no byte is downloaded to serve the copy.
+    async fn copy(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        let entry = self.resolve_entry(from).await?;
+        if entry.is_dir {
+            // Directories are walked and copied file by file by the VFS.
+            return Err(VfsError::Unsupported("copying a directory".to_string()));
+        }
+        let (dest_fid, dest_dir) = self.transfer_target(to).await?;
+        // Quark keeps one entry per name, and so does this driver's cache: the copy is the
+        // entry that appears under the folder during the task.
+        let before = self.children_of(&dest_dir, &dest_fid).await?;
+        self.clear_the_way(to, &entry.fid).await?;
+
+        let source_dir = from
             .parent()
-            .ok_or_else(|| VfsError::InvalidPath(path.to_string()))?;
-        let parent_entry = self.resolve_entry(&parent).await?;
-        if !parent_entry.is_dir {
-            return Err(VfsError::NotADirectory(parent.to_string()));
-        }
-        // A folder cannot be replaced by a file. Listing the folder once makes its children
-        // authoritative in `entry_cache`, which this driver keeps current with its own changes.
-        if !self.listed_dirs.contains_key(parent.as_str()) {
-            self.list_by_fid(&parent, &parent_entry.fid).await?;
-        }
-        if self
-            .entry_cache
-            .get(path.as_str())
-            .await
-            .is_some_and(|entry| entry.is_dir)
-        {
-            return Err(VfsError::IsADirectory(path.to_string()));
-        }
-        let file_name = path
-            .file_name()
-            .ok_or_else(|| VfsError::InvalidPath(path.to_string()))?;
+            .ok_or_else(|| VfsError::InvalidPath(from.to_string()))?;
+        let task = self
+            .start_task(
+                "copy",
+                serde_json::json!({
+                    "action_type": 1,
+                    "filelist": [entry.fid],
+                    "to_pdir_fid": dest_fid,
+                    "pdir_fid": self.resolve_entry(&source_dir).await?.fid,
+                    "exclude_fids": [],
+                    "newname": to.file_name().unwrap_or_default(),
+                }),
+            )
+            .await?;
+        self.wait_task(task.as_deref(), "copy").await?;
 
-        let pre_url = format!("{}/1/clouddrive/file/upload/pre", self.api_base);
-        let pre_resp = self
-            .apply_quark_headers(self.http.post(&pre_url))
-            .query(&[("pr", "ucpro"), ("fr", "pc")])
-            .json(&serde_json::json!({
-                "pdir_fid": parent_entry.fid,
-                "file_name": file_name,
-                "size": data.len(),
-                "format_type": "application/octet-stream"
-            }))
-            .send()
-            .await
-            .map_err(|e| VfsError::Backend(format!("quark upload pre failed: {e}")))?;
-        let pre_parsed: QuarkGenericResp = pre_resp
-            .json()
-            .await
-            .map_err(|e| VfsError::Backend(format!("quark upload pre JSON invalid: {e}")))?;
-        check_quark_status(
-            pre_parsed.code,
-            pre_parsed.status,
-            pre_parsed.message.as_deref(),
-        )?;
-
-        let data_obj = pre_parsed.data.ok_or_else(|| {
-            VfsError::Unsupported("quark upload pre returned no data".to_string())
-        })?;
-        let upload_url = data_obj.upload_url.ok_or_else(|| {
-            VfsError::Unsupported("quark upload requires signed upload_url".to_string())
-        })?;
-        let fid = data_obj.fid.unwrap_or_default();
-
-        let put_resp = self
-            .http
-            .put(&upload_url)
-            .body(data.clone())
-            .send()
-            .await
-            .map_err(|e| VfsError::Backend(format!("quark upload PUT failed: {e}")))?;
-        if !put_resp.status().is_success() {
+        let after = self.children_of(&dest_dir, &dest_fid).await?;
+        let copied = after
+            .iter()
+            .filter(|child| {
+                !before
+                    .iter()
+                    .any(|known| known.entry.fid == child.entry.fid)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let [copied] = copied.as_slice() else {
             return Err(VfsError::Backend(format!(
-                "quark upload PUT returned HTTP {}",
-                put_resp.status()
+                "quark copy left {} new entries in {dest_dir}",
+                copied.len()
             )));
-        }
-
-        let finish_url = format!("{}/1/clouddrive/file/upload/finish", self.api_base);
-        let fin_resp = self
-            .apply_quark_headers(self.http.post(&finish_url))
-            .query(&[("pr", "ucpro"), ("fr", "pc")])
-            .json(&serde_json::json!({
-                "obj_key": fid,
-                "task_id": data_obj.task_id,
-            }))
-            .send()
-            .await
-            .map_err(|e| VfsError::Backend(format!("quark upload finish failed: {e}")))?;
-        if !fin_resp.status().is_success() {
-            return Err(VfsError::Backend(format!(
-                "quark upload finish returned HTTP {}",
-                fin_resp.status()
-            )));
-        }
-
-        let entry = QuarkEntry {
-            fid,
-            size: data.len() as u64,
-            is_dir: false,
-            updated_at_ms: None,
         };
+        let mut copied = copied.clone();
+        // A server that ignored the requested name kept the source's.
+        if copied.entry.fid != entry.fid && copied.path != *to {
+            self.rename_entry(&copied.entry.fid, to.file_name().unwrap_or_default())
+                .await?;
+            copied = self
+                .children_of(&dest_dir, &dest_fid)
+                .await?
+                .into_iter()
+                .find(|child| child.entry.fid == copied.entry.fid)
+                .ok_or_else(|| VfsError::NotFound(to.to_string()))?;
+        }
         self.entry_cache
-            .insert(path.as_str().to_string(), entry.clone())
+            .insert(to.as_str().to_string(), copied.entry.clone())
             .await;
-        Ok(entry_to_meta(path, &entry))
+        Ok(entry_to_meta(to, &copied.entry))
+    }
+
+    /// Moves or renames `from` to `to` inside the account: a `file/rename` request when only
+    /// the name changes, otherwise a `file/move` task followed by the rename.
+    async fn rename(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        if from.is_root() {
+            return Err(VfsError::PermissionDenied(from.to_string()));
+        }
+        if from == to {
+            return self.stat(from).await;
+        }
+        let entry = self.resolve_entry(from).await?;
+        if entry.is_dir && to.strip_prefix(from).is_some() {
+            return Err(VfsError::InvalidPath(format!("{to} is inside {from}")));
+        }
+        let (dest_fid, dest_dir) = self.transfer_target(to).await?;
+        self.clear_the_way(to, &entry.fid).await?;
+
+        let source_dir = from
+            .parent()
+            .ok_or_else(|| VfsError::InvalidPath(from.to_string()))?;
+        let new_name = to.file_name().unwrap_or_default().to_string();
+        if source_dir == dest_dir {
+            self.rename_entry(&entry.fid, &new_name).await?;
+        } else {
+            let task = self
+                .start_task(
+                    "move",
+                    serde_json::json!({
+                        "action_type": 1,
+                        "filelist": [entry.fid],
+                        "to_pdir_fid": dest_fid,
+                        "pdir_fid": self.resolve_entry(&source_dir).await?.fid,
+                        "exclude_fids": [],
+                    }),
+                )
+                .await?;
+            self.wait_task(task.as_deref(), "move").await?;
+            if from.file_name() != to.file_name() {
+                self.rename_entry(&entry.fid, &new_name).await?;
+            }
+        }
+        self.invalidate_entry_tree(from).await;
+        // Everything that changed now sits under the destination folder: list it once.
+        self.children_of(&dest_dir, &dest_fid).await?;
+        self.entry_cache
+            .get(to.as_str())
+            .await
+            .map(|entry| entry_to_meta(to, &entry))
+            .ok_or_else(|| VfsError::NotFound(to.to_string()))
     }
 
     async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
@@ -839,6 +1244,10 @@ fn check_quark_status(code: i64, status: i64, msg: Option<&str>) -> VfsResult<()
         "quark API error code={code} status={status}: {}",
         msg.unwrap_or("unknown")
     )))
+}
+
+fn spool_err(err: std::io::Error) -> VfsError {
+    VfsError::Backend(format!("upload staging file failed: {err}"))
 }
 
 fn entry_to_meta(path: &VfsPath, entry: &QuarkEntry) -> EntryMeta {

@@ -9,11 +9,12 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
-use bytes::Bytes;
+use futures::{stream, StreamExt};
+
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, warn};
 use x_disk_core::auth::www_authenticate;
-use x_disk_core::{GatewayAuth, VfsPath, VfsService};
+use x_disk_core::{ByteStream, GatewayAuth, VfsPath, VfsService, GATEWAY_CHUNK};
 use x_disk_spec::{EntryKind, EntryMeta, ReadRange, ReadRoute, VfsError, VfsResult};
 
 const SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -109,11 +110,15 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
             .await
         }
         "PUT" => {
-            let body_bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
-                Ok(b) => b,
-                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-            };
-            match state.vfs.write(&vfs_path, body_bytes).await {
+            // `204 No Content` for an overwritten resource, `201 Created` for a new one.
+            let existed = state.vfs.stat(&vfs_path).await.is_ok();
+            let size_hint = content_length(req.headers());
+            let outcome = state
+                .vfs
+                .write_stream(&vfs_path, into_byte_stream(req.into_body()), size_hint)
+                .await;
+            match outcome {
+                Ok(_) if existed => StatusCode::NO_CONTENT.into_response(),
                 Ok(_) => StatusCode::CREATED.into_response(),
                 Err(err) => vfs_error_response(&err),
             }
@@ -213,18 +218,7 @@ async fn handle_get_or_head(
                 .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
         };
         let length = end - start + 1;
-        let data = if head_only {
-            Bytes::new()
-        } else {
-            match state
-                .vfs
-                .read_range(vfs_path, ReadRange::slice(start, length))
-                .await
-            {
-                Ok(b) => b,
-                Err(err) => return vfs_error_response(&err),
-            }
-        };
+        let body = response_body(state, vfs_path, head_only, start, length);
 
         let mut builder = Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
@@ -242,18 +236,11 @@ async fn handle_get_or_head(
             builder = builder.header(header::CONTENT_DISPOSITION, disp);
         }
         return builder
-            .body(Body::from(data))
+            .body(body)
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
-    let data = if head_only {
-        Bytes::new()
-    } else {
-        match state.vfs.read_range(vfs_path, ReadRange::full()).await {
-            Ok(b) => b,
-            Err(err) => return vfs_error_response(&err),
-        }
-    };
+    let body = response_body(state, vfs_path, head_only, 0, total);
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
@@ -267,8 +254,70 @@ async fn handle_get_or_head(
         builder = builder.header(header::CONTENT_DISPOSITION, disp);
     }
     builder
-        .body(Body::from(data))
+        .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// The bytes `[offset, offset + length)` of `path` as a response body, or none for `HEAD`.
+/// The bytes are read one gateway chunk at a time, so a download never holds more than that
+/// chunk however large the file is.
+fn response_body(
+    state: &WebDavState,
+    path: &VfsPath,
+    head_only: bool,
+    offset: u64,
+    length: u64,
+) -> Body {
+    if head_only || length == 0 {
+        return Body::empty();
+    }
+    let vfs = Arc::clone(&state.vfs);
+    let chunks = stream::unfold(
+        (path.clone(), offset, length),
+        move |(path, offset, left)| {
+            let vfs = Arc::clone(&vfs);
+            async move {
+                if left == 0 {
+                    return None;
+                }
+                let range = ReadRange::slice(offset, GATEWAY_CHUNK.min(left));
+                match vfs.read_range(&path, range).await {
+                    Ok(chunk) => {
+                        let read = chunk.len() as u64;
+                        Some((
+                            Ok::<_, std::io::Error>(chunk),
+                            (path, offset + read, left - read),
+                        ))
+                    }
+                    // The status line and `Content-Length` are already sent: a failed read can
+                    // only end the body short, which every client reports as a truncated download.
+                    Err(err) => {
+                        warn!(path = %path, offset, error = %err, "download stream ended early");
+                        None
+                    }
+                }
+            }
+        },
+    );
+    Body::from_stream(chunks)
+}
+
+/// `Content-Length` when the client declared it.
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The request body as an ordered chunk stream; a transport failure aborts the upload.
+fn into_byte_stream(body: Body) -> ByteStream {
+    body.into_data_stream()
+        .map(|chunk| chunk.map_err(|err| VfsError::Backend(format!("request body failed: {err}"))))
+        .boxed()
 }
 
 async fn handle_copy_or_move(
@@ -291,39 +340,47 @@ async fn handle_copy_or_move(
         .map(|v| !v.eq_ignore_ascii_case("F"))
         .unwrap_or(true);
 
-    let src_meta = match state.vfs.stat(src_path).await {
-        Ok(m) => m,
+    let dest_existed = match state.vfs.stat(&dest_path).await {
+        Ok(_) => true,
+        Err(VfsError::NotFound(_)) => false,
         Err(err) => return vfs_error_response(&err),
     };
-    if src_meta.kind == EntryKind::Directory {
-        return vfs_error_response(&VfsError::Unsupported(
-            "recursive directory COPY/MOVE is not supported yet".to_string(),
-        ));
-    }
-
-    let dest_existed = state.vfs.stat(&dest_path).await.is_ok();
     if dest_existed && !overwrite {
         return StatusCode::PRECONDITION_FAILED.into_response();
     }
-
-    let data = match state.vfs.read_range(src_path, ReadRange::full()).await {
-        Ok(b) => b,
-        Err(err) => return vfs_error_response(&err),
+    let status = |dest_existed: bool| {
+        if dest_existed {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::CREATED
+        }
     };
-    if let Err(err) = state.vfs.write(&dest_path, data).await {
-        return vfs_error_response(&err);
-    }
 
-    if is_move && src_path != &dest_path {
-        if let Err(err) = state.vfs.delete(src_path).await {
-            return vfs_error_response(&err);
+    // `Depth: 0` on a COPY recreates the collection alone, without its members.
+    if !is_move && headers.get("Depth").and_then(|v| v.to_str().ok()) == Some("0") {
+        let is_collection = state
+            .vfs
+            .stat(src_path)
+            .await
+            .is_ok_and(|meta| meta.kind == EntryKind::Directory);
+        if is_collection {
+            return match state.vfs.mkdir(&dest_path).await {
+                Ok(_) | Err(VfsError::AlreadyExists(_)) => status(dest_existed).into_response(),
+                Err(err) => vfs_error_response(&err),
+            };
         }
     }
 
-    if dest_existed {
-        StatusCode::NO_CONTENT.into_response()
+    // The VFS copies or moves inside the backend when it can and otherwise streams the
+    // bytes in bounded chunks, directories included.
+    let outcome = if is_move {
+        state.vfs.rename(src_path, &dest_path).await
     } else {
-        StatusCode::CREATED.into_response()
+        state.vfs.copy(src_path, &dest_path).await
+    };
+    match outcome {
+        Ok(_) => status(dest_existed).into_response(),
+        Err(err) => vfs_error_response(&err),
     }
 }
 
@@ -551,7 +608,10 @@ fn vfs_error_response(err: &VfsError) -> Response {
 mod tests {
     use std::collections::BTreeMap;
 
+    use std::sync::Mutex as StdMutex;
+
     use async_trait::async_trait;
+    use bytes::{Bytes, BytesMut};
     use http_body_util::BodyExt;
     use tokio::sync::RwLock;
     use tower::ServiceExt;
@@ -569,6 +629,10 @@ mod tests {
     struct MockDriver {
         nodes: RwLock<BTreeMap<String, Node>>,
         direct_url: Option<String>,
+        /// `(offset, length)` of every ranged read, in order.
+        reads: StdMutex<Vec<(u64, Option<u64>)>>,
+        /// The chunk sizes of every streamed upload, in order, with the size hint it carried.
+        uploads: StdMutex<(Vec<usize>, Vec<Option<u64>>)>,
     }
 
     impl MockDriver {
@@ -578,7 +642,19 @@ mod tests {
             Self {
                 nodes: RwLock::new(nodes),
                 direct_url,
+                reads: StdMutex::new(Vec::new()),
+                uploads: StdMutex::new((Vec::new(), Vec::new())),
             }
+        }
+
+        /// `(offset, length)` of every ranged read so far.
+        fn reads(&self) -> Vec<(u64, Option<u64>)> {
+            self.reads.lock().unwrap().clone()
+        }
+
+        /// `(chunk sizes, size hints)` of every streamed upload so far.
+        fn uploads(&self) -> (Vec<usize>, Vec<Option<u64>>) {
+            self.uploads.lock().unwrap().clone()
         }
     }
 
@@ -663,6 +739,10 @@ mod tests {
         }
 
         async fn read_range(&self, path: &VfsPath, range: ReadRange) -> VfsResult<Bytes> {
+            self.reads
+                .lock()
+                .unwrap()
+                .push((range.offset, range.length));
             let guard = self.nodes.read().await;
             let Some(Node::File(data)) = guard.get(path.as_str()) else {
                 return Err(VfsError::NotFound(path.to_string()));
@@ -691,6 +771,28 @@ mod tests {
                 mime_type: None,
                 modified_at_ms: None,
             })
+        }
+
+        /// Records what arrived, then stores it like the buffering default would.
+        async fn write_stream(
+            &self,
+            path: &VfsPath,
+            mut body: ByteStream,
+            size_hint: Option<u64>,
+        ) -> VfsResult<EntryMeta> {
+            let mut data = BytesMut::new();
+            let mut sizes = Vec::new();
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk?;
+                sizes.push(chunk.len());
+                data.extend_from_slice(&chunk);
+            }
+            {
+                let (ref mut recorded, ref mut hints) = *self.uploads.lock().unwrap();
+                recorded.extend(sizes);
+                hints.push(size_hint);
+            }
+            self.write(path, data.freeze()).await
         }
 
         async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
@@ -1213,5 +1315,294 @@ mod tests {
         assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
         let removed = send(&app, "DELETE", "/dav/demo/hello.txt", &as_finder).await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    }
+
+    fn dav_app(driver: Arc<MockDriver>) -> Router {
+        let vfs = Arc::new(VfsService::new());
+        vfs.mount(VfsPath::parse("/demo").unwrap(), driver).unwrap();
+        Router::new().nest_service(
+            "/dav",
+            webdav_router(
+                vfs,
+                WebDavConfig {
+                    mount_prefix: "/dav".to_string(),
+                    allow_direct_link: false,
+                    ..WebDavConfig::default()
+                },
+            ),
+        )
+    }
+
+    async fn send(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, String)],
+        body: Body,
+    ) -> Response {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        app.clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn text(response: Response) -> String {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn stream_of(chunks: Vec<Vec<u8>>) -> Body {
+        Body::from_stream(
+            stream::iter(chunks).map(|chunk| Ok::<_, std::io::Error>(Bytes::from(chunk))),
+        )
+    }
+
+    #[tokio::test]
+    async fn webdav_put_streams_the_body_instead_of_buffering_it() {
+        let driver = Arc::new(MockDriver::new(None));
+        let app = dav_app(Arc::clone(&driver));
+
+        // The chunks reach the driver as they arrive, with the announced length.
+        let body = vec![vec![0; 5], vec![1; 7], vec![2; 3]];
+        let put = send(
+            &app,
+            "PUT",
+            "/dav/demo/streamed.bin",
+            &[("content-length", "15".to_string())],
+            stream_of(body),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+        assert_eq!(driver.uploads(), (vec![5, 7, 3], vec![Some(15)]));
+
+        // Overwriting an existing resource answers `204`, creating one `201`.
+        let again = send(
+            &app,
+            "PUT",
+            "/dav/demo/streamed.bin",
+            &[("content-length", "2".to_string())],
+            stream_of(vec![vec![9; 2]]),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::NO_CONTENT);
+        let stored = driver
+            .read_range(&VfsPath::parse("/streamed.bin").unwrap(), ReadRange::full())
+            .await
+            .unwrap();
+        assert_eq!(stored.as_ref(), &[9, 9]);
+
+        // A collection cannot become a file: refused before any byte is read.
+        send(&app, "MKCOL", "/dav/demo/docs", &[], Body::empty()).await;
+        let onto_dir = send(
+            &app,
+            "PUT",
+            "/dav/demo/docs",
+            &[],
+            stream_of(vec![vec![0; 64]]),
+        )
+        .await;
+        assert_eq!(onto_dir.status(), StatusCode::CONFLICT);
+        let (sizes, _) = driver.uploads();
+        assert_eq!(
+            sizes,
+            vec![5, 7, 3, 2],
+            "nothing must be read for a refused upload"
+        );
+    }
+
+    #[tokio::test]
+    async fn webdav_get_streams_large_files_in_bounded_chunks() {
+        const SIZE: usize = 20 * 1024 * 1024;
+        let content: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        let driver = Arc::new(MockDriver::new(None));
+        driver
+            .write(
+                &VfsPath::parse("/big.bin").unwrap(),
+                Bytes::from(content.clone()),
+            )
+            .await
+            .unwrap();
+        let app = dav_app(Arc::clone(&driver));
+
+        let get = send(&app, "GET", "/dav/demo/big.bin", &[], Body::empty()).await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(
+            get.headers().get(header::CONTENT_LENGTH).unwrap(),
+            SIZE.to_string().as_str()
+        );
+        let received = get.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(received.as_ref(), content.as_slice());
+
+        // Three gateway chunks of at most 8 MiB, never the whole object.
+        let chunk = GATEWAY_CHUNK;
+        assert_eq!(
+            driver.reads(),
+            vec![
+                (0, Some(chunk)),
+                (chunk, Some(chunk)),
+                (2 * chunk, Some(SIZE as u64 - 2 * chunk))
+            ]
+        );
+
+        // A large range is streamed the same way.
+        driver.reads.lock().unwrap().clear();
+        let range = send(
+            &app,
+            "GET",
+            "/dav/demo/big.bin",
+            &[(header::RANGE.as_str(), format!("bytes=0-{}", 2 * chunk - 1))],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
+        let received = range.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(received.as_ref(), &content[..(2 * chunk) as usize]);
+        assert_eq!(driver.reads(), vec![(0, Some(chunk)), (chunk, Some(chunk))]);
+
+        // `HEAD` announces the length without reading.
+        driver.reads.lock().unwrap().clear();
+        let head = send(&app, "HEAD", "/dav/demo/big.bin", &[], Body::empty()).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(driver.reads().is_empty());
+    }
+
+    #[tokio::test]
+    async fn webdav_copy_and_move_collections_recursively() {
+        let driver = Arc::new(MockDriver::new(None));
+        let app = dav_app(Arc::clone(&driver));
+
+        for (method, uri, body) in [
+            ("PUT", "/dav/demo/a.txt", "alpha".to_string()),
+            ("MKCOL", "/dav/demo/dir", String::new()),
+            ("PUT", "/dav/demo/dir/inner.txt", "inner".to_string()),
+            ("MKCOL", "/dav/demo/dir/empty", String::new()),
+        ] {
+            let response = send(&app, method, uri, &[], Body::from(body)).await;
+            assert_eq!(response.status(), StatusCode::CREATED, "{method} {uri}");
+        }
+
+        // COPY follows the whole tree, empty collections included, and leaves the source.
+        let copy = send(
+            &app,
+            "COPY",
+            "/dav/demo/dir",
+            &[("Destination", "/dav/demo/copy".to_string())],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(copy.status(), StatusCode::CREATED);
+        let inner = send(&app, "GET", "/dav/demo/copy/inner.txt", &[], Body::empty()).await;
+        assert_eq!(text(inner).await, "inner");
+        let empty = send(
+            &app,
+            "PROPFIND",
+            "/dav/demo/copy/empty",
+            &[("Depth", "0".to_string())],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(empty.status(), StatusCode::MULTI_STATUS);
+        assert!(
+            text(send(&app, "GET", "/dav/demo/dir/inner.txt", &[], Body::empty()).await).await
+                == "inner"
+        );
+
+        // `Depth: 0` copies the collection alone.
+        let shallow = send(
+            &app,
+            "COPY",
+            "/dav/demo/dir",
+            &[
+                ("Destination", "/dav/demo/shallow".to_string()),
+                ("Depth", "0".to_string()),
+            ],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(shallow.status(), StatusCode::CREATED);
+        let listing = text(
+            send(
+                &app,
+                "PROPFIND",
+                "/dav/demo/shallow",
+                &[("Depth", "1".to_string())],
+                Body::empty(),
+            )
+            .await,
+        )
+        .await;
+        assert!(listing.contains("/dav/demo/shallow/") && !listing.contains("inner.txt"));
+
+        // A file cannot replace a collection, and `Overwrite: F` is honoured.
+        let onto_dir = send(
+            &app,
+            "COPY",
+            "/dav/demo/a.txt",
+            &[("Destination", "/dav/demo/copy".to_string())],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(onto_dir.status(), StatusCode::CONFLICT);
+        let kept = send(
+            &app,
+            "COPY",
+            "/dav/demo/a.txt",
+            &[
+                ("Destination", "/dav/demo/copy/inner.txt".to_string()),
+                ("Overwrite", "F".to_string()),
+            ],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(kept.status(), StatusCode::PRECONDITION_FAILED);
+
+        // MOVE relocates the tree and removes the source; an overwritten file answers `204`.
+        let moved = send(
+            &app,
+            "MOVE",
+            "/dav/demo/dir",
+            &[("Destination", "/dav/demo/moved".to_string())],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(moved.status(), StatusCode::CREATED);
+        assert_eq!(
+            send(&app, "PROPFIND", "/dav/demo/dir", &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            text(send(&app, "GET", "/dav/demo/moved/inner.txt", &[], Body::empty()).await).await,
+            "inner"
+        );
+        let replaced = send(
+            &app,
+            "MOVE",
+            "/dav/demo/a.txt",
+            &[("Destination", "/dav/demo/moved/inner.txt".to_string())],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(replaced.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            text(send(&app, "GET", "/dav/demo/moved/inner.txt", &[], Body::empty()).await).await,
+            "alpha"
+        );
+
+        // Nothing can move into its own subtree.
+        let into_itself = send(
+            &app,
+            "MOVE",
+            "/dav/demo/moved",
+            &[("Destination", "/dav/demo/moved/inside".to_string())],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(into_itself.status(), StatusCode::BAD_REQUEST);
     }
 }

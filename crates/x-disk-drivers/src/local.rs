@@ -6,10 +6,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use x_disk_core::{StorageDriver, VfsPath};
+use x_disk_core::{ByteStream, StorageDriver, VfsPath};
 use x_disk_spec::{
     DriverCapabilities, DriverKind, EntryKind, EntryMeta, ReadRange, VfsError, VfsResult,
 };
+
+use crate::spool::{spool_body, StagingFile};
 
 /// Local filesystem storage driver backed by `tokio::fs` with root-jail boundary checks.
 pub struct LocalDriver {
@@ -158,23 +160,75 @@ impl StorageDriver for LocalDriver {
     }
 
     async fn write(&self, path: &VfsPath, data: Bytes) -> VfsResult<EntryMeta> {
-        if self.readonly {
-            return Err(VfsError::PermissionDenied(path.to_string()));
-        }
-        if path.is_root() {
-            return Err(VfsError::IsADirectory(path.to_string()));
-        }
-
-        let target = self.resolve_for_create(path)?;
-        if let Ok(existing) = fs::metadata(&target).await {
-            if existing.is_dir() {
-                return Err(VfsError::IsADirectory(path.to_string()));
-            }
-        }
-
+        let target = self.writable_target(path).await?;
         fs::write(&target, &data).await.map_err(map_io_err)?;
         let metadata = fs::metadata(&target).await.map_err(map_io_err)?;
         Ok(fs_meta_to_entry(path, &metadata))
+    }
+
+    /// Streams the body into a staging file next to the target and swaps it in at the end, so
+    /// memory stays at one chunk and an upload that fails or is cancelled leaves nothing behind.
+    async fn write_stream(
+        &self,
+        path: &VfsPath,
+        mut body: ByteStream,
+        _size_hint: Option<u64>,
+    ) -> VfsResult<EntryMeta> {
+        let target = self.writable_target(path).await?;
+        let staging = StagingFile::beside(&target).await?;
+        let mut file = staging.open().await?;
+        spool_body(&mut file, &mut body).await?;
+        drop(file);
+        staging.move_to(&target).await?;
+        let metadata = fs::metadata(&target).await.map_err(map_io_err)?;
+        Ok(fs_meta_to_entry(path, &metadata))
+    }
+
+    /// Copies the file on disk: the bytes never enter this process. The copy grows beside the
+    /// target and is swapped in at the end, so replacing a file is one clone and atomic.
+    async fn copy(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        let target = self.writable_target(to).await?;
+        let source = self.resolve_existing(from)?;
+        if fs::metadata(&source).await.map_err(map_io_err)?.is_dir() {
+            return Err(VfsError::Unsupported("copying a directory".to_string()));
+        }
+        let staging = StagingFile::reserved_beside(&target).await?;
+        fs::copy(&source, staging.path())
+            .await
+            .map_err(map_io_err)?;
+        staging.move_to(&target).await?;
+        let metadata = fs::metadata(&target).await.map_err(map_io_err)?;
+        Ok(fs_meta_to_entry(to, &metadata))
+    }
+
+    /// Renames on disk, which moves a whole directory with one call.
+    async fn rename(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        if from == to {
+            return self.stat(from).await;
+        }
+        if from.is_root() {
+            return Err(VfsError::PermissionDenied(from.to_string()));
+        }
+        // Refuses a file landing on a directory, which is the only kind clash left once the
+        // caller kept directories from merging.
+        let target = self.writable_target(to).await?;
+        let source = self.resolve_existing(from)?;
+        let source_meta = fs::metadata(&source).await.map_err(map_io_err)?;
+        if let Ok(existing) = fs::metadata(&target).await {
+            if existing.is_dir() != source_meta.is_dir() {
+                return Err(if existing.is_dir() {
+                    VfsError::IsADirectory(to.to_string())
+                } else {
+                    VfsError::NotADirectory(to.to_string())
+                });
+            }
+        }
+        if source_meta.is_dir() && target.starts_with(&source) {
+            return Err(VfsError::InvalidPath(format!("{to} is inside {from}")));
+        }
+        fs::rename(&source, &target).await.map_err(map_io_err)?;
+        let metadata = fs::metadata(&target).await.map_err(map_io_err)?;
+        Ok(fs_meta_to_entry(to, &metadata))
     }
 
     async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
@@ -210,6 +264,25 @@ impl StorageDriver for LocalDriver {
             fs::remove_file(&real).await.map_err(map_io_err)?;
         }
         Ok(())
+    }
+}
+
+impl LocalDriver {
+    /// The path a write to `path` lands at, after the read-only, directory and parent checks.
+    async fn writable_target(&self, path: &VfsPath) -> VfsResult<PathBuf> {
+        if self.readonly {
+            return Err(VfsError::PermissionDenied(path.to_string()));
+        }
+        if path.is_root() {
+            return Err(VfsError::IsADirectory(path.to_string()));
+        }
+        let target = self.resolve_for_create(path)?;
+        if let Ok(existing) = fs::metadata(&target).await {
+            if existing.is_dir() {
+                return Err(VfsError::IsADirectory(path.to_string()));
+            }
+        }
+        Ok(target)
     }
 }
 

@@ -14,6 +14,7 @@ pub mod quark;
 pub mod registry;
 #[cfg(feature = "s3")]
 pub mod s3;
+mod spool;
 
 #[cfg(feature = "baidu")]
 pub use baidu::{

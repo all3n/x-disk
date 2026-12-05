@@ -6,9 +6,11 @@
 //! runs against a fresh in-memory driver and a seeded mock cloud account alike.
 
 use std::fmt;
+use std::future::Future;
 
 use bytes::Bytes;
 use futures::future::join_all;
+use futures::{stream, StreamExt};
 use x_disk_spec::{EntryKind, EntryMeta, ReadRange, VfsError, VfsResult};
 
 use crate::driver::StorageDriver;
@@ -18,6 +20,8 @@ use crate::path::VfsPath;
 const LARGE_LEN: usize = 256 * 1024;
 /// Chunk size the drivers are exercised at; `LARGE_LEN` is a multiple of it.
 const CHUNK_LEN: usize = 32 * 1024;
+/// Size of the pieces a streamed upload arrives in: far below any driver's own chunking.
+const PIECE_LEN: usize = 1024;
 /// Small payload used by the single-request checks.
 const DATA: &[u8] = b"hello x-disk conformance!";
 /// Payload of the root-level file that blocks its name for `mkdir`.
@@ -64,6 +68,38 @@ pub async fn run_conformance_suite(driver: &dyn StorageDriver) {
 /// Runs every check against `driver` and reports the first violation, if any.
 pub async fn verify_conformance(driver: &dyn StorageDriver) -> Result<(), ConformanceFailure> {
     Checks { driver }.run().await
+}
+
+/// Runs the streaming-write checks against `driver`; the first violation panics with its name.
+pub async fn run_streaming_conformance(driver: &dyn StorageDriver) {
+    if let Err(failure) = verify_streaming_conformance(driver).await {
+        panic!("{failure}");
+    }
+}
+
+/// Streaming writes (`vfs-semantics.md`, section 6.10): an object several driver chunks long
+/// arrives in small pieces, with and without an announced length, and an upload that fails
+/// halfway leaves the previous content in place.
+pub async fn verify_streaming_conformance(
+    driver: &dyn StorageDriver,
+) -> Result<(), ConformanceFailure> {
+    Checks { driver }.streaming().await
+}
+
+/// Runs the server-side copy and rename checks against `driver`; a violation panics.
+pub async fn run_copy_move_conformance(driver: &dyn StorageDriver) {
+    if let Err(failure) = verify_copy_move_conformance(driver).await {
+        panic!("{failure}");
+    }
+}
+
+/// Server-side copy and rename (`vfs-semantics.md`, section 6.11) for drivers that implement
+/// them. A driver that cannot move directories answers `Unsupported`, which the VFS handles
+/// by walking the tree, so that part is skipped for it.
+pub async fn verify_copy_move_conformance(
+    driver: &dyn StorageDriver,
+) -> Result<(), ConformanceFailure> {
+    Checks { driver }.copy_and_move().await
 }
 
 /// One suite run against one driver.
@@ -600,6 +636,328 @@ impl Checks<'_> {
         Ok(())
     }
 
+    // Streaming writes: small pieces with and without a size hint, and a failure halfway.
+    async fn streaming(&self) -> Step<()> {
+        let file = path("/conformance-streamed.bin");
+        let size = LARGE_LEN as u64;
+        let payload = sample_bytes(LARGE_LEN);
+        let pieces = || -> Vec<VfsResult<Bytes>> {
+            payload
+                .chunks(PIECE_LEN)
+                .map(|piece| Ok(Bytes::copy_from_slice(piece)))
+                .collect()
+        };
+
+        let written = self
+            .succeeds(
+                "streamed write with a size hint",
+                self.driver
+                    .write_stream(&file, stream::iter(pieces()).boxed(), Some(size)),
+            )
+            .await?;
+        self.describes(
+            "streamed write with a size hint",
+            &file,
+            &written,
+            EntryKind::File,
+            size,
+        )?;
+        self.reads(
+            "streamed content is byte-exact",
+            &file,
+            ReadRange::full(),
+            &payload,
+        )
+        .await?;
+
+        let written = self
+            .succeeds(
+                "streamed write without a size hint",
+                self.driver
+                    .write_stream(&file, stream::iter(pieces()).boxed(), None),
+            )
+            .await?;
+        self.describes(
+            "streamed write without a size hint",
+            &file,
+            &written,
+            EntryKind::File,
+            size,
+        )?;
+        self.reads(
+            "streamed content is byte-exact",
+            &file,
+            ReadRange::full(),
+            &payload,
+        )
+        .await?;
+
+        // A stream that fails halfway must not replace what is stored.
+        let failing: Vec<VfsResult<Bytes>> = vec![
+            Ok(payload.slice(0..PIECE_LEN)),
+            Ok(payload.slice(PIECE_LEN..2 * PIECE_LEN)),
+            Err(VfsError::Backend("client went away".to_string())),
+        ];
+        self.refused(
+            "failed streamed upload",
+            "an error",
+            any_error,
+            self.driver
+                .write_stream(&file, stream::iter(failing).boxed(), Some(size)),
+        )
+        .await?;
+        self.reads(
+            "failed streamed upload keeps the previous content",
+            &file,
+            ReadRange::full(),
+            &payload,
+        )
+        .await?;
+        self.succeeds("cleanup", self.driver.delete(&file)).await?;
+        Ok(())
+    }
+
+    // Server-side copy and rename of files, and of directories where the backend can.
+    async fn copy_and_move(&self) -> Step<()> {
+        let dir = path("/conformance-transfer");
+        let nested = path("/conformance-transfer/nested");
+        let source = path("/conformance-transfer/source.bin");
+        let size = LARGE_LEN as u64;
+        let payload = sample_bytes(LARGE_LEN);
+        self.succeeds("setup", self.driver.mkdir(&dir)).await?;
+        self.succeeds("setup", self.driver.mkdir(&nested)).await?;
+        self.succeeds("setup", self.driver.write(&source, payload.clone()))
+            .await?;
+
+        let target = path("/conformance-transfer/nested/copy.bin");
+        let copied = self
+            .succeeds(
+                "copy returns the destination metadata",
+                self.driver.copy(&source, &target),
+            )
+            .await?;
+        self.describes(
+            "copy returns the destination metadata",
+            &target,
+            &copied,
+            EntryKind::File,
+            size,
+        )?;
+        self.reads(
+            "copied bytes are identical",
+            &target,
+            ReadRange::full(),
+            &payload,
+        )
+        .await?;
+        self.reads(
+            "copy keeps the source",
+            &source,
+            ReadRange::full(),
+            &payload,
+        )
+        .await?;
+
+        // Copying replaces a destination that exists already.
+        self.succeeds(
+            "copy overwrites an existing destination",
+            self.driver.write(&target, b"stale content".to_vec().into()),
+        )
+        .await?;
+        self.succeeds(
+            "copy overwrites an existing destination",
+            self.driver.copy(&source, &target),
+        )
+        .await?;
+        self.reads(
+            "copy overwrites an existing destination",
+            &target,
+            ReadRange::full(),
+            &payload,
+        )
+        .await?;
+
+        self.refused(
+            "copy onto a directory",
+            "IsADirectory",
+            is_a_directory,
+            self.driver.copy(&source, &nested),
+        )
+        .await?;
+        self.refused(
+            "copy of a missing source",
+            "NotFound",
+            not_found,
+            self.driver.copy(
+                &path("/conformance-transfer/missing"),
+                &path("/conformance-transfer/x"),
+            ),
+        )
+        .await?;
+        self.refused(
+            "copy below a missing parent",
+            "NotFound",
+            not_found,
+            self.driver
+                .copy(&source, &path("/conformance-transfer/absent/x")),
+        )
+        .await?;
+
+        let moved = path("/conformance-transfer/nested/moved.bin");
+        let meta = self
+            .succeeds("rename moves a file", self.driver.rename(&source, &moved))
+            .await?;
+        self.describes("rename moves a file", &moved, &meta, EntryKind::File, size)?;
+        self.refused(
+            "rename removes the source",
+            "NotFound",
+            not_found,
+            self.driver.stat(&source),
+        )
+        .await?;
+        self.reads(
+            "renamed bytes are identical",
+            &moved,
+            ReadRange::full(),
+            &payload,
+        )
+        .await?;
+
+        // Renaming replaces a destination file that exists already.
+        let other = path("/conformance-transfer/other.bin");
+        self.succeeds(
+            "rename replaces an existing destination",
+            self.driver.write(&other, b"other content".to_vec().into()),
+        )
+        .await?;
+        self.succeeds(
+            "rename replaces an existing destination",
+            self.driver.rename(&other, &moved),
+        )
+        .await?;
+        self.reads(
+            "rename replaces an existing destination",
+            &moved,
+            ReadRange::full(),
+            b"other content",
+        )
+        .await?;
+
+        self.refused(
+            "rename of a missing source",
+            "NotFound",
+            not_found,
+            self.driver
+                .rename(&source, &path("/conformance-transfer/nested/x")),
+        )
+        .await?;
+        self.refused(
+            "rename below a missing parent",
+            "NotFound",
+            not_found,
+            self.driver
+                .rename(&moved, &path("/conformance-transfer/absent/x")),
+        )
+        .await?;
+        self.refused(
+            "rename onto a directory",
+            "IsADirectory",
+            is_a_directory,
+            self.driver.rename(&moved, &nested),
+        )
+        .await?;
+
+        // Directories: the backend moves them in one call, or the VFS walks them.
+        let tree = path("/conformance-transfer/tree");
+        let forest = path("/conformance-transfer/nested/forest");
+        self.succeeds("setup", self.driver.mkdir(&tree)).await?;
+        self.succeeds(
+            "setup",
+            self.driver.write(
+                &path("/conformance-transfer/tree/leaf.txt"),
+                b"leaf".to_vec().into(),
+            ),
+        )
+        .await?;
+        self.succeeds(
+            "setup",
+            self.driver
+                .mkdir(&path("/conformance-transfer/tree/hollow")),
+        )
+        .await?;
+        match self.driver.rename(&tree, &forest).await {
+            Err(VfsError::Unsupported(_)) => {
+                self.succeeds("cleanup", self.driver.delete(&tree)).await?;
+            }
+            outcome => {
+                self.ok("rename moves a directory", outcome)?;
+                self.refused(
+                    "rename removes the moved directory",
+                    "NotFound",
+                    not_found,
+                    self.driver.stat(&tree),
+                )
+                .await?;
+                self.reads(
+                    "rename moves a directory's files",
+                    &path("/conformance-transfer/nested/forest/leaf.txt"),
+                    ReadRange::full(),
+                    b"leaf",
+                )
+                .await?;
+                let hollow = path("/conformance-transfer/nested/forest/hollow");
+                let meta = self
+                    .succeeds("rename keeps empty directories", self.driver.stat(&hollow))
+                    .await?;
+                self.describes(
+                    "rename keeps empty directories",
+                    &hollow,
+                    &meta,
+                    EntryKind::Directory,
+                    0,
+                )?;
+            }
+        }
+
+        // The driver's own view agrees with the backend afterwards.
+        let entries = self.succeeds("listing", self.driver.list(&dir)).await?;
+        self.lists_including(
+            "listing reflects the transfers",
+            &entries,
+            vec![("nested", EntryKind::Directory, 0)],
+        )?;
+        for gone in ["source.bin", "other.bin", "tree"] {
+            if entries.iter().any(|entry| entry.name == gone) {
+                return Err(Self::fail(
+                    "listing reflects the transfers",
+                    format!("{gone:?} is still listed below {dir}"),
+                ));
+            }
+        }
+        self.succeeds("cleanup", self.driver.delete(&dir)).await?;
+        Ok(())
+    }
+
+    /// Awaits an operation that must succeed.
+    async fn succeeds<T: fmt::Debug>(
+        &self,
+        check: &'static str,
+        outcome: impl Future<Output = VfsResult<T>>,
+    ) -> Step<T> {
+        self.ok(check, outcome.await)
+    }
+
+    /// Awaits an operation that must fail with an error `is_expected` approves.
+    async fn refused<E: fmt::Debug>(
+        &self,
+        check: &'static str,
+        expected: &str,
+        is_expected: fn(&VfsError) -> bool,
+        outcome: impl Future<Output = VfsResult<E>>,
+    ) -> Step<()> {
+        self.rejects(check, expected, is_expected, outcome.await)
+    }
+
     fn fail(check: &'static str, detail: impl fmt::Display) -> ConformanceFailure {
         ConformanceFailure {
             check,
@@ -806,6 +1164,10 @@ fn invalid_range(err: &VfsError) -> bool {
 
 fn permission_denied(err: &VfsError) -> bool {
     matches!(err, VfsError::PermissionDenied(_))
+}
+
+fn any_error(_: &VfsError) -> bool {
+    true
 }
 
 /// Deterministic pseudo-random bytes: every byte value occurs, so no encoding

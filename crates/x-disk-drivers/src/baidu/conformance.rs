@@ -1,24 +1,32 @@
 //! Conformance of the Baidu Netdisk driver, run against a stateful mock of the `xpan` API:
 //! listing, file metadata with download links, the precreate / superfile2 / create upload
-//! sequence, directory creation and `filemanager` deletion.
+//! sequence, directory creation and `filemanager` deletion, copy and move.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures::{stream, StreamExt};
 use md5::{Digest, Md5};
 use tokio::sync::Mutex;
-use x_disk_core::conformance::run_conformance_suite;
+use x_disk_core::conformance::{
+    run_conformance_suite, run_copy_move_conformance, run_streaming_conformance,
+};
 use x_disk_core::{StorageDriver, VfsPath};
-use x_disk_spec::{BaiduDriverConfig, SecretString, VfsError};
+use x_disk_spec::{BaiduDriverConfig, ReadRange, SecretString, VfsError, VfsResult};
 
 use crate::baidu::BaiduDriver;
+use crate::spool::test_support::{assert_staging_removed, staging_files};
+
+/// Block size the driver uploads with.
+const BLOCK: usize = 4 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
 
 /// The directory the driver under test is mounted at.
 const ROOT: &str = "/apps/xdisk";
@@ -46,6 +54,10 @@ struct MockXpan {
     next_id: Arc<AtomicU64>,
     /// Generation of the last access token issued: `at-<generation>`.
     tokens: Arc<AtomicU64>,
+    /// Size of every block received by `superfile2`, in arrival order.
+    part_sizes: Arc<Mutex<Vec<usize>>>,
+    /// Download-link requests served: what a copy or move must never need.
+    downloads: Arc<AtomicUsize>,
     /// Origin the download links point back at.
     origin: Arc<Mutex<String>>,
 }
@@ -98,6 +110,8 @@ impl MockXpan {
             .route("/rest/2.0/xpan/multimedia", get(Self::file_metas))
             .route("/rest/2.0/pcs/superfile2", post(Self::superfile))
             .route("/dlink/{fs_id}", get(Self::download))
+            // `superfile2` carries whole 4 MiB blocks; axum caps bodies at 2 MiB by default.
+            .layer(DefaultBodyLimit::max(64 * MIB))
             .with_state(self)
     }
 
@@ -216,6 +230,7 @@ impl MockXpan {
         Query(q): Query<HashMap<String, String>>,
         headers: HeaderMap,
     ) -> Response {
+        xpan.downloads.fetch_add(1, Ordering::SeqCst);
         if let Err(response) = xpan.authorized(q.get("access_token").map(String::as_str)) {
             return response;
         }
@@ -344,6 +359,21 @@ impl MockXpan {
                 if upload_path != path {
                     return errno(1);
                 }
+                // The API checks what `precreate` announced against what arrived.
+                let declared: Vec<String> = form
+                    .get("block_list")
+                    .and_then(|list| serde_json::from_str(list).ok())
+                    .unwrap_or_default();
+                // An empty file is exactly one empty block.
+                let blocks: Vec<String> = if content.is_empty() {
+                    vec![md5_hex(&[])]
+                } else {
+                    content.chunks(BLOCK).map(md5_hex).collect()
+                };
+                let size = form.get("size").and_then(|size| size.parse::<usize>().ok());
+                if size != Some(content.len()) || declared != blocks {
+                    return errno(2);
+                }
                 let fs_id = xpan.next_id();
                 let md5 = md5_hex(&content);
                 files.insert(
@@ -363,6 +393,70 @@ impl MockXpan {
                     "md5": md5,
                 }))
                 .into_response()
+            }
+            // `copy` and `move` name the destination by its folder and the new name.
+            (Some("filemanager"), Some(operand @ ("copy" | "move"))) => {
+                let entries: Vec<serde_json::Value> = form
+                    .get("filelist")
+                    .and_then(|list| serde_json::from_str(list).ok())
+                    .unwrap_or_default();
+                let mut files = xpan.files.lock().await;
+                let mut info = Vec::new();
+                for entry in entries {
+                    let field = |name: &str| entry[name].as_str().unwrap_or_default().to_string();
+                    let (source, folder, newname) =
+                        (field("path"), field("dest"), field("newname"));
+                    let name = if newname.is_empty() {
+                        name_of(&source)
+                    } else {
+                        newname
+                    };
+                    let target = format!("{folder}/{name}");
+                    // `-9` for a missing source or destination folder, `-8` for a folder in the way.
+                    let refusal = if !files.contains_key(&source)
+                        || !files.get(&folder).is_some_and(|file| file.is_dir)
+                    {
+                        Some(-9)
+                    } else if files.get(&target).is_some_and(|file| file.is_dir) {
+                        Some(-8)
+                    } else {
+                        None
+                    };
+                    match refusal {
+                        Some(code) => info.push(
+                            serde_json::json!({ "path": source, "errno": code, "status": 0 }),
+                        ),
+                        None => {
+                            let prefix = format!("{source}/");
+                            let affected: Vec<(String, XpanFile)> = files
+                                .iter()
+                                .filter(|(path, _)| {
+                                    path.as_str() == source || path.starts_with(&prefix)
+                                })
+                                .map(|(path, file)| (path.clone(), file.clone()))
+                                .collect();
+                            if operand == "move" {
+                                for (path, _) in &affected {
+                                    files.remove(path);
+                                }
+                            }
+                            // Whatever sat at the target gives way, as with an overwrite.
+                            files.remove(&target);
+                            for (path, mut moved) in affected {
+                                let suffix = path.strip_prefix(&source).unwrap_or_default();
+                                // A copy is new data and gets new ids; a move keeps its own.
+                                if operand == "copy" {
+                                    moved.fs_id = xpan.next_id();
+                                }
+                                files.insert(format!("{target}{suffix}"), moved);
+                            }
+                            info.push(
+                                serde_json::json!({ "path": source, "errno": 0, "status": 0 }),
+                            );
+                        }
+                    }
+                }
+                Json(serde_json::json!({ "errno": 0, "info": info })).into_response()
             }
             (Some("filemanager"), Some("delete")) => {
                 let paths: Vec<String> = form
@@ -413,10 +507,17 @@ impl MockXpan {
             return StatusCode::BAD_REQUEST.into_response();
         };
         let uploadid = q.get("uploadid").cloned().unwrap_or_default();
+        let next = q.get("partseq").and_then(|part| part.parse::<usize>().ok());
+        xpan.part_sizes.lock().await.push(data.len());
         let mut uploads = xpan.uploads.lock().await;
         let Some(upload) = uploads.get_mut(&uploadid) else {
             return errno(1);
         };
+        // Blocks are numbered from zero and only the last one may be short.
+        let expected = upload.1.len().div_ceil(BLOCK);
+        if next != Some(expected) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         upload.1.extend_from_slice(data);
         Json(serde_json::json!({ "errno": 0, "md5": md5_hex(data) })).into_response()
     }
@@ -529,4 +630,118 @@ async fn baidu_driver_passes_vfs_conformance() {
     ));
     // The upload sequence, including every chunk read, went through the mock.
     assert!(xpan.uploads.lock().await.is_empty());
+}
+
+fn at(path: &str) -> VfsPath {
+    VfsPath::parse(path).unwrap()
+}
+
+/// `len` bytes starting at `from`: byte `i` is `i % 251`.
+fn pattern(len: usize, from: usize) -> Bytes {
+    Bytes::from(
+        (from..from + len)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<u8>>(),
+    )
+}
+
+/// `payload` in `piece`-sized chunks, as an upload body.
+fn pieces(payload: &[u8], piece: usize) -> Vec<VfsResult<Bytes>> {
+    payload
+        .chunks(piece)
+        .map(|piece| Ok(Bytes::copy_from_slice(piece)))
+        .collect()
+}
+
+#[tokio::test]
+async fn baidu_driver_streams_uploads_from_a_spooled_file() {
+    let xpan = MockXpan::seeded();
+    let driver = baidu_driver_against(xpan.clone()).await;
+    let leftovers = staging_files();
+    run_streaming_conformance(&driver).await;
+
+    // A multi-block object: every block is hashed for `precreate`, then sent in order.
+    // The suite has uploaded before, so only the blocks from here on count.
+    let first_block = xpan.part_sizes.lock().await.len();
+    let size = 9 * MIB + 5;
+    let payload = pattern(size, 0);
+    let file = at("/large.bin");
+    let written = driver
+        .write_stream(
+            &file,
+            stream::iter(pieces(&payload, MIB)).boxed(),
+            Some(size as u64),
+        )
+        .await
+        .unwrap();
+    assert_eq!(written.size, size as u64);
+    let blocks = xpan.part_sizes.lock().await[first_block..].to_vec();
+    assert_eq!(blocks, vec![4 * MIB, 4 * MIB, MIB + 5]);
+    assert_eq!(
+        driver.read_range(&file, ReadRange::full()).await.unwrap(),
+        payload
+    );
+
+    // Without an announced length the same blocks arrive.
+    driver
+        .write_stream(&file, stream::iter(pieces(&payload, MIB)).boxed(), None)
+        .await
+        .unwrap();
+    let blocks = xpan.part_sizes.lock().await[first_block..].to_vec();
+    assert_eq!(
+        blocks,
+        vec![4 * MIB, 4 * MIB, MIB + 5, 4 * MIB, 4 * MIB, MIB + 5]
+    );
+    assert_eq!(
+        driver
+            .read_range(&file, ReadRange::slice(8 * MIB as u64, 1024))
+            .await
+            .unwrap(),
+        pattern(1024, 8 * MIB)
+    );
+
+    assert!(
+        xpan.uploads.lock().await.is_empty(),
+        "every upload was committed"
+    );
+    assert_staging_removed(leftovers).await;
+}
+
+#[tokio::test]
+async fn baidu_driver_copies_and_moves_inside_the_account() {
+    let xpan = MockXpan::seeded();
+    let driver = baidu_driver_against(xpan.clone()).await;
+    run_copy_move_conformance(&driver).await;
+
+    // A copy and a move are two `filemanager` requests: no byte is downloaded to serve them.
+    let payload = pattern(5 * MIB, 0);
+    driver
+        .write(&at("/media.bin"), payload.clone())
+        .await
+        .unwrap();
+    let downloads = xpan.downloads.load(Ordering::SeqCst);
+    driver
+        .copy(&at("/media.bin"), &at("/copy.bin"))
+        .await
+        .unwrap();
+    driver
+        .rename(&at("/copy.bin"), &at("/renamed.bin"))
+        .await
+        .unwrap();
+    assert_eq!(
+        xpan.downloads.load(Ordering::SeqCst),
+        downloads,
+        "copying and moving must not read the bytes"
+    );
+    assert_eq!(
+        driver
+            .read_range(&at("/renamed.bin"), ReadRange::slice(MIB as u64, 4096))
+            .await
+            .unwrap(),
+        pattern(4096, MIB)
+    );
+    assert!(matches!(
+        driver.stat(&at("/copy.bin")).await,
+        Err(VfsError::NotFound(_))
+    ));
 }

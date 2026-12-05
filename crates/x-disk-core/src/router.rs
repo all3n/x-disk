@@ -4,15 +4,22 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures::{stream, StreamExt};
 use moka::future::Cache;
 use tokio::sync::OwnedMutexGuard;
 use tracing::{debug, instrument};
 use x_disk_spec::{EntryKind, EntryMeta, MountInfo, ReadRange, ReadRoute, VfsError, VfsResult};
 
-use crate::driver::StorageDriver;
+#[cfg(test)]
+mod transfer;
+
+use crate::driver::{ByteStream, StorageDriver};
 use crate::path::VfsPath;
 
 const DEFAULT_METADATA_TTL: Duration = Duration::from_secs(5 * 60);
+/// Size of the chunks a gateway copy, move or download moves at a time, bounding the memory a
+/// transfer needs whatever the file size (`vfs-semantics.md`, section 3).
+pub const GATEWAY_CHUNK: u64 = 8 * 1024 * 1024;
 const STAT_CACHE_CAPACITY: u64 = 10_000;
 /// Upper bound on the total number of child entries held across all cached directory listings.
 const LIST_CACHE_MAX_ENTRIES: u64 = 100_000;
@@ -37,6 +44,15 @@ struct MountEntry {
 struct CachedEntry {
     fetched_at: Instant,
     meta: EntryMeta,
+}
+
+/// Where a file copy through the gateway stands: the driver read from, its path there, the next
+/// offset and the size announced for the file.
+struct CopyState {
+    source: Arc<dyn StorageDriver>,
+    path: VfsPath,
+    offset: u64,
+    size: u64,
 }
 
 #[derive(Clone)]
@@ -373,6 +389,53 @@ impl VfsService {
         Ok(rewritten)
     }
 
+    /// Streams `body` to `path` and invalidates affected metadata caches. A target that is a
+    /// directory, or whose parent is missing, is refused before the first byte travels.
+    #[instrument(skip(self, body), fields(path = %path, size_hint))]
+    pub async fn write_stream(
+        &self,
+        path: &VfsPath,
+        body: ByteStream,
+        size_hint: Option<u64>,
+    ) -> VfsResult<EntryMeta> {
+        ensure_not_os_noise(path)?;
+        if self
+            .stat(path)
+            .await
+            .is_ok_and(|meta| meta.kind == EntryKind::Directory)
+        {
+            return Err(VfsError::IsADirectory(path.to_string()));
+        }
+        if let Some(parent) = path.parent() {
+            if self.stat(&parent).await?.kind != EntryKind::Directory {
+                return Err(VfsError::NotADirectory(parent.to_string()));
+            }
+        }
+        let (mount_prefix, rel_path, driver) = self.resolve_driver(path)?;
+        if !driver.capabilities().supports_write {
+            return Err(VfsError::PermissionDenied(path.to_string()));
+        }
+        let meta = driver.write_stream(&rel_path, body, size_hint).await?;
+        let rewritten = rewrite_meta(&mount_prefix, meta)?;
+        self.invalidate_after_mutation(path, false).await;
+        Ok(rewritten)
+    }
+
+    /// Copies the file or directory `from` to `to` (`vfs-semantics.md`, section 3): inside the
+    /// backend when both sit on one driver that can, otherwise through the gateway in bounded
+    /// chunks. A destination directory that exists already receives the children.
+    #[instrument(skip(self), fields(from = %from, to = %to))]
+    pub async fn copy(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        self.transfer(from, to, false).await
+    }
+
+    /// Moves or renames the file or directory `from` to `to`, routed like [`copy`](Self::copy).
+    /// A fallback through the gateway removes the source only once everything arrived.
+    #[instrument(skip(self), fields(from = %from, to = %to))]
+    pub async fn rename(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        self.transfer(from, to, true).await
+    }
+
     /// Creates a directory at `path` and invalidates affected metadata caches.
     #[instrument(skip(self), fields(path = %path))]
     pub async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
@@ -403,6 +466,212 @@ impl VfsService {
         driver.delete(&rel_path).await?;
         self.invalidate_after_mutation(path, true).await;
         Ok(())
+    }
+
+    /// Copies `from` to `to` and, when `remove_source` is set, drops `from` afterwards.
+    async fn transfer(
+        &self,
+        from: &VfsPath,
+        to: &VfsPath,
+        remove_source: bool,
+    ) -> VfsResult<EntryMeta> {
+        ensure_not_os_noise(from)?;
+        ensure_not_os_noise(to)?;
+
+        let source = self.stat(from).await?;
+        if from == to {
+            return Ok(source);
+        }
+        if to.strip_prefix(from).is_some() {
+            return Err(VfsError::InvalidPath(format!("{to} is inside {from}")));
+        }
+        if self.resolve_driver(from)?.1.is_root() {
+            return Err(VfsError::PermissionDenied(format!(
+                "cannot move mount root: {from}"
+            )));
+        }
+        let parent = to
+            .parent()
+            .ok_or_else(|| VfsError::InvalidPath(to.to_string()))?;
+        if self.stat(&parent).await?.kind != EntryKind::Directory {
+            return Err(VfsError::NotADirectory(parent.to_string()));
+        }
+        let existing = match self.stat(to).await {
+            Ok(meta) => Some(meta),
+            Err(VfsError::NotFound(_)) => None,
+            Err(err) => return Err(err),
+        };
+        match (&existing, source.kind) {
+            // A file cannot replace a directory, nor a directory a file.
+            (Some(dest), EntryKind::File) if dest.kind == EntryKind::Directory => {
+                return Err(VfsError::IsADirectory(to.to_string()));
+            }
+            (Some(dest), EntryKind::Directory) if dest.kind == EntryKind::File => {
+                return Err(VfsError::NotADirectory(to.to_string()));
+            }
+            _ => {}
+        }
+
+        let merges = source.kind == EntryKind::Directory
+            && existing.is_some_and(|dest| dest.kind == EntryKind::Directory);
+        // A directory merging into an existing one has no backend equivalent: its children are
+        // transferred one by one.
+        let (meta, in_backend) = if merges {
+            (self.transfer_through_gateway(from, to).await?, false)
+        } else {
+            match self
+                .transfer_in_backend(from, to, source.kind, remove_source)
+                .await
+            {
+                // The backend answered in its own paths, which need the mount prefix back.
+                Some(outcome) => (rewrite_meta(&self.resolve_driver(to)?.0, outcome?)?, true),
+                None => (self.transfer_through_gateway(from, to).await?, false),
+            }
+        };
+        if remove_source && !in_backend {
+            self.delete(from).await?;
+        }
+        self.invalidate_after_mutation(to, source.kind == EntryKind::Directory)
+            .await;
+        if remove_source {
+            self.invalidate_after_mutation(from, source.kind == EntryKind::Directory)
+                .await;
+        }
+        Ok(meta)
+    }
+
+    /// Asks the driver that owns both paths to copy or move `from` inside the backend. `None`
+    /// when the paths sit on different drivers, or the backend cannot do it.
+    async fn transfer_in_backend(
+        &self,
+        from: &VfsPath,
+        to: &VfsPath,
+        kind: EntryKind,
+        remove_source: bool,
+    ) -> Option<VfsResult<EntryMeta>> {
+        let (_, from_rel, owner) = self.resolve_driver(from).ok()?;
+        let (_, to_rel, other) = self.resolve_driver(to).ok()?;
+        if !Arc::ptr_eq(&owner, &other) {
+            return None;
+        }
+        let outcome = match kind {
+            EntryKind::File => owner.copy(&from_rel, &to_rel).await,
+            // Directories have no backend copy; they are walked instead.
+            EntryKind::Directory if remove_source => owner.rename(&from_rel, &to_rel).await,
+            EntryKind::Directory => return None,
+        };
+        match outcome {
+            // The backend cannot: the gateway takes over.
+            Err(VfsError::Unsupported(_)) => None,
+            other => Some(other),
+        }
+    }
+
+    /// Recreates `from` below `to` through the gateway: directories are listed and created
+    /// again, every file is copied one chunk at a time, each on its best route.
+    async fn transfer_through_gateway(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        if self.stat(from).await?.kind == EntryKind::File {
+            return self.copy_file_through_gateway(from, to).await;
+        }
+        match self.mkdir(to).await {
+            // A destination directory that exists already receives the children.
+            Err(VfsError::AlreadyExists(_)) => {}
+            Err(err) => return Err(err),
+            Ok(_) => {}
+        }
+        let mut pending = vec![(from.clone(), to.clone())];
+        while let Some((source_dir, target_dir)) = pending.pop() {
+            for child in self.list(&source_dir).await? {
+                let child_path = VfsPath::parse(&child.path)?;
+                let target_child = target_dir.join(&child.name)?;
+                let target_kind = match self.stat(&target_child).await {
+                    Ok(meta) => Some(meta.kind),
+                    Err(VfsError::NotFound(_)) => None,
+                    Err(err) => return Err(err),
+                };
+                match (child.kind, target_kind) {
+                    (EntryKind::File, Some(EntryKind::Directory)) => {
+                        return Err(VfsError::IsADirectory(target_child.to_string()));
+                    }
+                    (EntryKind::Directory, Some(EntryKind::File)) => {
+                        return Err(VfsError::NotADirectory(target_child.to_string()));
+                    }
+                    (EntryKind::File, _) => {
+                        match self
+                            .transfer_in_backend(&child_path, &target_child, EntryKind::File, false)
+                            .await
+                        {
+                            Some(outcome) => {
+                                outcome?;
+                            }
+                            None => {
+                                self.copy_file_through_gateway(&child_path, &target_child)
+                                    .await?;
+                            }
+                        }
+                    }
+                    (EntryKind::Directory, None) => {
+                        self.mkdir(&target_child).await?;
+                        pending.push((child_path, target_child));
+                    }
+                    (EntryKind::Directory, Some(EntryKind::Directory)) => {
+                        pending.push((child_path, target_child));
+                    }
+                }
+            }
+        }
+        self.stat(to).await
+    }
+
+    /// Streams one file from `from` to `to`: no more than a gateway chunk is ever in memory.
+    /// The stream holds the two drivers themselves rather than this service, which keeps it
+    /// free of borrows: a driver may pass it straight on to its HTTP client.
+    async fn copy_file_through_gateway(
+        &self,
+        from: &VfsPath,
+        to: &VfsPath,
+    ) -> VfsResult<EntryMeta> {
+        let (_, from_rel, source) = self.resolve_driver(from)?;
+        let (to_prefix, to_rel, target) = self.resolve_driver(to)?;
+        if !target.capabilities().supports_write {
+            return Err(VfsError::PermissionDenied(to.to_string()));
+        }
+        let size = source.stat(&from_rel).await?.size;
+        let chunks = stream::unfold(
+            CopyState {
+                source,
+                path: from_rel,
+                offset: 0,
+                size,
+            },
+            |state| async move {
+                if state.offset >= state.size {
+                    return None;
+                }
+                let length = GATEWAY_CHUNK.min(state.size - state.offset);
+                let range = ReadRange::slice(state.offset, length);
+                let outcome = state.source.read_range(&state.path, range).await;
+                // A short read would silently truncate the copy.
+                let short = format!("{}: short read at {}", state.path, state.offset);
+                // A failure ends the stream; the target sees it as the next chunk.
+                let (chunk, next_offset) = match outcome {
+                    Ok(chunk) if (chunk.len() as u64) == length => {
+                        (Ok(chunk), state.offset + length)
+                    }
+                    Ok(_) => (Err(VfsError::Backend(short)), state.size),
+                    Err(err) => (Err(err), state.size),
+                };
+                let next = CopyState {
+                    offset: next_offset,
+                    ..state
+                };
+                Some((chunk, next))
+            },
+        );
+        let meta = target
+            .write_stream(&to_rel, chunks.boxed(), Some(size))
+            .await?;
+        rewrite_meta(&to_prefix, meta)
     }
 
     fn resolve_driver(

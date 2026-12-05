@@ -42,6 +42,11 @@
 - **`delete(path)`**：删除已存在的文件或空/递归目录（目录删除必须连同全部后代）；删除不存在的路径返回 `VfsError::NotFound`；删除根目录 `/` 返回 `PermissionDenied`。
 - **名称无损往返**：无需转义即可在本地磁盘使用的字符（空格、非 ASCII 字符、`+`、`%`、`&`、`?`、`'`）组成的文件名与目录名，必须在所有驱动的全部操作中保持一致，不得因 URL / 查询参数 / 表单编码而被改写。
 - **缓存失效钩子**：`invalidate_cache()` 被调用后，后续 `stat` / `list` / 读取 / 变更必须反映后端的当前状态，持有内部身份或元数据缓存的驱动不得继续返回已失效的条目（见第 8 节）。
+- **`write_stream(path, body, size_hint)`**：以有序字节块流写入 `path`，语义与 `write` 相同（覆盖写入、错误码），但**不得把整个对象缓冲在内存里**：驱动必须边收边传，内存占用只与分块大小和并发度相关，与对象大小无关。`size_hint` 是调用方声明的总长度（HTTP `Content-Length`），可能缺失。`body` 不借用调用方的任何数据（它是 `'static` 的），驱动可以直接把它交给 HTTP 客户端，而不必自己拉取分片。需要总长度或全量摘要才能发起上传的网盘（百度 `precreate` 的 `block_list`、夸克 `upload/pre` 的 `size`）必须先把流落到本地临时文件再分块上传，同样不得整体驻留内存。流中途失败时不得在 `path` 留下半成品：原有内容保持不变，远端的临时上传（multipart 会话等）必须中止，本地临时文件必须清理。
+- **`copy(from, to)`**：在同一驱动内把**文件** `from` 复制为 `to`，由后端完成（S3 `CopyObject`、Drive `files.copy`、百度 `filemanager copy` 等），数据不得经过网关。`to` 的父目录必须存在且是目录（否则 `NotFound` / `NotADirectory`）；`to` 已存在为目录时返回 `IsADirectory`，已存在为文件时覆盖。返回 `to` 的元数据。驱动不支持时返回 `Unsupported`，由 `VfsService` 改走数据面。目录的递归复制由 `VfsService` 完成，驱动只需处理单个文件。
+- **`rename(from, to)`**：在同一驱动内移动或重命名文件**或目录**，由后端完成；目的地规则与 `copy` 相同，成功后 `from` 不再存在。驱动不支持时返回 `Unsupported`，由 `VfsService` 以“递归复制后删除源”回退。
+- **VFS 的复制 / 移动**：`VfsService::copy` / `rename` 接受文件或目录。源不存在返回 `NotFound`；源等于目的地是空操作；目的地位于源目录内部返回 `InvalidPath`；挂载根目录自身不可复制或移动（`PermissionDenied`）。源与目的地属于同一驱动时优先使用驱动的服务端操作，否则（跨驱动或 `Unsupported`）走数据面回退：递归列出目录、逐个复制文件，读写均以固定大小的分块进行（默认 8 MiB），内存占用与文件大小无关。目的地已存在同名目录时合并其内容；`rename` 在全部复制成功后才删除源。
+- **WebDAV 入口**：`PUT` 必须把请求体以流交给 `write_stream`（不得整包缓冲）；`COPY` / `MOVE` 调用 `VfsService::copy` / `rename`，`Depth: 0` 只复制集合本身，其余按 `infinity` 递归；`GET` 的代理流以分块方式输出，不得整体读入内存。
 
 ## 4. 操作系统文件语义边界拦截
 
@@ -67,6 +72,11 @@
 8. **特殊名称**：含空格、非 ASCII 字符与 `+`、`%`、`&`、`?` 的文件名、目录名在 `write` / `mkdir` / `stat` / `read_range` / `list` / `delete` 中无损往返。
 9. **缓存失效**（第 8 节）：`invalidate_cache()` 之后 `stat` 与 `list` 仍与后端一致。
 
+可选的扩展套件（`verify_streaming_conformance`、`verify_copy_move_conformance`）覆盖实现了对应能力的驱动：
+
+10. **流式写入**：以远小于对象的分块流写入跨多个 I/O 分块的对象，内容逐字节一致；流中途出错时 `path` 既没有半成品、原有内容也保持不变。
+11. **服务端复制 / 移动**：复制文件后源与目的地内容逐字节一致；覆盖已存在的目的地；移动文件与目录后源消失、后代随之移动；源缺失 `NotFound`、目的地父目录缺失 `NotFound`、目的地是目录 `IsADirectory`。
+
 内置驱动的接入方式：
 
 | 驱动 | 合规测试 | 后端 |
@@ -75,11 +85,11 @@
 | Local | 同上 | 临时目录 |
 | OpenDAL Memory | 同上 | OpenDAL 内存服务 |
 | S3 / R2 | `s3::conformance::s3_driver_passes_vfs_conformance` | 本地有状态 S3 mock：ListObjectsV2、HEAD、GET Range、PUT、DeleteObject(s)、multipart、CopyObject |
-| Google Drive | `gdrive::tests::gdrive_driver_passes_vfs_conformance` | 本地有状态 Drive API mock |
-| 百度网盘 | `baidu::conformance::baidu_driver_passes_vfs_conformance` | 本地有状态 xpan mock：list、filemetas + dlink、precreate / superfile2 / create、filemanager |
-| 夸克网盘 | `quark::conformance::quark_driver_passes_vfs_conformance` | 本地有状态 Web API mock：sort、download、upload pre / PUT / finish、mkdir、delete |
+| Google Drive | `gdrive::tests::gdrive_driver_passes_vfs_conformance` | 本地有状态 Drive API mock：files.list / get、`alt=media`、multipart / media / resumable 上传会话、`files.copy`、`files.update` |
+| 百度网盘 | `baidu::conformance::baidu_driver_passes_vfs_conformance` | 本地有状态 xpan mock：list、filemetas + dlink、precreate / superfile2 / create、filemanager（delete / copy / move） |
+| 夸克网盘 | `quark::conformance::quark_driver_passes_vfs_conformance` | 本地有状态 Web API mock：sort、download、upload pre / PUT / finish、mkdir、delete、rename、copy / move 任务与 task 轮询 |
 
-云盘驱动的 mock 必须是**有状态的**（真实维护文件树：写入可读回、列表反映变更、删除连带后代），并额外覆盖一条带外变更用例——后端被其他客户端修改后调用 `invalidate_cache()`，驱动的 `stat` / `mkdir` 必须反映该变更。套件自身由 `suite_rejects_a_driver_that_violates_the_contract` 自检：注入已知违规的驱动必须以对应的检查名被拒绝。CI（`.github/workflows/ci.yml`）在每次推送与 Pull Request 上运行 `./manager check`，并校验 `spec export` 不产生差异。
+云盘驱动的 mock 必须是**有状态的**（真实维护文件树：写入可读回、列表反映变更、删除连带后代），并额外覆盖一条带外变更用例——后端被其他客户端修改后调用 `invalidate_cache()`，驱动的 `stat` / `mkdir` 必须反映该变更。实现了扩展套件的驱动（S3、Google Drive、百度网盘、夸克网盘）另外以 mock 的请求记录证明两件事：上传的分片在请求体结束之前就已经到达后端（流式转发而非整体缓冲），以及服务端复制 / 移动期间没有任何一次下载请求（数据不经过网关）。套件自身由 `suite_rejects_a_driver_that_violates_the_contract` 自检：注入已知违规的驱动必须以对应的检查名被拒绝。CI（`.github/workflows/ci.yml`）在每次推送与 Pull Request 上运行 `./manager check`，并校验 `spec export` 不产生差异。
 
 ## 7. 控制面动态挂载与多数据库加密存储
 

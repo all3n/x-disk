@@ -6,7 +6,7 @@ use bytes::Bytes;
 use futures::stream::{self, StreamExt};
 use futures::TryStreamExt;
 use opendal::{EntryMode, ErrorKind, Metadata, Operator, Scheme};
-use x_disk_core::{StorageDriver, VfsPath};
+use x_disk_core::{ByteStream, StorageDriver, VfsPath};
 use x_disk_spec::{
     DriverCapabilities, DriverKind, EntryKind, EntryMeta, ReadRange, VfsError, VfsResult,
 };
@@ -14,6 +14,11 @@ use x_disk_spec::{
 const DEFAULT_PRESIGN_TTL: Duration = Duration::from_secs(900);
 /// How many files a listing stats at once when the service omits sizes.
 const SIZE_STAT_CONCURRENCY: usize = 8;
+/// Size of the parts of a streamed upload. One part is buffered at a time, whatever the size
+/// of the object, and a few more are in flight.
+const WRITE_CHUNK: usize = 16 * 1024 * 1024;
+/// How many parts of a streamed upload are sent at once.
+const WRITE_CONCURRENCY: usize = 4;
 
 /// Whether a service reports file sizes in its listings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +109,82 @@ impl OpenDalDriver {
             }
             Err(err) => Err(map_opendal_err(err)),
         }
+    }
+
+    /// Checks that a write may store a file at `path`: the driver is writable, `path` is not
+    /// the root, its parent is a directory and nothing folder-like sits at `path`.
+    async fn ensure_writable(&self, path: &VfsPath) -> VfsResult<()> {
+        if !self.capabilities.supports_write {
+            return Err(VfsError::PermissionDenied(path.to_string()));
+        }
+        if path.is_root() {
+            return Err(VfsError::IsADirectory(path.to_string()));
+        }
+        self.ensure_parent_exists(path).await?;
+        if let Ok(existing) = self.stat_raw(path).await {
+            if existing.kind == EntryKind::Directory {
+                return Err(VfsError::IsADirectory(path.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Streams `body` through an OpenDAL writer. An upload that ends within `limit` bytes goes
+    /// out as one request, like a buffered write; anything larger becomes a multipart upload
+    /// the service assembles, so no more than a part is ever held.
+    async fn write_streamed(
+        &self,
+        path: &VfsPath,
+        body: &mut ByteStream,
+        limit: usize,
+    ) -> VfsResult<EntryMeta> {
+        let mut buffered = Vec::new();
+        let mut ended = false;
+        while buffered.len() < limit {
+            match body.next().await {
+                Some(chunk) => buffered.extend_from_slice(&chunk?),
+                None => {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        let rel = to_rel_file(path);
+        if ended {
+            self.op
+                .write(&rel, Bytes::from(buffered))
+                .await
+                .map_err(map_opendal_err)?;
+            return self.stat_raw(path).await;
+        }
+
+        let mut writer = self
+            .op
+            .writer_with(&rel)
+            .chunk(limit)
+            .concurrent(WRITE_CONCURRENCY)
+            .await
+            .map_err(map_opendal_err)?;
+        let sent: VfsResult<()> = async {
+            writer
+                .write(Bytes::from(buffered))
+                .await
+                .map_err(map_opendal_err)?;
+            while let Some(chunk) = body.next().await {
+                writer.write(chunk?).await.map_err(map_opendal_err)?;
+            }
+            Ok(())
+        }
+        .await;
+        // A multipart upload only exists once it is completed; anything else is abandoned.
+        match sent {
+            Ok(()) => writer.close().await.map_err(map_opendal_err),
+            Err(err) => {
+                let _ = writer.abort().await;
+                Err(err)
+            }
+        }?;
+        self.stat_raw(path).await
     }
 
     /// Replaces every listed file's metadata with what `stat` reports, for services whose
@@ -247,22 +328,78 @@ impl StorageDriver for OpenDalDriver {
     }
 
     async fn write(&self, path: &VfsPath, data: Bytes) -> VfsResult<EntryMeta> {
-        if !self.capabilities.supports_write {
-            return Err(VfsError::PermissionDenied(path.to_string()));
-        }
-        if path.is_root() {
-            return Err(VfsError::IsADirectory(path.to_string()));
-        }
-        self.ensure_parent_exists(path).await?;
-        if let Ok(existing) = self.stat_raw(path).await {
-            if existing.kind == EntryKind::Directory {
-                return Err(VfsError::IsADirectory(path.to_string()));
-            }
-        }
-
+        self.ensure_writable(path).await?;
         let rel = to_rel_file(path);
         self.op.write(&rel, data).await.map_err(map_opendal_err)?;
         self.stat_raw(path).await
+    }
+
+    async fn write_stream(
+        &self,
+        path: &VfsPath,
+        mut body: ByteStream,
+        size_hint: Option<u64>,
+    ) -> VfsResult<EntryMeta> {
+        self.ensure_writable(path).await?;
+        let limit = match size_hint {
+            // An announced length no larger than a part is held back for a single request.
+            Some(total) if total as usize <= WRITE_CHUNK => usize::max(total as usize, 1),
+            _ => WRITE_CHUNK,
+        };
+        self.write_streamed(path, &mut body, limit).await
+    }
+
+    /// `CopyObject` on S3-like services: the bytes stay inside the storage.
+    async fn copy(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        let source = self.stat_raw(from).await?;
+        if source.kind == EntryKind::Directory {
+            // Directories are walked and copied file by file by the VFS.
+            return Err(VfsError::Unsupported("copying a directory".to_string()));
+        }
+        self.ensure_writable(to).await?;
+        if from == to {
+            return Ok(source);
+        }
+        self.op
+            .copy(&to_rel_file(from), &to_rel_file(to))
+            .await
+            .map_err(map_opendal_err)?;
+        self.stat_raw(to).await
+    }
+
+    /// Moves one object inside the storage: a native rename where the service has one, a
+    /// server-side copy followed by a delete otherwise (S3).
+    async fn rename(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        if from.is_root() {
+            return Err(VfsError::PermissionDenied(from.to_string()));
+        }
+        let source = self.stat_raw(from).await?;
+        if source.kind == EntryKind::Directory {
+            // A "directory" is a prefix here: its objects move one at a time under the VFS.
+            return Err(VfsError::Unsupported("moving a directory".to_string()));
+        }
+        self.ensure_writable(to).await?;
+        if from == to {
+            return Ok(source);
+        }
+        let (from_rel, to_rel) = (to_rel_file(from), to_rel_file(to));
+        let capability = self.op.info().full_capability();
+        if capability.rename {
+            self.op
+                .rename(&from_rel, &to_rel)
+                .await
+                .map_err(map_opendal_err)?;
+        } else if capability.copy && capability.delete {
+            // Object stores have no rename: the storage copies, then drops the source.
+            self.op
+                .copy(&from_rel, &to_rel)
+                .await
+                .map_err(map_opendal_err)?;
+            self.op.delete(&from_rel).await.map_err(map_opendal_err)?;
+        } else {
+            return Err(VfsError::Unsupported("server-side rename".to_string()));
+        }
+        self.stat_raw(to).await
     }
 
     async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {

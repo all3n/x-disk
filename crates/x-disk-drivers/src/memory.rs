@@ -194,6 +194,94 @@ impl StorageDriver for MemoryDriver {
         }
         Ok(())
     }
+
+    async fn copy(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        let mut guard = self.writable_guard(to).await?;
+        let data = match guard.get(from.as_str()) {
+            None => return Err(VfsError::NotFound(from.to_string())),
+            // Directories are walked and copied file by file by the VFS.
+            Some(MemNode::Dir { .. }) => {
+                return Err(VfsError::Unsupported("copying a directory".to_string()));
+            }
+            Some(MemNode::File { data, .. }) => data.clone(),
+        };
+        let node = MemNode::File {
+            data,
+            modified_at_ms: now_ms(),
+        };
+        let meta = node_to_meta(to, &node);
+        guard.insert(to.as_str().to_string(), node);
+        Ok(meta)
+    }
+
+    async fn rename(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        if from == to {
+            return self.stat(from).await;
+        }
+        if from.is_root() {
+            return Err(VfsError::PermissionDenied(from.to_string()));
+        }
+        let mut guard = self.writable_guard(to).await?;
+        let moved = guard
+            .get(from.as_str())
+            .cloned()
+            .ok_or_else(|| VfsError::NotFound(from.to_string()))?;
+        if let MemNode::Dir { .. } = moved {
+            if matches!(guard.get(to.as_str()), Some(MemNode::File { .. })) {
+                return Err(VfsError::NotADirectory(to.to_string()));
+            }
+            // Moving a directory into its own subtree would delete it with the source.
+            let prefix = format!("{}/", from.as_str());
+            if to.as_str().starts_with(&prefix) {
+                return Err(VfsError::InvalidPath(format!("{to} is inside {from}")));
+            }
+        }
+
+        let prefix = format!("{}/", from.as_str());
+        let subtree: Vec<(String, MemNode)> = guard
+            .iter()
+            .filter(|(key, _)| key.as_str() == from.as_str() || key.starts_with(&prefix))
+            .map(|(key, node)| (key.clone(), node.clone()))
+            .collect();
+        for (key, _) in &subtree {
+            guard.remove(key);
+        }
+        for (key, node) in subtree {
+            let rest = key.strip_prefix(from.as_str()).unwrap_or_default();
+            guard.insert(format!("{}{}", to.as_str(), rest), node);
+        }
+        Ok(node_to_meta(to, &moved))
+    }
+}
+
+impl MemoryDriver {
+    /// The tree locked for writing, once `path` may hold a new file.
+    async fn writable_guard(
+        &self,
+        path: &VfsPath,
+    ) -> VfsResult<tokio::sync::RwLockWriteGuard<'_, BTreeMap<String, MemNode>>> {
+        if self.readonly {
+            return Err(VfsError::PermissionDenied(path.to_string()));
+        }
+        if path.is_root() {
+            return Err(VfsError::IsADirectory(path.to_string()));
+        }
+        let guard = self.nodes.write().await;
+        let parent = path
+            .parent()
+            .ok_or_else(|| VfsError::InvalidPath(path.to_string()))?;
+        match guard.get(parent.as_str()) {
+            None => return Err(VfsError::NotFound(parent.to_string())),
+            Some(MemNode::File { .. }) => {
+                return Err(VfsError::NotADirectory(parent.to_string()));
+            }
+            Some(MemNode::Dir { .. }) => {}
+        }
+        if matches!(guard.get(path.as_str()), Some(MemNode::Dir { .. })) {
+            return Err(VfsError::IsADirectory(path.to_string()));
+        }
+        Ok(guard)
+    }
 }
 
 fn node_to_meta(path: &VfsPath, node: &MemNode) -> EntryMeta {

@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use tempfile::tempdir;
-use x_disk_core::conformance::{run_conformance_suite, verify_conformance};
+use x_disk_core::conformance::{
+    run_conformance_suite, run_copy_move_conformance, run_streaming_conformance, verify_conformance,
+};
 use x_disk_core::{StorageDriver, VfsPath};
 use x_disk_drivers::{LocalDriver, MemoryDriver, OpenDalDriver};
 use x_disk_spec::{DriverCapabilities, DriverKind, EntryMeta, ReadRange, VfsError, VfsResult};
@@ -17,6 +19,40 @@ async fn local_driver_passes_vfs_conformance() {
     let dir = tempdir().expect("create temp dir");
     let driver = LocalDriver::new("local-conformance", dir.path(), false).expect("init local");
     run_conformance_suite(&driver).await;
+}
+
+#[tokio::test]
+async fn memory_driver_streams_uploads_and_copies_server_side() {
+    let driver = MemoryDriver::new("mem-extended", false);
+    run_streaming_conformance(&driver).await;
+    run_copy_move_conformance(&driver).await;
+}
+
+#[tokio::test]
+async fn local_driver_streams_uploads_and_copies_server_side() {
+    let dir = tempdir().expect("create temp dir");
+    let driver = LocalDriver::new("local-extended", dir.path(), false).expect("init local");
+    run_streaming_conformance(&driver).await;
+    run_copy_move_conformance(&driver).await;
+    // The failed upload left no staging file behind.
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read temp dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(left.is_empty(), "staging leftovers: {left:?}");
+}
+
+#[tokio::test]
+async fn opendal_memory_driver_streams_uploads() {
+    // The in-memory OpenDAL service has no server-side copy or rename; it streams.
+    let driver = OpenDalDriver::from_memory("opendal-mem-streaming").expect("init opendal");
+    run_streaming_conformance(&driver).await;
 }
 
 #[tokio::test]
