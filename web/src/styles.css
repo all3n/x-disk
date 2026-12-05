@@ -181,6 +181,127 @@ body,
   gap: 10px;
 }
 
+/* Batch actions for the rows picked in the listing. */
+.xd-batch-bar {
+  padding: 8px 12px;
+  margin-block-end: 12px;
+  border: 1px solid var(--xd-accent-2);
+  border-radius: 8px;
+  background: rgb(37 99 235 / 6%);
+}
+
+/* The listing doubles as a drop target for uploads. */
+.xd-dropzone {
+  position: relative;
+}
+
+.xd-dropzone.is-dragging {
+  outline: 2px dashed var(--xd-accent-2);
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+
+.xd-dropzone-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 6px;
+  background: rgb(255 255 255 / 88%);
+  color: var(--xd-accent-2);
+  text-align: center;
+  pointer-events: none;
+}
+
+.xd-dropzone-overlay > .anticon {
+  font-size: 42px;
+}
+
+/* Uploads with their progress. */
+.xd-upload-panel {
+  margin-block-start: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--xd-border);
+  border-radius: 8px;
+  background: var(--xd-paper);
+}
+
+.xd-upload-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.xd-upload-list {
+  max-block-size: 240px;
+  margin: 4px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.xd-upload-item {
+  display: grid;
+  grid-template-columns: 20px minmax(80px, 1fr) 72px minmax(120px, 1.4fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding-block: 3px;
+  border-block-end: 1px solid var(--xd-band);
+}
+
+.xd-upload-item:last-child {
+  border-block-end: none;
+}
+
+.xd-upload-item-name {
+  min-inline-size: 0;
+}
+
+.xd-upload-item-bar .ant-progress {
+  margin: 0;
+}
+
+/* The directory picker of a move or copy. */
+.xd-dir-picker-list {
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  min-block-size: 96px;
+  max-block-size: 220px;
+  padding: 6px;
+  overflow-y: auto;
+  border: 1px solid var(--xd-border);
+  border-radius: 6px;
+}
+
+.xd-dir-picker-list .ant-btn {
+  text-align: start;
+}
+
+.xd-transfer-failures {
+  margin: 0;
+  padding-inline-start: 18px;
+  max-block-size: 160px;
+  overflow-y: auto;
+}
+
+@media (max-width: 860px) {
+  .xd-upload-item {
+    grid-template-columns: 20px minmax(60px, 1fr) 60px auto;
+  }
+
+  .xd-upload-item-bar {
+    grid-column: 2 / -1;
+  }
+}
+
 .xd-preview-header {
   display: flex;
   flex-wrap: wrap;

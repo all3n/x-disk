@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type Key } from "react";
 import {
   CodeOutlined,
+  CopyOutlined,
   DeleteOutlined,
   DownloadOutlined,
+  EditOutlined,
   EyeOutlined,
   FileExcelOutlined,
   FileImageOutlined,
@@ -14,12 +16,16 @@ import {
   FileWordOutlined,
   FileZipOutlined,
   FolderAddOutlined,
+  FolderOpenOutlined,
   FolderOutlined,
   HomeOutlined,
+  InboxOutlined,
+  MoreOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
   SearchOutlined,
   SoundOutlined,
+  SwapOutlined,
   UploadOutlined,
 } from "@ant-design/icons";
 import {
@@ -27,6 +33,7 @@ import {
   Breadcrumb,
   Button,
   Card,
+  Dropdown,
   Input,
   Modal,
   Popconfirm,
@@ -35,36 +42,36 @@ import {
   Table,
   Tag,
   Typography,
-  Upload,
   message,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import type { UploadProps } from "antd";
 import {
   ApiClientError,
   davDelete,
   davDownloadUrl,
   davMkcol,
-  davUploadFile,
+  describeDavError,
   listFs,
 } from "../api/client";
 import type { EntryMeta, ListEntriesResponse } from "../api/types";
 import { FilePreviewModal } from "../components/FilePreviewModal";
+import { RenameModal } from "../components/RenameModal";
+import { TransferModal, type TransferMode, type TransferRequest } from "../components/TransferModal";
+import { UploadTasksPanel } from "../components/UploadTasksPanel";
+import { useUploadQueue } from "../hooks/useUploadQueue";
 import { formatBytes, formatTimestampMs } from "../utils/format";
+import {
+  collectDroppedFiles,
+  withBrowserRelativeDir,
+  type PickedFile,
+} from "../utils/droppedFiles";
+import { joinVfsPath, parentOf } from "../utils/vfsPath";
 import {
   classifyFile,
   matchesCategoryGroup,
   type CategoryFilterGroup,
   type PreviewCategory,
 } from "../utils/filePreview";
-
-function joinVfsPath(dir: string, name: string): string {
-  const cleanName = name.replace(/^\/+|\/+$/g, "");
-  if (dir === "/") {
-    return `/${cleanName}`;
-  }
-  return `${dir.replace(/\/+$/, "")}/${cleanName}`;
-}
 
 function renderFileIcon(category: PreviewCategory) {
   switch (category) {
@@ -143,6 +150,17 @@ export function FilesPage({ active = true }: { active?: boolean }) {
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilterGroup>("all");
   const [previewEntry, setPreviewEntry] = useState<EntryMeta | null>(null);
 
+  const [selectedKeys, setSelectedKeys] = useState<Key[]>([]);
+  const [renaming, setRenaming] = useState<EntryMeta | null>(null);
+  const [transfer, setTransfer] = useState<TransferRequest | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  // Files dragged across the page. `dragenter` and `dragleave` come in pairs for every child
+  // element the pointer crosses, so only a count tells when all of them have left again.
+  const dragDepth = useRef(0);
+  const [dragging, setDragging] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const folderInput = useRef<HTMLInputElement | null>(null);
+
   // Last known listing per directory: revisits render instantly, then revalidate.
   const dirCache = useRef(new Map<string, CachedListing>());
   // Listings being fetched right now; a navigation joins a prefetch already in flight.
@@ -153,6 +171,11 @@ export function FilesPage({ active = true }: { active?: boolean }) {
   const prefetchBackoff = useRef(new Map<string, number>());
   // Sequence number of the newest navigation; responses of superseded requests are dropped.
   const requestSeq = useRef(0);
+  // The path and listing of the moment, for callbacks that must not go stale.
+  const currentPathRef = useRef(currentPath);
+  currentPathRef.current = currentPath;
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
 
   const fetchListing = useCallback(
     (targetPath: string, refresh: boolean): Promise<ListEntriesResponse> => {
@@ -223,6 +246,23 @@ export function FilesPage({ active = true }: { active?: boolean }) {
       void loadEntries(currentPath);
     }
   }, [active, loadEntries, currentPath]);
+
+  // Rows picked in one directory mean nothing in the next.
+  useEffect(() => setSelectedKeys([]), [currentPath]);
+
+  // A drag that ends anywhere, even outside the page, stops highlighting the drop zone.
+  useEffect(() => {
+    const reset = () => {
+      dragDepth.current = 0;
+      setDragging(false);
+    };
+    window.addEventListener("dragend", reset);
+    window.addEventListener("drop", reset);
+    return () => {
+      window.removeEventListener("dragend", reset);
+      window.removeEventListener("drop", reset);
+    };
+  }, []);
 
   const cancelPrefetch = useCallback((path: string) => {
     const timer = prefetchTimers.current.get(path);
@@ -323,40 +363,150 @@ export function FilesPage({ active = true }: { active?: boolean }) {
     }
   };
 
-  const handleDelete = useCallback(
-    async (entry: EntryMeta) => {
-      try {
-        await davDelete(entry.path);
-        message.success(`已删除 ${entry.name}`);
-        // Drop the row immediately instead of waiting for the revalidated listing.
-        const remaining = entries.filter((item) => item.path !== entry.path);
-        dirCache.current.set(currentPath, { entries: remaining, fetchedAt: 0 });
-        void loadEntries(currentPath);
-      } catch (err) {
-        message.error(err instanceof Error ? err.message : "删除失败");
+  const deleteEntries = useCallback(
+    async (targets: EntryMeta[]) => {
+      setDeleting(true);
+      const gone: string[] = [];
+      const failed: string[] = [];
+      for (const target of targets) {
+        try {
+          await davDelete(target.path);
+          gone.push(target.path);
+        } catch (err) {
+          failed.push(describeDavError(err, `删除 ${target.name} 失败`));
+        }
+      }
+      setDeleting(false);
+      if (gone.length > 0) {
+        // Drop the rows immediately instead of waiting for the revalidated listing.
+        const remaining = entriesRef.current.filter((item) => !gone.includes(item.path));
+        dirCache.current.set(currentPathRef.current, { entries: remaining, fetchedAt: 0 });
+        void loadEntries(currentPathRef.current);
+      }
+      setSelectedKeys((keys) => keys.filter((key) => !gone.includes(String(key))));
+      if (failed.length === 0) {
+        message.success(`已删除 ${gone.length} 项`);
+      } else {
+        message.warning(
+          `${gone.length} 项已删除，${failed.length} 项失败：${failed[0]}${
+            failed.length > 1 ? `（另有 ${failed.length - 1} 项）` : ""
+          }`
+        );
       }
     },
-    [currentPath, entries, loadEntries]
+    [loadEntries]
   );
 
-  const uploadProps: UploadProps = {
-    showUploadList: false,
-    disabled: currentPath === "/",
-    customRequest: async ({ file, onSuccess, onError }) => {
-      const blob = file as File;
-      const target = joinVfsPath(currentPath, blob.name);
-      try {
-        await davUploadFile(target, blob);
-        message.success(`已上传 ${blob.name}`);
-        onSuccess?.("ok");
-        dirCache.current.delete(currentPath);
-        await loadEntries(currentPath);
-      } catch (err) {
-        const errObj = err instanceof Error ? err : new Error("上传失败");
-        message.error(errObj.message);
-        onError?.(errObj);
+  const confirmDelete = useCallback(
+    (entry: EntryMeta) => {
+      Modal.confirm({
+        title: `确认删除 ${entry.name}？`,
+        content: entry.kind === "directory" ? "目录将连同其全部内容一起删除。" : undefined,
+        okText: "删除",
+        okButtonProps: { danger: true },
+        onOk: () => deleteEntries([entry]),
+      });
+    },
+    [deleteEntries]
+  );
+
+  const selectedEntries = useMemo(
+    () => entries.filter((item) => selectedKeys.includes(item.path)),
+    [entries, selectedKeys]
+  );
+
+  const openTransfer = (mode: TransferMode, sources: EntryMeta[]) => {
+    if (sources.length === 0) {
+      return;
+    }
+    // A mount root lives directly below `/`: it belongs to the mount table, not to the files.
+    const movable = sources.filter((source) => parentOf(source.path) !== "/");
+    if (movable.length < sources.length) {
+      message.warning("挂载根目录不能移动或复制");
+    }
+    if (movable.length > 0) {
+      setTransfer({ mode, sources: movable });
+    }
+  };
+
+  // A transfer changed listings behind the page: fetch the folders it touched anew.
+  const afterTransfer = (touched: string[]) => {
+    // Every listing the transfer changed is fetched again, the one on screen included.
+    for (const folder of touched) {
+      dirCache.current.delete(folder);
+    }
+    setSelectedKeys([]);
+    void loadEntries(currentPath);
+  };
+
+  const onBatchSettled = useCallback(
+    (dir: string) => {
+      dirCache.current.delete(dir);
+      if (dir === currentPathRef.current) {
+        void loadEntries(dir);
       }
     },
+    [loadEntries]
+  );
+  const { tasks, queue } = useUploadQueue(onBatchSettled);
+
+  const startUpload = (files: PickedFile[]) => {
+    if (files.length === 0) {
+      message.warning("没有可上传的文件");
+      return;
+    }
+    queue.enqueue(currentPath, files);
+  };
+
+  const pickFiles = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const files = withBrowserRelativeDir(event.target.files ?? []);
+    // Let the same file be picked again after a failed upload.
+    event.target.value = "";
+    startUpload(files);
+  };
+
+  const carriesFiles = (dataTransfer: DataTransfer): boolean =>
+    Array.from(dataTransfer.types ?? []).includes("Files");
+
+  const onDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!carriesFiles(event.dataTransfer)) {
+      return;
+    }
+    event.preventDefault();
+    dragDepth.current += 1;
+    setDragging(true);
+  };
+
+  const onDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!carriesFiles(event.dataTransfer)) {
+      return;
+    }
+    event.preventDefault();
+    // The virtual root aggregates the mounts and holds no files of its own.
+    event.dataTransfer.dropEffect = currentPath === "/" ? "none" : "copy";
+  };
+
+  const onDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!carriesFiles(event.dataTransfer)) {
+      return;
+    }
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) {
+      setDragging(false);
+    }
+  };
+
+  const onDrop = async (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    if (currentPath === "/") {
+      message.warning("请先进入一个挂载目录，再拖放文件");
+      return;
+    }
+    // The entries of a drop are only good in this turn of the event loop.
+    const files = await collectDroppedFiles(event.dataTransfer);
+    startUpload(files);
   };
 
   // Stable column definitions: filtering by keyword no longer re-creates every column.
@@ -430,12 +580,14 @@ export function FilesPage({ active = true }: { active?: boolean }) {
       {
         title: "操作",
         key: "actions",
-        width: 220,
+        width: 250,
         render: (_, record) => {
           const meta =
             record.kind === "file"
               ? classifyFile(record.name, record.mime_type)
               : null;
+          // Mount roots sit directly below `/`; they are managed on the mounts page.
+          const locked = currentPath === "/";
           return (
             <Space size="small">
               {record.kind === "file" && meta?.previewable && (
@@ -457,20 +609,49 @@ export function FilesPage({ active = true }: { active?: boolean }) {
                   下载
                 </Button>
               )}
-              {currentPath !== "/" && (
-                <Popconfirm
-                  title={`确认删除 ${record.name}？`}
-                  onConfirm={() => void handleDelete(record)}
-                >
-                  <Button size="small" danger icon={<DeleteOutlined />} />
-                </Popconfirm>
-              )}
+              <Dropdown
+                trigger={["click"]}
+                menu={{
+                  items: [
+                    {
+                      key: "rename",
+                      icon: <EditOutlined />,
+                      label: "重命名",
+                      disabled: locked,
+                    },
+                    { key: "copy", icon: <CopyOutlined />, label: "复制到…", disabled: locked },
+                    { key: "move", icon: <SwapOutlined />, label: "移动到…", disabled: locked },
+                    { type: "divider" },
+                    {
+                      key: "delete",
+                      icon: <DeleteOutlined />,
+                      label: "删除",
+                      danger: true,
+                      disabled: locked,
+                    },
+                  ],
+                  onClick: ({ key, domEvent }) => {
+                    domEvent.stopPropagation();
+                    if (key === "rename") {
+                      setRenaming(record);
+                    } else if (key === "copy" || key === "move") {
+                      openTransfer(key, [record]);
+                    } else if (key === "delete") {
+                      confirmDelete(record);
+                    }
+                  },
+                }}
+              >
+                <Button size="small" icon={<MoreOutlined />}>
+                  更多
+                </Button>
+              </Dropdown>
             </Space>
           );
         },
-      }
+      },
     ],
-    [currentPath, handleDelete, schedulePrefetch, cancelPrefetch]
+    [currentPath, confirmDelete]
   );
 
   return (
@@ -496,15 +677,21 @@ export function FilesPage({ active = true }: { active?: boolean }) {
             >
               新建目录
             </Button>
-            <Upload {...uploadProps}>
-              <Button
-                type="primary"
-                icon={<UploadOutlined />}
-                disabled={currentPath === "/"}
-              >
-                上传文件
-              </Button>
-            </Upload>
+            <Button
+              icon={<FolderOpenOutlined />}
+              disabled={currentPath === "/"}
+              onClick={() => folderInput.current?.click()}
+            >
+              上传文件夹
+            </Button>
+            <Button
+              type="primary"
+              icon={<UploadOutlined />}
+              disabled={currentPath === "/"}
+              onClick={() => fileInput.current?.click()}
+            >
+              上传文件
+            </Button>
           </Space>
         }
       >
@@ -582,24 +769,98 @@ export function FilesPage({ active = true }: { active?: boolean }) {
           </div>
         </Space>
 
-        <Table<EntryMeta>
-          key={currentPath}
-          rowKey="path"
-          // Listings that arrive within the delay never flash a spinner.
-          loading={{ spinning: loading, delay: 120 }}
-          dataSource={filteredEntries}
-          pagination={{ pageSize: 20, showSizeChanger: true }}
-          columns={columns}
-          onRow={(record) =>
-            record.kind === "directory"
-              ? {
-                  onMouseEnter: () => schedulePrefetch(record.path),
-                  onMouseLeave: () => cancelPrefetch(record.path),
-                }
-              : {}
-          }
+        {selectedKeys.length > 0 && (
+          <Space wrap className="xd-batch-bar" aria-label="批量操作">
+            <Typography.Text strong>已选择 {selectedKeys.length} 项</Typography.Text>
+            <Button
+              size="small"
+              icon={<CopyOutlined />}
+              onClick={() => openTransfer("copy", selectedEntries)}
+            >
+              复制
+            </Button>
+            <Button
+              size="small"
+              icon={<SwapOutlined />}
+              onClick={() => openTransfer("move", selectedEntries)}
+            >
+              移动
+            </Button>
+            <Popconfirm
+              title={`确认删除选中的 ${selectedKeys.length} 项？`}
+              description="目录将连同其全部内容一起删除。"
+              okText="删除"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => void deleteEntries(selectedEntries)}
+            >
+              <Button size="small" danger icon={<DeleteOutlined />} loading={deleting}>
+                删除
+              </Button>
+            </Popconfirm>
+            <Button size="small" type="text" onClick={() => setSelectedKeys([])}>
+              取消选择
+            </Button>
+          </Space>
+        )}
+
+        <div
+          className={dragging ? "xd-dropzone is-dragging" : "xd-dropzone"}
+          onDragEnter={onDragEnter}
+          onDragOver={onDragOver}
+          onDragLeave={onDragLeave}
+          onDrop={(event) => void onDrop(event)}
+        >
+          {dragging && (
+            <div className="xd-dropzone-overlay" aria-hidden="true">
+              <InboxOutlined />
+              <Typography.Title level={5} style={{ margin: 0 }}>
+                {currentPath === "/"
+                  ? "请先进入一个挂载目录，再拖放文件"
+                  : `松开鼠标，上传到 ${currentPath}`}
+              </Typography.Title>
+              <Typography.Text type="secondary">支持多个文件与整个文件夹</Typography.Text>
+            </div>
+          )}
+          <Table<EntryMeta>
+            key={currentPath}
+            rowKey="path"
+            // Listings that arrive within the delay never flash a spinner.
+            loading={{ spinning: loading, delay: 120 }}
+            dataSource={filteredEntries}
+            pagination={{ pageSize: 20, showSizeChanger: true }}
+            columns={columns}
+            rowSelection={{ selectedRowKeys: selectedKeys, onChange: setSelectedKeys }}
+            onRow={(record) =>
+              record.kind === "directory"
+                ? {
+                    onMouseEnter: () => schedulePrefetch(record.path),
+                    onMouseLeave: () => cancelPrefetch(record.path),
+                  }
+                : {}
+            }
+          />
+        </div>
+
+        <UploadTasksPanel
+          tasks={tasks}
+          onCancel={(id) => queue.cancel(id)}
+          onClearFinished={() => queue.clearFinished()}
         />
       </Card>
+
+      <input ref={fileInput} type="file" multiple hidden onChange={pickFiles} />
+      <input
+        // The folder picker is a non-standard attribute React does not know; the browser fills
+        // `webkitRelativePath` of what it hands back.
+        ref={(element) => {
+          folderInput.current = element;
+          element?.setAttribute("webkitdirectory", "");
+        }}
+        type="file"
+        multiple
+        hidden
+        onChange={pickFiles}
+      />
 
       <Modal
         title="新建目录"
@@ -618,6 +879,22 @@ export function FilesPage({ active = true }: { active?: boolean }) {
           onPressEnter={() => void handleCreateDir()}
         />
       </Modal>
+
+      <RenameModal
+        entry={renaming}
+        onClose={() => setRenaming(null)}
+        onRenamed={(folder) => {
+          dirCache.current.delete(folder);
+          void loadEntries(currentPath);
+        }}
+      />
+
+      <TransferModal
+        request={transfer}
+        startDir={currentPath}
+        onClose={() => setTransfer(null)}
+        onFinished={afterTransfer}
+      />
 
       <FilePreviewModal
         entry={previewEntry}
