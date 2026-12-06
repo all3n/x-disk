@@ -24,6 +24,7 @@ hex.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+base64.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
 tower.workspace = true

@@ -459,13 +459,18 @@ cmd_test_db() {
 }
 
 cmd_deps_check() {
-  webdav_tree="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p x-disk-proto-webdav -e normal)"
-  if printf '%s\n' "$webdav_tree" | grep -q 'x-disk-drivers'; then
-    log_err "architecture violation: x-disk-proto-webdav depends on x-disk-drivers"
-    return 1
-  fi
+  # 协议层只向下依赖 x-disk-spec / x-disk-core，不得触达驱动层；新增协议 crate 时加入此列表。
+  local protocol_crates="x-disk-proto-webdav x-disk-proto-fuse"
+  local crate tree
+  for crate in $protocol_crates; do
+    tree="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p "$crate" -e normal)"
+    if printf '%s\n' "$tree" | grep -q 'x-disk-drivers'; then
+      log_err "architecture violation: $crate depends on x-disk-drivers"
+      return 1
+    fi
+  done
   api_tree="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p x-disk-api -e normal)"
-  if printf '%s\n' "$api_tree" | grep -qE 'x-disk-drivers|x-disk-proto-webdav'; then
+  if printf '%s\n' "$api_tree" | grep -qE 'x-disk-drivers|x-disk-proto-'; then
     log_err "architecture violation: x-disk-api depends on driver or protocol layers"
     return 1
   fi

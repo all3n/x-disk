@@ -39,7 +39,7 @@
     },
     {
       "capabilities": {
-        "case_insensitive": true,
+        "case_insensitive": false,
         "supports_direct_link": false,
         "supports_range_read": true,
         "supports_write": true
@@ -439,5 +439,6 @@
       "supports_proxy": true
     }
   ],
+  "platform": "linux",
   "version": "0.1.0"
 }

@@ -1,5 +1,6 @@
 //! Unified asynchronous Virtual File System (VFS) core for `x-disk`.
 
+pub mod auth;
 pub mod driver;
 pub mod path;
 pub mod router;
@@ -9,9 +10,10 @@ pub mod vault;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 
-pub use driver::{DriverFactory, StorageDriver};
+pub use auth::{AuthMethod, AuthStatus, GatewayAuth, SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECS};
+pub use driver::{BlockCacheObserver, ByteStream, DriverFactory, StorageDriver};
 pub use path::VfsPath;
-pub use router::VfsService;
+pub use router::{CacheMode, VfsService, GATEWAY_CHUNK};
 pub use store::{detect_database_kind, PersistedMount, SecretStore, SqlSecretStore};
 pub use vault::{derive_master_key, CredentialVault};
 

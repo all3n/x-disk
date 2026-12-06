@@ -2,26 +2,32 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{header, StatusCode as AxumStatusCode, Uri};
+use axum::http::{header, Extensions, HeaderMap, StatusCode as AxumStatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use clap::{Args, Parser, Subcommand};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
+use tower_http::compression::predicate::{Predicate, SizeAbove};
+use tower_http::compression::CompressionLayer;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use x_disk_api::{
     api_router, export_openapi_yaml, resolve_config_secrets, resolve_proxy_profile, ApiState,
 };
+use x_disk_cache::{BlockCache, CacheConfig, CachedDriverFactory, DEFAULT_READ_AHEAD};
 use x_disk_core::{
-    derive_master_key, DriverFactory, SecretStore, SqlSecretStore, VfsPath, VfsService,
+    derive_master_key, BlockCacheObserver, DriverFactory, GatewayAuth, SecretStore, SqlSecretStore,
+    VfsPath, VfsService,
 };
 use x_disk_drivers::{
     builtin_driver_schema_descriptors, create_local_driver, create_memory_driver,
     BuiltinDriverFactory,
 };
+use x_disk_proto_fuse::{self as fuse, FuseOptions, MountOptions};
 use x_disk_proto_webdav::{webdav_router, WebDavConfig};
 use x_disk_spec::{
     build_baidu_oauth_authorize_url, export_driver_schemas_json, parse_google_oauth_json, ApiError,
@@ -79,7 +85,7 @@ enum Commands {
         #[command(subcommand)]
         action: DriverAction,
     },
-    /// Mount virtual namespace locally via FUSE (Phase 2).
+    /// Mount the drives at a local directory (FUSE: macFUSE, FUSE 3 or WinFsp).
     Mount(MountArgs),
 }
 
@@ -89,6 +95,26 @@ struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1:8080")]
     bind: String,
 
+    #[command(flatten)]
+    source: SourceArgs,
+
+    /// Optional API token protecting every API route and the WebDAV gateway. Callers send it as
+    /// a Bearer token, as the Basic password (WebDAV clients) or hold it as a session cookie.
+    #[arg(long, env = "X_DISK_API_TOKEN")]
+    api_token: Option<String>,
+
+    /// Enable HTTP 302 direct links for WebDAV GET/HEAD when supported by the driver.
+    #[arg(long, default_value_t = false)]
+    enable_direct_link: bool,
+
+    /// Optional directory containing built React web UI assets (defaults to ./web/dist if present).
+    #[arg(long, env = "X_DISK_WEB_DIR", value_name = "DIR")]
+    web_dir: Option<PathBuf>,
+}
+
+/// Where the drives of a process come from. `serve` and `mount` bring them up the same way.
+#[derive(Args)]
+struct SourceArgs {
     /// Database connection URL (sqlite:, postgres://, or mysql://). Defaults to local SQLite.
     #[arg(
         long,
@@ -105,22 +131,50 @@ struct ServeArgs {
     #[arg(long, env = "X_DISK_MASTER_KEY")]
     master_key: Option<String>,
 
-    /// Optional Bearer API token required for control-plane secret and mount mutations.
-    #[arg(long, env = "X_DISK_API_TOKEN")]
-    api_token: Option<String>,
-
     /// Mount local directories using VFS_PATH=LOCAL_DIR (repeatable).
     /// Defaults to an in-memory demo drive at /demo when no mounts are configured or persisted.
     #[arg(long = "mount", value_name = "VFS_PATH=LOCAL_DIR")]
     mounts: Vec<String>,
 
-    /// Enable HTTP 302 direct links for WebDAV GET/HEAD when supported by the driver.
-    #[arg(long, default_value_t = false)]
-    enable_direct_link: bool,
+    /// Directory for the block read-ahead cache in front of the cloud drivers; passing it turns
+    /// the cache on. Local directories and the in-memory demo drive never go through it.
+    #[arg(long, env = "X_DISK_CACHE_DIR", value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
 
-    /// Optional directory containing built React web UI assets (defaults to ./web/dist if present).
-    #[arg(long, env = "X_DISK_WEB_DIR", value_name = "DIR")]
-    web_dir: Option<PathBuf>,
+    /// The most the block cache may hold on disk (a number of bytes, or one with KB, MB, GB, TB
+    /// or KiB, MiB, GiB, TiB behind it).
+    #[arg(long, default_value = "1GiB", value_name = "SIZE")]
+    cache_size: String,
+
+    /// Bytes per cached block, in the same form as --cache-size.
+    #[arg(long, default_value = "4MiB", value_name = "SIZE")]
+    cache_block_size: String,
+
+    /// Blocks a sequential read pulls in beyond the one asked for.
+    #[arg(long, default_value_t = DEFAULT_READ_AHEAD, value_name = "N")]
+    cache_read_ahead: u32,
+
+    /// How long what the cache knows about a file may be used before the driver is asked about
+    /// it again (a number of seconds, or one with s, m, h or d behind it).
+    #[arg(long, default_value = "30s", value_name = "DURATION")]
+    cache_ttl: String,
+}
+
+#[derive(Args)]
+struct MountArgs {
+    /// Existing directory to mount the drives on (e.g. /mnt/x-disk).
+    target: PathBuf,
+
+    #[command(flatten)]
+    source: SourceArgs,
+
+    /// Mount read-only: nothing done through the mount changes a drive.
+    #[arg(long, default_value_t = false)]
+    read_only: bool,
+
+    /// Let other users reach the mount too. They then have the same access as the mounting user.
+    #[arg(long, default_value_t = false)]
+    allow_other: bool,
 }
 
 #[derive(Args, Clone)]
@@ -320,12 +374,6 @@ enum DriverAction {
     Guide { kind: String },
 }
 
-#[derive(Args)]
-struct MountArgs {
-    /// Target local mount point (e.g. /mnt/x-disk or X:).
-    target: String,
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     init_tracing();
@@ -344,7 +392,7 @@ async fn main() -> ExitCode {
             DriverAction::List => run_driver_list(),
             DriverAction::Guide { kind } => run_driver_guide(&kind),
         },
-        Commands::Mount(args) => run_mount(&args.target),
+        Commands::Mount(args) => run_mount(args).await,
     };
 
     match res {
@@ -365,22 +413,50 @@ fn init_tracing() {
         .try_init();
 }
 
-async fn run_serve(args: ServeArgs) -> Result<(), String> {
-    let vfs = Arc::new(VfsService::new());
-    let factory = BuiltinDriverFactory;
+/// A process and its drives, ready to be served over HTTP or mounted.
+struct Assembled {
+    vfs: Arc<VfsService>,
+    /// Builds the drivers of the mounts added while the process runs, with the block cache in
+    /// front of the cloud drives when one is configured.
+    driver_factory: Arc<dyn DriverFactory>,
+    secret_store: Option<Arc<dyn SecretStore>>,
+}
 
-    let secret_store: Option<Arc<dyn SecretStore>> = if args.no_db {
+/// Brings up the drives the same way for `serve` and `mount`: the mounts persisted in the
+/// database, the ones given on the command line, the block cache, and, without any of them, a
+/// demo drive.
+async fn assemble(source: &SourceArgs) -> Result<Assembled, String> {
+    let vfs = Arc::new(VfsService::new());
+    let factory: Arc<dyn DriverFactory> = Arc::new(BuiltinDriverFactory);
+    // With a cache directory, every cloud driver this process builds gets the cache in front
+    // of it: the mounts restored from the database, and the ones added over the API later.
+    let driver_factory: Arc<dyn DriverFactory> = match source.cache_dir.as_deref() {
+        Some(dir) => {
+            let config = cache_config(source, dir)?;
+            let cache = BlockCache::open(config).await;
+            vfs.set_block_cache(Arc::clone(&cache) as Arc<dyn BlockCacheObserver>);
+            info!(
+                dir = %dir.display(),
+                enabled = cache.stats().enabled,
+                "block read-ahead cache configured for the cloud drives"
+            );
+            Arc::new(CachedDriverFactory::new(factory, cache))
+        }
+        None => factory,
+    };
+
+    let secret_store: Option<Arc<dyn SecretStore>> = if source.no_db {
         warn!("running with --no-db; server secret store and mount persistence are disabled");
         None
     } else {
-        let passphrase = args.master_key.as_deref().unwrap_or("").trim();
+        let passphrase = source.master_key.as_deref().unwrap_or("").trim();
         if passphrase.is_empty() {
             return Err(
                 "X_DISK_MASTER_KEY (or --master-key) must be set unless --no-db is passed"
                     .to_string(),
             );
         }
-        let store = SqlSecretStore::connect(&args.database_url, derive_master_key(passphrase))
+        let store = SqlSecretStore::connect(&source.database_url, derive_master_key(passphrase))
             .await
             .map_err(|e| e.to_string())?;
         info!(db_kind = ?store.database_kind(), "connected encrypted server database");
@@ -409,7 +485,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
                         )
                     })?;
             let mount_path = VfsPath::parse(&pm.mount_path).map_err(|e| e.to_string())?;
-            let driver = factory
+            let driver = driver_factory
                 .build_with_proxy(&pm.driver_id, &resolved_cfg, resolved_proxy.as_ref())
                 .map_err(|e| e.to_string())?;
             vfs.mount_with_proxy(mount_path.clone(), driver, pm.proxy_id.clone())
@@ -425,7 +501,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         Some(store_arc)
     };
 
-    for (idx, spec) in args.mounts.iter().enumerate() {
+    for (idx, spec) in source.mounts.iter().enumerate() {
         let (raw_vfs, raw_local) = spec
             .split_once('=')
             .ok_or_else(|| format!("invalid --mount '{spec}', expected VFS_PATH=LOCAL_DIR"))?;
@@ -437,43 +513,73 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         info!(mount = %mount_path, local_dir = raw_local, "mounted local directory");
     }
 
-    if args.mounts.is_empty() && vfs.mounts().is_empty() {
+    if source.mounts.is_empty() && vfs.mounts().is_empty() {
         let mount_path = VfsPath::parse("/demo").map_err(|e| e.to_string())?;
         let driver = create_memory_driver("demo-memory", false);
         vfs.mount(mount_path, driver).map_err(|e| e.to_string())?;
         info!("mounted default in-memory driver at /demo");
     }
 
+    Ok(Assembled {
+        vfs,
+        driver_factory,
+        secret_store,
+    })
+}
+
+async fn run_serve(args: ServeArgs) -> Result<(), String> {
+    let Assembled {
+        vfs,
+        driver_factory,
+        secret_store,
+    } = assemble(&args.source).await?;
+
     let api_token = args
         .api_token
         .filter(|t| !t.trim().is_empty())
         .map(SecretString::new);
+    // One credential guards the control plane and the WebDAV gateway alike.
+    let gateway_auth = GatewayAuth::new(api_token.clone());
 
     let api_state = ApiState {
         vfs: Arc::clone(&vfs),
         driver_schemas: builtin_driver_schema_descriptors(),
-        driver_factory: Some(Arc::new(factory)),
+        driver_factory: Some(Arc::clone(&driver_factory)),
         secret_store,
         api_token,
     };
     let webdav_cfg = WebDavConfig {
         mount_prefix: "/dav".to_string(),
         allow_direct_link: args.enable_direct_link,
+        auth: gateway_auth.clone(),
     };
 
-    let mut app = Router::new()
-        .merge(api_router(api_state))
-        .nest_service("/dav", webdav_router(vfs, webdav_cfg));
-
     let resolved_web_dir = resolve_web_dir(args.web_dir.as_deref())?;
+    let mut console = Router::new().merge(api_router(api_state));
     if let Some(web_root) = &resolved_web_dir {
         let web_state = Arc::new(web_root.clone());
-        app = app.fallback(move |uri: Uri| serve_web_static(State(Arc::clone(&web_state)), uri));
+        console =
+            console.fallback(move |uri: Uri| serve_web_static(State(Arc::clone(&web_state)), uri));
     }
+
+    // Control-plane JSON and console assets are gzipped, while WebDAV only gzips its protocol
+    // metadata so file payloads keep flowing byte-exact.
+    let app = Router::new()
+        .merge(console.layer(compression_layer()))
+        .nest_service(
+            "/dav",
+            webdav_router(vfs, webdav_cfg).layer(webdav_compression_layer()),
+        );
 
     let listener = tokio::net::TcpListener::bind(&args.bind)
         .await
         .map_err(|e| format!("failed to bind {}: {e}", args.bind))?;
+    if !gateway_auth.is_required() {
+        warn!(
+            bind = %args.bind,
+            "no --api-token configured: every API route and the WebDAV gateway accept unauthenticated requests"
+        );
+    }
     info!(
         bind = %args.bind,
         web_ui = resolved_web_dir
@@ -488,6 +594,184 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     axum::serve(listener, app)
         .await
         .map_err(|e| format!("server exited with error: {e}"))
+}
+
+/// The smallest block worth having: below it, a stream costs one index entry per handful of bytes.
+const MIN_BLOCK_SIZE: u64 = 64 * 1024;
+
+/// The block cache's settings as the command line gave them.
+fn cache_config(source: &SourceArgs, dir: &Path) -> Result<CacheConfig, String> {
+    let mut config = CacheConfig::new(dir);
+    config.capacity_bytes = parse_size(&source.cache_size)?;
+    config.block_size = parse_size(&source.cache_block_size)?;
+    config.read_ahead = source.cache_read_ahead;
+    config.identity_ttl = parse_duration(&source.cache_ttl)?;
+    if config.block_size < MIN_BLOCK_SIZE {
+        return Err(format!(
+            "--cache-block-size must be at least {}",
+            format_size(MIN_BLOCK_SIZE)
+        ));
+    }
+    if config.block_size > config.capacity_bytes {
+        return Err(format!(
+            "--cache-size must hold at least one block ({}); it is {}",
+            format_size(config.block_size),
+            format_size(config.capacity_bytes)
+        ));
+    }
+    Ok(config)
+}
+
+/// A size as given on the command line: a number of bytes, or one with a unit behind it. Units
+/// count by thousands (`KB`, `MB`, `GB`, `TB`) or by 1024s (`KiB`, `MiB`, `GiB`, `TiB`).
+fn parse_size(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    let (number, unit) = text.split_at(digits);
+    let amount = number.parse::<u64>().map_err(|_| {
+        format!("'{text}' is not a size: expected a number of bytes, optionally with a unit")
+    })?;
+    let unit = unit.trim().to_ascii_lowercase();
+    let (base, power) = match unit.as_str() {
+        "" | "b" => (1u64, 0u32),
+        "kb" => (1000, 1),
+        "mb" => (1000, 2),
+        "gb" => (1000, 3),
+        "tb" => (1000, 4),
+        "kib" => (1024, 1),
+        "mib" => (1024, 2),
+        "gib" => (1024, 3),
+        "tib" => (1024, 4),
+        _ => return Err(format!("'{text}' is not a size: unknown unit '{unit}'")),
+    };
+    let scale = base
+        .checked_pow(power)
+        .ok_or_else(|| format!("'{text}' is too large"))?;
+    amount
+        .checked_mul(scale)
+        .ok_or_else(|| format!("'{text}' is too large"))
+}
+
+/// A duration as given on the command line: a number of seconds, or one with `s`, `m`, `h` or
+/// `d` behind it.
+fn parse_duration(text: &str) -> Result<Duration, String> {
+    let text = text.trim();
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    let (number, unit) = text.split_at(digits);
+    let amount = number
+        .parse::<u64>()
+        .map_err(|_| format!("'{text}' is not a duration: expected a number of seconds"))?;
+    let unit = unit.trim().to_ascii_lowercase();
+    let seconds = match unit.as_str() {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return Err(format!("'{text}' is not a duration: unknown unit '{unit}'")),
+    };
+    amount
+        .checked_mul(seconds)
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("'{text}' is too long"))
+}
+
+/// A number of bytes as a round binary unit when it is one (`4MiB`), or in bytes otherwise.
+fn format_size(bytes: u64) -> String {
+    const BINARY: [(&str, u64); 4] = [
+        ("TiB", 1 << 40),
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1 << 10),
+    ];
+    for (unit, scale) in BINARY {
+        if bytes >= scale && bytes % scale == 0 {
+            return format!("{}{unit}", bytes / scale);
+        }
+    }
+    format!("{bytes}B")
+}
+
+/// Gzip framing costs roughly 26 bytes, so smaller bodies rarely shrink and often grow; they are
+/// sent as-is, which also spares the CPU on chatty small calls such as `fs/stat`.
+const MIN_COMPRESSIBLE_BYTES: u16 = 1024;
+
+/// Gzip for textual payloads (API JSON, console assets) when the client advertises support.
+/// Binary media, byte-range responses and the SSE metrics stream are left untouched.
+fn compression_layer() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().compress_when(console_predicate())
+}
+
+fn console_predicate() -> impl Predicate {
+    is_compressible.and(SizeAbove::new(MIN_COMPRESSIBLE_BYTES))
+}
+
+/// WebDAV gzips protocol metadata only. File payloads can share the console's content types (a
+/// `.json` or `.html` file answers `application/json` / `text/html` alike), so the discriminator
+/// is the status: `207 Multi-Status` bodies are directory listings, never file content. Leaving
+/// files raw keeps downloads from being throttled to gzip throughput on fast links.
+fn webdav_compression_layer() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().compress_when(webdav_predicate())
+}
+
+fn webdav_predicate() -> impl Predicate {
+    is_webdav_metadata.and(SizeAbove::new(MIN_COMPRESSIBLE_BYTES))
+}
+
+fn is_webdav_metadata(
+    status: AxumStatusCode,
+    _version: Version,
+    _headers: &HeaderMap,
+    _extensions: &Extensions,
+) -> bool {
+    status == AxumStatusCode::MULTI_STATUS
+}
+
+fn is_compressible(
+    status: AxumStatusCode,
+    _version: Version,
+    headers: &HeaderMap,
+    _extensions: &Extensions,
+) -> bool {
+    // Bodies that carry none, or implement byte-range semantics, must stay byte-exact.
+    if matches!(
+        status,
+        AxumStatusCode::PARTIAL_CONTENT | AxumStatusCode::NO_CONTENT | AxumStatusCode::NOT_MODIFIED
+    ) || headers.contains_key(header::CONTENT_RANGE)
+    {
+        return false;
+    }
+
+    let Some(content_type) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    // Compressing an event stream buffers frames until the buffer fills, stalling live metrics.
+    if essence == "text/event-stream" {
+        return false;
+    }
+    essence.starts_with("text/")
+        || essence.starts_with("font/")
+        || essence.ends_with("+json")
+        || essence.ends_with("+xml")
+        || matches!(
+            essence.as_str(),
+            "application/json"
+                | "application/javascript"
+                | "application/xml"
+                | "application/wasm"
+                | "application/x-yaml"
+                | "application/yaml"
+                | "application/manifest+json"
+                | "image/svg+xml"
+        )
 }
 
 fn resolve_web_dir(explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
@@ -1106,12 +1390,595 @@ fn run_driver_guide(kind: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn run_mount(target: &str) -> Result<(), String> {
-    println!(
-        "FUSE local mount to '{target}' is planned for Phase 2 (x-disk-proto-fuse via unifuse: rfuse3 / winfsp)."
+/// Puts the drives `serve` offers behind a directory of this machine, until it is unmounted.
+async fn run_mount(args: MountArgs) -> Result<(), String> {
+    fuse::check_mount_point(&args.target)?;
+    // A missing kernel driver is said here, in a few seconds, instead of a hang and a bare errno.
+    let environment = fuse::check_environment(args.allow_other).await;
+    if !environment.ready {
+        return Err(environment.describe());
+    }
+    info!(found = %environment.summary, "the host can mount");
+    let assembled = assemble(&args.source).await?;
+
+    // Whoever owns the mount point, the user running x-disk, owns everything in it.
+    #[cfg(unix)]
+    let options = FuseOptions {
+        read_only: args.read_only,
+        ..FuseOptions::owner_of(&args.target)
+    };
+    #[cfg(not(unix))]
+    let options = FuseOptions {
+        read_only: args.read_only,
+        ..FuseOptions::default()
+    };
+    info!(
+        target = %args.target.display(),
+        drives = assembled.vfs.mounts().len(),
+        read_only = args.read_only,
+        "mounting the drives; stop with Ctrl-C or by unmounting the directory"
     );
-    println!(
-        "You can run the zero-dependency WebDAV and Control-Plane gateway today via: x-disk serve"
-    );
+    let mounts = MountOptions {
+        allow_other: args.allow_other,
+    };
+    let mounting = fuse::mount(Arc::clone(&assembled.vfs), &args.target, &options, &mounts);
+    #[cfg(unix)]
+    {
+        // On a stop signal the session is already dropped here, and rfuse3 unmounts behind it.
+        match until_signalled(mounting).await? {
+            Some(result) => result,
+            None => unmounted_by_signal().await,
+        }
+    }
+    #[cfg(not(unix))]
+    mounting.await
+}
+
+/// Runs `work` until it finishes, or until Ctrl-C or a termination signal asks the process to
+/// stop. `None` then; `work` is dropped by the time this returns.
+///
+/// # Errors
+///
+/// Returns an error when the signals cannot be listened for.
+#[cfg(unix)]
+async fn until_signalled<T>(
+    work: impl std::future::Future<Output = T>,
+) -> Result<Option<T>, String> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut interrupt =
+        signal(SignalKind::interrupt()).map_err(|e| format!("cannot listen for Ctrl-C: {e}"))?;
+    let mut terminate =
+        signal(SignalKind::terminate()).map_err(|e| format!("cannot listen for SIGTERM: {e}"))?;
+    tokio::select! {
+        output = work => Ok(Some(output)),
+        _ = interrupt.recv() => Ok(None),
+        _ = terminate.recv() => Ok(None),
+    }
+}
+
+/// rfuse3 unmounts in the background once a session is dropped; it gets a moment for that
+/// before the process goes away.
+#[cfg(unix)]
+async fn unmounted_by_signal() -> Result<(), String> {
+    info!("stopping the mount; the platform is given a moment to unmount");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+    use x_disk_core::conformance::{
+        run_conformance_suite, run_copy_move_conformance, run_streaming_conformance,
+    };
+    use x_disk_proto_fuse::{FileType, FsError, OpenFlags, UniFuseFilesystem, VfsFuse};
+
+    const LARGE: &[u8] = &[b' '; 4096];
+
+    fn response(status: AxumStatusCode, headers: &[(&'static str, &str)], body: Bytes) -> Response {
+        let mut response = Response::builder()
+            .status(status)
+            .body(Body::from(body))
+            .expect("valid response");
+        for (name, value) in headers {
+            response
+                .headers_mut()
+                .insert(*name, value.parse().expect("valid header value"));
+        }
+        response
+    }
+
+    fn compressible_with(status: AxumStatusCode, content_type: Option<&str>) -> bool {
+        let headers: Vec<_> = content_type
+            .map(|content_type| ("content-type", content_type))
+            .into_iter()
+            .collect();
+        console_predicate().should_compress(&response(status, &headers, Bytes::from_static(LARGE)))
+    }
+
+    #[test]
+    fn textual_payloads_are_compressed() {
+        for content_type in [
+            "application/json",
+            "application/xml; charset=utf-8",
+            "text/javascript",
+            "text/css",
+            "text/html; charset=utf-8",
+            "application/wasm",
+            "image/svg+xml",
+            "application/problem+json",
+        ] {
+            assert!(
+                compressible_with(AxumStatusCode::OK, Some(content_type)),
+                "{content_type} must be compressed"
+            );
+        }
+    }
+
+    #[test]
+    fn binary_media_event_streams_and_byte_ranges_are_untouched() {
+        for content_type in [
+            "text/event-stream",
+            "video/mp4",
+            "image/jpeg",
+            "application/octet-stream",
+            "application/pdf",
+        ] {
+            assert!(
+                !compressible_with(AxumStatusCode::OK, Some(content_type)),
+                "{content_type} must not be compressed"
+            );
+        }
+        assert!(!compressible_with(AxumStatusCode::OK, None));
+
+        let ranged = response(
+            AxumStatusCode::PARTIAL_CONTENT,
+            &[
+                ("content-type", "text/plain"),
+                ("content-range", "bytes 0-4/10"),
+            ],
+            Bytes::from_static(LARGE),
+        );
+        assert!(!console_predicate().should_compress(&ranged));
+    }
+
+    #[test]
+    fn small_bodies_are_sent_as_is() {
+        let mut body = vec![b'x'; MIN_COMPRESSIBLE_BYTES as usize - 1];
+        let below = response(
+            AxumStatusCode::OK,
+            &[("content-type", "application/json")],
+            Bytes::from(body.clone()),
+        );
+        assert!(!console_predicate().should_compress(&below));
+
+        body.push(b'x');
+        let at_threshold = response(
+            AxumStatusCode::OK,
+            &[("content-type", "application/json")],
+            Bytes::from(body),
+        );
+        assert!(console_predicate().should_compress(&at_threshold));
+    }
+
+    #[test]
+    fn webdav_compresses_listings_but_never_file_payloads() {
+        let xml = [("content-type", "application/xml; charset=utf-8")];
+        let listing = response(
+            AxumStatusCode::MULTI_STATUS,
+            &xml,
+            Bytes::from_static(LARGE),
+        );
+        assert!(webdav_predicate().should_compress(&listing));
+
+        // Files share the console's content types, so only the status tells them apart.
+        for content_type in ["application/json", "text/html", "text/plain"] {
+            let file = response(
+                AxumStatusCode::OK,
+                &[("content-type", content_type)],
+                Bytes::from_static(LARGE),
+            );
+            assert!(
+                !webdav_predicate().should_compress(&file),
+                "a {content_type} file payload must stay byte-exact"
+            );
+        }
+
+        let tiny_listing = response(
+            AxumStatusCode::MULTI_STATUS,
+            &xml,
+            Bytes::from_static(b"<D:multistatus/>"),
+        );
+        assert!(!webdav_predicate().should_compress(&tiny_listing));
+    }
+
+    fn serve_with(extra: &[&str]) -> ServeArgs {
+        let mut words = vec!["x-disk", "serve"];
+        words.extend_from_slice(extra);
+        match Cli::try_parse_from(words)
+            .expect("the command line parses")
+            .command
+        {
+            Commands::Serve(args) => args,
+            _ => panic!("serve was asked for"),
+        }
+    }
+
+    #[test]
+    fn cache_settings_default_to_what_the_contract_says() {
+        let args = serve_with(&[]);
+        assert!(
+            args.source.cache_dir.is_none(),
+            "the cache stays off until a directory is given"
+        );
+        let config = cache_config(&args.source, Path::new("/tmp/x-disk-cache")).unwrap();
+        assert_eq!(config.capacity_bytes, 1024 * 1024 * 1024);
+        assert_eq!(config.block_size, 4 * 1024 * 1024);
+        assert_eq!(config.read_ahead, 3);
+        assert_eq!(config.identity_ttl, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn cache_settings_take_units() {
+        let args = serve_with(&[
+            "--cache-dir",
+            "/var/cache/x-disk",
+            "--cache-size",
+            "512MB",
+            "--cache-block-size",
+            "1 MiB",
+            "--cache-read-ahead",
+            "7",
+            "--cache-ttl",
+            "5m",
+        ]);
+        assert_eq!(
+            args.source.cache_dir,
+            Some(PathBuf::from("/var/cache/x-disk"))
+        );
+        let config = cache_config(&args.source, args.source.cache_dir.as_deref().unwrap()).unwrap();
+        assert_eq!(config.capacity_bytes, 512_000_000);
+        assert_eq!(config.block_size, 1024 * 1024);
+        assert_eq!(config.read_ahead, 7);
+        assert_eq!(config.identity_ttl, Duration::from_secs(5 * 60));
+    }
+
+    #[test]
+    fn sizes_and_durations_that_make_no_sense_are_refused() {
+        assert_eq!(parse_size("4096").unwrap(), 4096);
+        assert_eq!(parse_size("2 GiB").unwrap(), 2 << 30);
+        assert_eq!(parse_size("1kb").unwrap(), 1000);
+        for nonsense in ["", "abc", "-5", "1.5GiB", "1XB", "18446744073709551616TiB"] {
+            assert!(parse_size(nonsense).is_err(), "{nonsense:?} is not a size");
+        }
+        assert_eq!(parse_duration("45").unwrap(), Duration::from_secs(45));
+        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
+        for nonsense in ["", "s", "5x", "1h30m", "18446744073709551616d"] {
+            assert!(
+                parse_duration(nonsense).is_err(),
+                "{nonsense:?} is not a duration"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_settings_that_cannot_work_stop_the_server_with_the_reason() {
+        let args = serve_with(&["--cache-block-size", "1024"]);
+        let err = cache_config(&args.source, Path::new("/tmp/x")).unwrap_err();
+        assert!(
+            err.contains("--cache-block-size") && err.contains("64KiB"),
+            "{err}"
+        );
+
+        let args = serve_with(&["--cache-size", "1MiB"]);
+        let err = cache_config(&args.source, Path::new("/tmp/x")).unwrap_err();
+        assert!(
+            err.contains("--cache-size") && err.contains("4MiB"),
+            "{err}"
+        );
+
+        let args = serve_with(&["--cache-ttl", "soon"]);
+        let err = cache_config(&args.source, Path::new("/tmp/x")).unwrap_err();
+        assert!(err.contains("'soon'"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_drive_in_front_of_the_cache_passes_the_conformance_suites() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let mut config = CacheConfig::new(root.path().join("cache"));
+        config.block_size = 64 * 1024;
+        let cache = BlockCache::open(config).await;
+        // A local drive by hand: the daemon leaves local drives uncached, but any driver may
+        // be put in front of the cache, and the real driver must still keep to the contract.
+        let driver = cache.wrap(create_local_driver("under-cache", &data, false).unwrap());
+        run_conformance_suite(driver.as_ref()).await;
+        run_streaming_conformance(driver.as_ref()).await;
+        run_copy_move_conformance(driver.as_ref()).await;
+        let stats = cache.stats();
+        assert_eq!(stats.errors, 0);
+        assert!(stats.hits > 0);
+    }
+
+    fn mount_with(words: &[&str]) -> MountArgs {
+        let mut all = vec!["x-disk", "mount", "/mnt/x-disk"];
+        all.extend_from_slice(words);
+        match Cli::try_parse_from(all)
+            .expect("the command line parses")
+            .command
+        {
+            Commands::Mount(args) => args,
+            _ => panic!("mount was asked for"),
+        }
+    }
+
+    fn source_with(words: &[String]) -> SourceArgs {
+        let all: Vec<&str> = std::iter::once("x-disk")
+            .chain(["mount", "/mnt/x-disk"])
+            .chain(words.iter().map(String::as_str))
+            .collect();
+        match Cli::try_parse_from(all)
+            .expect("the command line parses")
+            .command
+        {
+            Commands::Mount(MountArgs { source, .. }) => source,
+            _ => panic!("mount was asked for"),
+        }
+    }
+
+    /// The filesystem of a mount over the drives `source` brings up, its staging files under
+    /// `dir`.
+    async fn filesystem_over(source: &SourceArgs, dir: &Path, read_only: bool) -> VfsFuse {
+        let vfs = assemble(source).await.expect("the drives come up").vfs;
+        VfsFuse::new(
+            vfs,
+            FuseOptions {
+                read_only,
+                spool_dir: dir.to_path_buf(),
+                ..FuseOptions::default()
+            },
+        )
+    }
+
+    #[test]
+    fn mount_takes_the_drives_from_the_same_settings_as_serve() {
+        let plain = mount_with(&[]);
+        assert_eq!(plain.target, PathBuf::from("/mnt/x-disk"));
+        assert!(!plain.read_only && !plain.allow_other);
+        assert!(
+            !plain.source.no_db,
+            "the database is used unless told otherwise"
+        );
+
+        let args = mount_with(&["--read-only", "--allow-other", "--cache-size", "2GiB"]);
+        assert!(args.read_only && args.allow_other);
+        let config = cache_config(&args.source, Path::new("/tmp/x-disk-cache")).unwrap();
+        assert_eq!(config.capacity_bytes, 2 * 1024 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_mount_point_that_is_not_a_directory_is_refused_at_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let words = ["--no-db".to_owned()];
+        let missing = MountArgs {
+            target: dir.path().join("missing"),
+            source: source_with(&words),
+            read_only: false,
+            allow_other: false,
+        };
+        let err = run_mount(missing).await.unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "mount point {} is not a directory; create an empty one first",
+                dir.path().join("missing").display()
+            )
+        );
+
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let misplaced = MountArgs {
+            target: file.clone(),
+            source: source_with(&words),
+            read_only: false,
+            allow_other: false,
+        };
+        assert!(run_mount(misplaced)
+            .await
+            .unwrap_err()
+            .starts_with("mount point "));
+
+        // FUSE refuses to mount over a directory that holds something.
+        let err = run_mount(MountArgs {
+            target: dir.path().to_path_buf(),
+            source: source_with(&words),
+            read_only: false,
+            allow_other: false,
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "mount point {} is not empty; FUSE only mounts on an empty directory",
+                dir.path().display()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn the_drives_reach_a_mount_the_way_they_reach_http() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("hello.txt"), b"Hello from the disk").unwrap();
+        let words = [
+            "--no-db".to_owned(),
+            "--mount".to_owned(),
+            format!("/data={}", data.display()),
+        ];
+        let filesystem =
+            filesystem_over(&source_with(&words), &dir.path().join("staging"), false).await;
+
+        let root = filesystem.getattr(Path::new("")).await.unwrap();
+        assert_eq!(root.kind, FileType::Directory);
+        let listed: Vec<String> = filesystem
+            .readdir(Path::new(""))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(
+            listed,
+            ["data"],
+            "a drive given on the command line replaces the demo drive"
+        );
+
+        let hello = filesystem
+            .open(Path::new("data/hello.txt"), OpenFlags::read_only())
+            .await
+            .unwrap();
+        let read = filesystem
+            .read(Path::new("data/hello.txt"), hello, 6, 1024)
+            .await
+            .unwrap();
+        assert_eq!(read, b"from the disk");
+        filesystem
+            .release(Path::new("data/hello.txt"), hello)
+            .await
+            .unwrap();
+
+        // What is written through the mount lands in the directory behind the drive.
+        let creating = OpenFlags {
+            write: true,
+            create: true,
+            truncate: true,
+            ..OpenFlags::read_only()
+        };
+        let (note, _) = filesystem
+            .create(Path::new("data/note.txt"), creating, 0o644)
+            .await
+            .unwrap();
+        filesystem
+            .write(
+                Path::new("data/note.txt"),
+                note,
+                0,
+                b"written through the mount",
+            )
+            .await
+            .unwrap();
+        filesystem
+            .release(Path::new("data/note.txt"), note)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(data.join("note.txt")).unwrap(),
+            b"written through the mount"
+        );
+        filesystem
+            .mkdir(Path::new("data/folder"), 0o755)
+            .await
+            .unwrap();
+        assert!(data.join("folder").is_dir());
+        assert!(
+            std::fs::read_dir(dir.path().join("staging"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "staging files leave with their handles"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_only_mount_leaves_the_drive_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("hello.txt"), b"Hello").unwrap();
+        let words = [
+            "--no-db".to_owned(),
+            "--mount".to_owned(),
+            format!("/data={}", data.display()),
+        ];
+        let filesystem =
+            filesystem_over(&source_with(&words), &dir.path().join("staging"), true).await;
+
+        let attr = filesystem
+            .getattr(Path::new("data/hello.txt"))
+            .await
+            .unwrap();
+        assert_eq!((attr.size, attr.perm), (5, 0o444));
+        assert!(matches!(
+            filesystem
+                .create(Path::new("data/new.txt"), OpenFlags::write_only(), 0o644)
+                .await,
+            Err(FsError::ReadOnly)
+        ));
+        assert!(matches!(
+            filesystem.mkdir(Path::new("data/folder"), 0o755).await,
+            Err(FsError::ReadOnly)
+        ));
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn without_any_drive_a_mount_offers_the_demo_drive() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let words = ["--no-db".to_owned()];
+        let filesystem = filesystem_over(&source_with(&words), dir.path(), false).await;
+        let listed: Vec<String> = filesystem
+            .readdir(Path::new(""))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(listed, ["demo"]);
+    }
+    /// Records when the work it sits in is dropped.
+    struct Session(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_signal_ends_the_mount_and_the_session_is_gone_by_then() {
+        use std::sync::atomic::AtomicBool;
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let session = Session(Arc::clone(&dropped));
+        // A session that never ends on its own, like a mounted filesystem.
+        let waiting = tokio::spawn(async move {
+            let work = async {
+                let _session = session;
+                std::future::pending::<()>().await;
+            };
+            until_signalled(work).await
+        });
+        // The signals have to be listened for before this one is sent.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status();
+        assert!(sent.expect("the kill command").success());
+        let outcome = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the signal ends the wait")
+            .expect("the task joins")
+            .expect("the signals were listened for");
+        assert!(outcome.is_none());
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the session was dropped before the wait returned, which is what unmounts"
+        );
+    }
 }

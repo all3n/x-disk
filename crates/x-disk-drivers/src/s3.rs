@@ -8,6 +8,9 @@ use x_disk_spec::{
     DriverCapabilities, DriverKind, ProxyProfile, S3DriverConfig, VfsError, VfsResult,
 };
 
+#[cfg(test)]
+mod conformance;
+
 use crate::opendal_adapter::{map_opendal_err, OpenDalDriver};
 use crate::proxy::build_http_client;
 

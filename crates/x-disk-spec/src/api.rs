@@ -34,6 +34,8 @@ pub struct MountInfo {
 pub struct ListEntriesQuery {
     /// Virtual path to list (defaults to `/`).
     pub path: Option<String>,
+    /// When `true`, bypasses the VFS metadata cache and revalidates against the storage backend.
+    pub refresh: Option<bool>,
 }
 
 /// Directory listing payload for `GET /api/v1/fs/list`.
@@ -49,12 +51,47 @@ pub struct DriverSchemasResponse {
     pub drivers: Vec<DriverSchemaDescriptor>,
 }
 
+/// How the block read-ahead cache in front of the drivers is doing (`vfs-semantics.md`,
+/// section 10).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BlockCacheStats {
+    /// Whether reads are going through the cache at all.
+    pub enabled: bool,
+    /// Blocks handed out without a driver read of their own, read-ahead included.
+    pub hits: u64,
+    /// Blocks that made the cache read from the driver.
+    pub misses: u64,
+    /// Bytes handed to readers.
+    pub bytes_served: u64,
+    /// Bytes read from the drivers for cached files.
+    pub bytes_read_from_driver: u64,
+    /// The part of those read ahead of the block that was asked for.
+    pub bytes_read_ahead: u64,
+    /// Blocks the store dropped to stay within `capacity_bytes`.
+    pub evicted_blocks: u64,
+    /// Blocks the store holds right now.
+    pub stored_blocks: u64,
+    /// The bytes those blocks take on disk.
+    pub stored_bytes: u64,
+    /// The most the store may hold, in bytes.
+    pub capacity_bytes: u64,
+    /// Bytes per block.
+    pub block_size: u64,
+    /// How many blocks a sequential read pulls in beyond the one asked for.
+    pub read_ahead_blocks: u32,
+    /// Times the cache failed and left the reading to the driver.
+    pub errors: u64,
+}
+
 /// Real-time telemetry snapshot emitted by `GET /api/v1/metrics/stream`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct MetricsSnapshot {
     pub timestamp_ms: u64,
     pub active_mounts: usize,
     pub cache_entry_count: u64,
+    /// Only there while the block read-ahead cache is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_cache: Option<BlockCacheStats>,
 }
 
 /// Request payload for `POST /api/v1/mounts` to dynamically mount a storage driver.

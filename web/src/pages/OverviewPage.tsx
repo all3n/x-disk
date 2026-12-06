@@ -1,6 +1,7 @@
 import { CopyOutlined, DatabaseOutlined, HddOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { Button, Card, Descriptions, Space, Statistic, Tag, Typography, message } from "antd";
 import type { HealthResponse, MetricsSnapshot, MountInfo } from "../api/types";
+import { BlockCacheCard } from "../components/BlockCacheCard";
 import { MetricsChart, type TelemetryPoint } from "../components/MetricsChart";
 
 interface OverviewPageProps {
@@ -73,6 +74,8 @@ export function OverviewPage({
         </Card>
       </div>
 
+      <BlockCacheCard stats={latestMetric?.block_cache} />
+
       <Card
         title={
           <Space>
@@ -97,7 +100,7 @@ export function OverviewPage({
             <Tag color="processing">XChaCha20Poly1305</Tag>
           </Descriptions.Item>
           <Descriptions.Item label="FUSE 本地挂载">
-            <Tag>Phase 2 规划 (unifuse)</Tag>
+            <Tag color="success">x-disk mount (unifuse)</Tag>
           </Descriptions.Item>
           <Descriptions.Item label="SMB 2/3 & DLNA">
             <Tag>Phase 3 规划</Tag>

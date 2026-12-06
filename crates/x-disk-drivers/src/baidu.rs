@@ -9,20 +9,36 @@ use moka::future::Cache;
 use reqwest::header::{CONTENT_TYPE, RANGE, USER_AGENT};
 use reqwest::Client;
 use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::RwLock;
-use x_disk_core::{StorageDriver, VfsPath};
+use x_disk_core::{ByteStream, StorageDriver, VfsPath};
 use x_disk_spec::{
     BaiduDriverConfig, DriverCapabilities, DriverKind, EntryKind, EntryMeta, ProxyProfile,
     ReadRange, SecretString, VfsError, VfsResult,
 };
 
+#[cfg(test)]
+mod conformance;
+
 use crate::proxy::build_http_client;
+use crate::spool::{spool_body, StagingFile};
 
 const DEFAULT_BAIDU_OAUTH_ENDPOINT: &str = "https://openapi.baidu.com/oauth/2.0/token";
 const DEFAULT_BAIDU_API_BASE: &str = "https://pan.baidu.com";
 const DEFAULT_BAIDU_UPLOAD_BASE: &str = "https://d.pcs.baidu.com";
 const DEFAULT_BAIDU_USER_AGENT: &str = "pan.baidu.com";
 const DEFAULT_CHUNK_SIZE_BYTES: u64 = 4 * 1024 * 1024;
+/// Block size of an upload. `precreate` needs the MD5 of every block up front, so blocks are
+/// hashed and then uploaded one at a time.
+const UPLOAD_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
+/// Boundary of the `multipart/form-data` body a block is sent in.
+const UPLOAD_BOUNDARY: &str = "----xdisk-baidu-boundary-9a3f";
+/// Page size for Baidu's `xpan/file?method=list` endpoint.
+const BAIDU_PAGE_SIZE: usize = 1000;
+/// Safety cap in case a misbehaving upstream keeps returning full pages.
+const BAIDU_MAX_PAGES: usize = 100;
+/// Freshness window for path -> entry metadata, matching the VFS metadata TTL.
+const BAIDU_ENTRY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_CONCURRENCY: usize = 4;
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
@@ -93,6 +109,22 @@ struct BaiduFileMetasResp {
 #[derive(Debug, Deserialize)]
 struct BaiduFileMetaItem {
     dlink: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BaiduFilemanagerResp {
+    #[serde(default)]
+    errno: i64,
+    #[serde(default)]
+    info: Vec<BaiduFilemanagerInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BaiduFilemanagerInfo {
+    #[serde(default)]
+    errno: i64,
+    #[serde(default)]
+    status: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -330,7 +362,7 @@ impl BaiduDriver {
             token_manager: BaiduTokenManager::with_endpoint_and_client(cfg, oauth_endpoint, http),
             entry_cache: Cache::builder()
                 .max_capacity(20_000)
-                .time_to_live(Duration::from_secs(60))
+                .time_to_live(BAIDU_ENTRY_CACHE_TTL)
                 .build(),
         })
     }
@@ -349,60 +381,87 @@ impl BaiduDriver {
         }
     }
 
+    /// Lists `path` page by page; a page shorter than the requested limit ends the listing.
     async fn list_remote(&self, path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
         let token = self.token_manager.access_token().await?;
         let dir = self.remote_path(path);
         let url = format!("{}/rest/2.0/xpan/file", self.api_base);
+        let limit = BAIDU_PAGE_SIZE.to_string();
 
-        let resp = self
-            .http
-            .get(&url)
-            .header(USER_AGENT, &self.user_agent)
-            .query(&[
-                ("method", "list"),
-                ("dir", dir.as_str()),
-                ("order", "name"),
-                ("limit", "1000"),
-                ("access_token", token.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|e| VfsError::Backend(format!("baidu list failed: {e}")))?;
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        for _ in 0..BAIDU_MAX_PAGES {
+            let start_str = start.to_string();
+            let resp = self
+                .http
+                .get(&url)
+                .header(USER_AGENT, &self.user_agent)
+                .query(&[
+                    ("method", "list"),
+                    ("dir", dir.as_str()),
+                    ("order", "name"),
+                    ("start", start_str.as_str()),
+                    ("limit", limit.as_str()),
+                    ("access_token", token.as_str()),
+                ])
+                .send()
+                .await
+                .map_err(|e| VfsError::Backend(format!("baidu list failed: {e}")))?;
 
-        let status = resp.status();
-        if status.as_u16() == 401 {
-            self.token_manager.invalidate().await;
-            return Err(VfsError::AuthExpired("baidu HTTP 401".to_string()));
-        }
-        if !status.is_success() {
-            return Err(VfsError::Backend(format!(
-                "baidu list returned HTTP {status}"
-            )));
-        }
+            let status = resp.status();
+            if status.as_u16() == 401 {
+                self.token_manager.invalidate().await;
+                return Err(VfsError::AuthExpired("baidu HTTP 401".to_string()));
+            }
+            if !status.is_success() {
+                return Err(VfsError::Backend(format!(
+                    "baidu list returned HTTP {status}"
+                )));
+            }
 
-        let parsed: BaiduListResp = resp
-            .json()
-            .await
-            .map_err(|e| VfsError::Backend(format!("baidu list JSON invalid: {e}")))?;
-        map_baidu_errno(parsed.errno, path.as_str())?;
+            let parsed: BaiduListResp = resp
+                .json()
+                .await
+                .map_err(|e| VfsError::Backend(format!("baidu list JSON invalid: {e}")))?;
+            map_baidu_errno(parsed.errno, path.as_str())?;
 
-        let mut out = Vec::with_capacity(parsed.list.len());
-        for raw in parsed.list {
-            let child_path = path.join(&raw.server_filename)?;
-            let is_dir = raw.isdir == 1;
-            let entry = BaiduEntry {
-                fs_id: raw.fs_id,
-                size: if is_dir { 0 } else { raw.size },
-                is_dir,
-                mtime_secs: raw.server_mtime,
-                md5: raw.md5.clone(),
-            };
-            self.entry_cache
-                .insert(child_path.as_str().to_string(), entry.clone())
-                .await;
-            out.push(entry_to_meta(&child_path, &entry));
+            let page_len = parsed.list.len();
+            for raw in parsed.list {
+                let child_path = path.join(&raw.server_filename)?;
+                let is_dir = raw.isdir == 1;
+                let entry = BaiduEntry {
+                    fs_id: raw.fs_id,
+                    size: if is_dir { 0 } else { raw.size },
+                    is_dir,
+                    mtime_secs: raw.server_mtime,
+                    md5: raw.md5.clone(),
+                };
+                self.entry_cache
+                    .insert(child_path.as_str().to_string(), entry.clone())
+                    .await;
+                out.push(entry_to_meta(&child_path, &entry));
+            }
+            if page_len < BAIDU_PAGE_SIZE {
+                break;
+            }
+            start += BAIDU_PAGE_SIZE;
         }
         Ok(out)
+    }
+
+    /// Fails with `NotFound` when the parent of `path` is missing and with `NotADirectory` when
+    /// it is a file: the xpan API answers both with `errno -9`, so the difference has to be
+    /// resolved before a create leaks it.
+    async fn ensure_parent_is_dir(&self, path: &VfsPath) -> VfsResult<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| VfsError::InvalidPath(path.to_string()))?;
+        match self.resolve_entry(&parent).await {
+            Ok(entry) if !entry.is_dir => Err(VfsError::NotADirectory(parent.to_string())),
+            Ok(_) => Ok(()),
+            Err(VfsError::NotFound(_)) => Err(VfsError::NotFound(parent.to_string())),
+            Err(err) => Err(err),
+        }
     }
 
     async fn resolve_entry(&self, path: &VfsPath) -> VfsResult<BaiduEntry> {
@@ -566,13 +625,22 @@ impl StorageDriver for BaiduDriver {
     }
 
     async fn list(&self, path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
-        if !path.is_root() {
-            let entry = self.resolve_entry(path).await?;
-            if !entry.is_dir {
-                return Err(VfsError::NotADirectory(path.to_string()));
+        let direct = self.list_remote(path).await;
+        // Only a failed or empty listing is ambiguous: tell a genuinely empty directory
+        // apart from a file or a missing path by consulting the parent listing.
+        let ambiguous = match &direct {
+            Err(VfsError::NotFound(_)) => true,
+            Ok(entries) => entries.is_empty(),
+            _ => false,
+        };
+        if ambiguous && !path.is_root() {
+            match self.resolve_entry(path).await {
+                Ok(entry) if entry.is_dir => {}
+                Ok(_) => return Err(VfsError::NotADirectory(path.to_string())),
+                Err(err) => return Err(err),
             }
         }
-        self.list_remote(path).await
+        direct
     }
 
     async fn read_range(&self, path: &VfsPath, range: ReadRange) -> VfsResult<Bytes> {
@@ -626,130 +694,75 @@ impl StorageDriver for BaiduDriver {
     }
 
     async fn write(&self, path: &VfsPath, data: Bytes) -> VfsResult<EntryMeta> {
-        if path.is_root() {
-            return Err(VfsError::IsADirectory(path.to_string()));
+        self.ensure_uploadable(path).await?;
+        let size = data.len() as u64;
+        self.upload(path, &mut UploadSource::Memory(&data), size)
+            .await
+    }
+
+    /// Streams `body` into `path`. The xpan upload needs every block's MD5 before it starts,
+    /// so the bytes are spooled to a temporary file first: memory stays at one block whatever
+    /// the size, and the file is removed whether the upload succeeds or fails.
+    async fn write_stream(
+        &self,
+        path: &VfsPath,
+        mut body: ByteStream,
+        _size_hint: Option<u64>,
+    ) -> VfsResult<EntryMeta> {
+        self.ensure_uploadable(path).await?;
+        let staging = StagingFile::in_temp_dir().await?;
+        let mut file = staging.open().await?;
+        let size = spool_body(&mut file, &mut body).await?;
+        self.upload(path, &mut UploadSource::Spooled(&mut file), size)
+            .await
+    }
+
+    /// Copies the file `from` to `to` inside the account (`filemanager` with `opera=copy`).
+    async fn copy(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        self.ensure_uploadable(to).await?;
+        let entry = self.resolve_entry(from).await?;
+        if entry.is_dir {
+            // Directories are walked and copied file by file by the VFS.
+            return Err(VfsError::Unsupported("copying a directory".to_string()));
         }
-        if let Ok(existing) = self.resolve_entry(path).await {
+        self.filemanager("copy", from, to).await?;
+        self.entry_cache.invalidate(to.as_str()).await;
+        self.stat(to).await
+    }
+
+    /// Moves or renames `from` to `to` inside the account (`filemanager` with `opera=move`).
+    async fn rename(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+        if from.is_root() {
+            return Err(VfsError::PermissionDenied(from.to_string()));
+        }
+        if from == to {
+            return self.stat(from).await;
+        }
+        let entry = self.resolve_entry(from).await?;
+        if entry.is_dir && to.strip_prefix(from).is_some() {
+            return Err(VfsError::InvalidPath(format!("{to} is inside {from}")));
+        }
+        if let Ok(existing) = self.resolve_entry(to).await {
             if existing.is_dir {
-                return Err(VfsError::IsADirectory(path.to_string()));
+                return Err(VfsError::IsADirectory(to.to_string()));
             }
+        } else {
+            self.ensure_parent_is_dir(to).await?;
         }
-
-        let token = self.token_manager.access_token().await?;
-        let remote = self.remote_path(path);
-        let size_str = data.len().to_string();
-        let md5_hex = hex::encode(Md5::digest(&data));
-        let block_list = format!("[\"{md5_hex}\"]");
-
-        // 1. Precreate
-        let precreate_url = format!("{}/rest/2.0/xpan/file", self.api_base);
-        let pre_resp = self
-            .http
-            .post(&precreate_url)
-            .header(USER_AGENT, &self.user_agent)
-            .query(&[("method", "precreate"), ("access_token", token.as_str())])
-            .form(&[
-                ("path", remote.as_str()),
-                ("size", size_str.as_str()),
-                ("isdir", "0"),
-                ("autoinit", "1"),
-                ("rtype", "3"),
-                ("block_list", block_list.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|e| VfsError::Backend(format!("baidu precreate failed: {e}")))?;
-        let pre_parsed: BaiduErrnoResp = pre_resp
-            .json()
-            .await
-            .map_err(|e| VfsError::Backend(format!("baidu precreate JSON invalid: {e}")))?;
-        map_baidu_errno(pre_parsed.errno, path.as_str())?;
-        let uploadid = pre_parsed
-            .uploadid
-            .ok_or_else(|| VfsError::Backend("baidu precreate missing uploadid".to_string()))?;
-
-        // 2. Superfile2 chunk upload (single slice for phase 2 baseline)
-        let boundary = "----xdisk-baidu-boundary-9a3f";
-        let mut body = Vec::with_capacity(data.len() + 256);
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n"
-            )
-            .as_bytes(),
-        );
-        body.extend_from_slice(&data);
-        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-
-        let upload_url = format!("{}/rest/2.0/pcs/superfile2", self.upload_base);
-        let up_resp = self
-            .http
-            .post(&upload_url)
-            .header(USER_AGENT, &self.user_agent)
-            .header(
-                CONTENT_TYPE,
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .query(&[
-                ("method", "upload"),
-                ("type", "tmpfile"),
-                ("path", remote.as_str()),
-                ("uploadid", uploadid.as_str()),
-                ("partseq", "0"),
-                ("access_token", token.as_str()),
-            ])
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| VfsError::Backend(format!("baidu upload failed: {e}")))?;
-        if !up_resp.status().is_success() {
-            return Err(VfsError::Backend(format!(
-                "baidu superfile2 returned HTTP {}",
-                up_resp.status()
-            )));
-        }
-
-        // 3. Create / commit file
-        let create_resp = self
-            .http
-            .post(&precreate_url)
-            .header(USER_AGENT, &self.user_agent)
-            .query(&[("method", "create"), ("access_token", token.as_str())])
-            .form(&[
-                ("path", remote.as_str()),
-                ("size", size_str.as_str()),
-                ("isdir", "0"),
-                ("rtype", "3"),
-                ("uploadid", uploadid.as_str()),
-                ("block_list", block_list.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|e| VfsError::Backend(format!("baidu create failed: {e}")))?;
-        let created: BaiduErrnoResp = create_resp
-            .json()
-            .await
-            .map_err(|e| VfsError::Backend(format!("baidu create JSON invalid: {e}")))?;
-        map_baidu_errno(created.errno, path.as_str())?;
-
-        let entry = BaiduEntry {
-            fs_id: created.fs_id.unwrap_or(0),
-            size: created.size.unwrap_or(data.len() as u64),
-            is_dir: false,
-            mtime_secs: created.mtime.unwrap_or(0),
-            md5: created.md5.or(Some(md5_hex)),
-        };
-        self.entry_cache
-            .insert(path.as_str().to_string(), entry.clone())
-            .await;
-        Ok(entry_to_meta(path, &entry))
+        self.filemanager("move", from, to).await?;
+        self.invalidate_entry_tree(from).await;
+        self.entry_cache.invalidate(to.as_str()).await;
+        self.stat(to).await
     }
 
     async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
         if path.is_root() {
             return Err(VfsError::AlreadyExists(path.to_string()));
         }
-        if self.resolve_entry(path).await.is_ok() {
-            return Err(VfsError::AlreadyExists(path.to_string()));
+        match self.resolve_entry(path).await {
+            Ok(_) => return Err(VfsError::AlreadyExists(path.to_string())),
+            Err(VfsError::NotFound(_)) => self.ensure_parent_is_dir(path).await?,
+            _ => {}
         }
 
         let token = self.token_manager.access_token().await?;
@@ -789,7 +802,7 @@ impl StorageDriver for BaiduDriver {
         if path.is_root() {
             return Err(VfsError::PermissionDenied(path.to_string()));
         }
-        let _ = self.resolve_entry(path).await?;
+        let entry = self.resolve_entry(path).await?;
 
         let token = self.token_manager.access_token().await?;
         let remote = self.remote_path(path);
@@ -817,9 +830,284 @@ impl StorageDriver for BaiduDriver {
             .map_err(|e| VfsError::Backend(format!("baidu delete JSON invalid: {e}")))?;
         map_baidu_errno(parsed.errno, path.as_str())?;
 
-        self.entry_cache.invalidate(path.as_str()).await;
+        if entry.is_dir {
+            self.invalidate_entry_tree(path).await;
+        } else {
+            self.entry_cache.invalidate(path.as_str()).await;
+        }
         Ok(())
     }
+
+    async fn invalidate_cache(&self) {
+        self.entry_cache.invalidate_all();
+    }
+}
+
+impl BaiduDriver {
+    /// Makes sure an upload may store a file at `path`: not the root, no directory there and a
+    /// directory as parent.
+    async fn ensure_uploadable(&self, path: &VfsPath) -> VfsResult<()> {
+        if path.is_root() {
+            return Err(VfsError::IsADirectory(path.to_string()));
+        }
+        match self.resolve_entry(path).await {
+            Ok(existing) if existing.is_dir => {
+                return Err(VfsError::IsADirectory(path.to_string()));
+            }
+            // The parent listing failed: say why the parent cannot hold the file.
+            Err(VfsError::NotFound(_)) => self.ensure_parent_is_dir(path).await?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Stores `size` bytes of `source` at `path`: `precreate` with the MD5 of every block, one
+    /// `superfile2` request per block, then `create`.
+    async fn upload(
+        &self,
+        path: &VfsPath,
+        source: &mut UploadSource<'_>,
+        size: u64,
+    ) -> VfsResult<EntryMeta> {
+        let blocks = blocks_of(size, UPLOAD_BLOCK_BYTES);
+        let mut digests = Vec::with_capacity(blocks);
+        for index in 0..blocks {
+            let block = source.block(index, UPLOAD_BLOCK_BYTES).await?;
+            digests.push(hex::encode(Md5::digest(&block)));
+        }
+        let block_list = serde_json::to_string(&digests)
+            .map_err(|e| VfsError::Internal(format!("block_list encode error: {e}")))?;
+
+        let token = self.token_manager.access_token().await?;
+        let remote = self.remote_path(path);
+        let api = format!("{}/rest/2.0/xpan/file", self.api_base);
+        let size_str = size.to_string();
+
+        // 1. Precreate
+        let pre_resp = self
+            .http
+            .post(&api)
+            .header(USER_AGENT, &self.user_agent)
+            .query(&[("method", "precreate"), ("access_token", token.as_str())])
+            .form(&[
+                ("path", remote.as_str()),
+                ("size", size_str.as_str()),
+                ("isdir", "0"),
+                ("autoinit", "1"),
+                ("rtype", "3"),
+                ("block_list", block_list.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| VfsError::Backend(format!("baidu precreate failed: {e}")))?;
+        let pre_parsed: BaiduErrnoResp = pre_resp
+            .json()
+            .await
+            .map_err(|e| VfsError::Backend(format!("baidu precreate JSON invalid: {e}")))?;
+        map_baidu_errno(pre_parsed.errno, path.as_str())?;
+        let uploadid = pre_parsed
+            .uploadid
+            .ok_or_else(|| VfsError::Backend("baidu precreate missing uploadid".to_string()))?;
+
+        // 2. One superfile2 request per block, in order.
+        let upload_url = format!("{}/rest/2.0/pcs/superfile2", self.upload_base);
+        for index in 0..blocks {
+            let block = source.block(index, UPLOAD_BLOCK_BYTES).await?;
+            let partseq = index.to_string();
+            let up_resp = self
+                .http
+                .post(&upload_url)
+                .header(USER_AGENT, &self.user_agent)
+                .header(
+                    CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={UPLOAD_BOUNDARY}"),
+                )
+                .query(&[
+                    ("method", "upload"),
+                    ("type", "tmpfile"),
+                    ("path", remote.as_str()),
+                    ("uploadid", uploadid.as_str()),
+                    ("partseq", partseq.as_str()),
+                    ("access_token", token.as_str()),
+                ])
+                .body(multipart_body(&block))
+                .send()
+                .await
+                .map_err(|e| VfsError::Backend(format!("baidu upload failed: {e}")))?;
+            if !up_resp.status().is_success() {
+                return Err(VfsError::Backend(format!(
+                    "baidu superfile2 returned HTTP {}",
+                    up_resp.status()
+                )));
+            }
+        }
+
+        // 3. Create / commit file
+        let create_resp = self
+            .http
+            .post(&api)
+            .header(USER_AGENT, &self.user_agent)
+            .query(&[("method", "create"), ("access_token", token.as_str())])
+            .form(&[
+                ("path", remote.as_str()),
+                ("size", size_str.as_str()),
+                ("isdir", "0"),
+                ("rtype", "3"),
+                ("uploadid", uploadid.as_str()),
+                ("block_list", block_list.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| VfsError::Backend(format!("baidu create failed: {e}")))?;
+        let created: BaiduErrnoResp = create_resp
+            .json()
+            .await
+            .map_err(|e| VfsError::Backend(format!("baidu create JSON invalid: {e}")))?;
+        map_baidu_errno(created.errno, path.as_str())?;
+
+        let entry = BaiduEntry {
+            fs_id: created.fs_id.unwrap_or(0),
+            size: created.size.unwrap_or(size),
+            is_dir: false,
+            mtime_secs: created.mtime.unwrap_or(0),
+            md5: created.md5.or_else(|| digests.first().cloned()),
+        };
+        self.entry_cache
+            .insert(path.as_str().to_string(), entry.clone())
+            .await;
+        Ok(entry_to_meta(path, &entry))
+    }
+
+    /// Runs `filemanager` with `opera` over the one path `from`, landing it in the directory
+    /// of `to` under the name of `to`.
+    async fn filemanager(&self, opera: &str, from: &VfsPath, to: &VfsPath) -> VfsResult<()> {
+        let token = self.token_manager.access_token().await?;
+        // The API names the destination by its folder and, optionally, a new file name.
+        let Some(parent) = to.parent() else {
+            return Err(VfsError::InvalidPath(to.to_string()));
+        };
+        let entry = serde_json::json!({
+            "path": self.remote_path(from),
+            "dest": self.remote_path(&parent),
+            "newname": to.file_name().unwrap_or_default(),
+        });
+        let filelist = serde_json::to_string(&vec![entry])
+            .map_err(|e| VfsError::Internal(format!("filelist encode error: {e}")))?;
+        let url = format!("{}/rest/2.0/xpan/file", self.api_base);
+
+        let resp = self
+            .http
+            .post(&url)
+            .header(USER_AGENT, &self.user_agent)
+            .query(&[
+                ("method", "filemanager"),
+                ("opera", opera),
+                ("async", "0"),
+                ("access_token", token.as_str()),
+            ])
+            .form(&[("filelist", filelist.as_str())])
+            .send()
+            .await
+            .map_err(|e| VfsError::Backend(format!("baidu {opera} failed: {e}")))?;
+
+        let status = resp.status();
+        if status.as_u16() == 401 {
+            self.token_manager.invalidate().await;
+            return Err(VfsError::AuthExpired(format!(
+                "baidu {opera} HTTP {status}"
+            )));
+        }
+        let parsed: BaiduFilemanagerResp = resp
+            .json()
+            .await
+            .map_err(|e| VfsError::Backend(format!("baidu {opera} JSON invalid: {e}")))?;
+        map_baidu_errno(parsed.errno, to.as_str())?;
+        for info in &parsed.info {
+            // A failed entry hides behind the request-wide `errno` being zero.
+            map_baidu_errno(info.errno, from.as_str())?;
+            if info.status != 0 {
+                return Err(VfsError::Backend(format!(
+                    "baidu {opera} reported status {} for {from}",
+                    info.status
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the cached entry of `path` and, because removing a directory removes its children
+    /// as well, every cached descendant.
+    async fn invalidate_entry_tree(&self, path: &VfsPath) {
+        self.entry_cache.invalidate(path.as_str()).await;
+        let prefix = format!("{}/", path.as_str());
+        let descendants: Vec<String> = self
+            .entry_cache
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, _)| key.to_string())
+            .collect();
+        for key in descendants {
+            self.entry_cache.invalidate(&key).await;
+        }
+    }
+}
+
+/// Where an upload reads its blocks from.
+enum UploadSource<'a> {
+    Memory(&'a Bytes),
+    Spooled(&'a mut tokio::fs::File),
+}
+
+impl UploadSource<'_> {
+    /// Block `index` of `block_size` bytes each; the last one may be shorter.
+    async fn block(&mut self, index: usize, block_size: u64) -> VfsResult<Bytes> {
+        match self {
+            Self::Memory(data) => {
+                let start = (index as u64 * block_size) as usize;
+                Ok(data.slice(start..start.saturating_add(block_size as usize).min(data.len())))
+            }
+            Self::Spooled(file) => read_block(file, index, block_size).await,
+        }
+    }
+}
+
+/// Reads block `index` out of a spooled upload; the last block of a file may be shorter.
+async fn read_block(file: &mut tokio::fs::File, index: usize, block_size: u64) -> VfsResult<Bytes> {
+    let start = index as u64 * block_size;
+    let len = block_size.min(
+        file.metadata()
+            .await
+            .map_err(spool_err)?
+            .len()
+            .saturating_sub(start),
+    ) as usize;
+    file.seek(SeekFrom::Start(start)).await.map_err(spool_err)?;
+    let mut block = vec![0u8; len];
+    file.read_exact(&mut block).await.map_err(spool_err)?;
+    Ok(Bytes::from(block))
+}
+
+fn spool_err(err: std::io::Error) -> VfsError {
+    VfsError::Backend(format!("upload staging file failed: {err}"))
+}
+
+/// How many blocks of `block_size` bytes hold `size` bytes; an empty upload is one empty block.
+fn blocks_of(size: u64, block_size: u64) -> usize {
+    size.div_ceil(block_size).max(1) as usize
+}
+
+/// The `multipart/form-data` body carrying one block to `superfile2`.
+fn multipart_body(data: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(data.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{UPLOAD_BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{UPLOAD_BOUNDARY}--\r\n").as_bytes());
+    body
 }
 
 fn normalize_root_prefix(raw: Option<&str>) -> String {
@@ -870,6 +1158,7 @@ fn map_baidu_errno(errno: i64, ctx: &str) -> VfsResult<()> {
 mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     use axum::extract::{Query, State};
     use axum::http::{HeaderMap, StatusCode};
@@ -1093,5 +1382,132 @@ mod tests {
         assert!(matches!(auth_err, VfsError::AuthExpired(_)));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn baidu_list_paginates_and_classifies_unlistable_paths() {
+        // Records `(dir, start)` of every `method=list` request.
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+
+        let app = Router::new()
+            .route(
+                "/oauth/token",
+                get(|| async {
+                    Json(serde_json::json!({ "access_token": "bd-tok", "expires_in": 3600 }))
+                }),
+            )
+            .route(
+                "/rest/2.0/xpan/file",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let recorder = Arc::clone(&recorder);
+                    async move {
+                        let dir = q.get("dir").cloned().unwrap_or_default();
+                        let start = q.get("start").cloned().unwrap_or_default();
+                        recorder.lock().await.push((dir.clone(), start.clone()));
+                        let entry = |name: &str, fs_id: u64, isdir: u8| {
+                            serde_json::json!({
+                                "fs_id": fs_id,
+                                "server_filename": name,
+                                "size": 10,
+                                "isdir": isdir,
+                                "server_mtime": 1700000000,
+                                "md5": "abc"
+                            })
+                        };
+                        match (dir.as_str(), start.as_str()) {
+                            ("/apps/x-disk", _) => Json(serde_json::json!({
+                                "errno": 0,
+                                "list": [
+                                    entry("big", 1, 1),
+                                    entry("empty", 2, 1),
+                                    entry("file.txt", 3, 0)
+                                ]
+                            })),
+                            // 1300 children: one full page plus a short one.
+                            ("/apps/x-disk/big", "0") => {
+                                let list = (0..BAIDU_PAGE_SIZE)
+                                    .map(|i| entry(&format!("item-{i:05}.bin"), i as u64, 0))
+                                    .collect::<Vec<_>>();
+                                Json(serde_json::json!({ "errno": 0, "list": list }))
+                            }
+                            ("/apps/x-disk/big", _) => {
+                                let list = (0..300)
+                                    .map(|i| entry(&format!("tail-{i:05}.bin"), i as u64, 0))
+                                    .collect::<Vec<_>>();
+                                Json(serde_json::json!({ "errno": 0, "list": list }))
+                            }
+                            ("/apps/x-disk/empty", "0") => {
+                                Json(serde_json::json!({ "errno": 0, "list": [] }))
+                            }
+                            _ => Json(serde_json::json!({ "errno": -9 })),
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = BaiduDriverConfig {
+            app_key: "ak".to_string(),
+            secret_key: SecretString::new("sk"),
+            refresh_token: SecretString::new("rt"),
+            root_path: Some("/apps/x-disk".to_string()),
+            user_agent: None,
+            chunk_size_bytes: None,
+            concurrency: None,
+        };
+        let driver = BaiduDriver::with_endpoints(
+            "baidu-list-test",
+            &cfg,
+            format!("http://{addr}/oauth/token"),
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+        )
+        .unwrap();
+
+        // Pagination: a directory larger than one page is returned complete.
+        let big = driver.list(&VfsPath::parse("/big").unwrap()).await.unwrap();
+        assert_eq!(big.len(), BAIDU_PAGE_SIZE + 300);
+        assert_eq!(
+            *seen.lock().await,
+            vec![
+                ("/apps/x-disk/big".to_string(), "0".to_string()),
+                ("/apps/x-disk/big".to_string(), BAIDU_PAGE_SIZE.to_string()),
+            ]
+        );
+
+        seen.lock().await.clear();
+        let error = driver
+            .list(&VfsPath::parse("/file.txt").unwrap())
+            .await
+            .expect_err("listing a file must fail");
+        assert!(matches!(error, VfsError::NotADirectory(_)));
+
+        seen.lock().await.clear();
+        let error = driver
+            .list(&VfsPath::parse("/missing").unwrap())
+            .await
+            .expect_err("listing a missing path must fail");
+        assert!(matches!(error, VfsError::NotFound(_)));
+
+        seen.lock().await.clear();
+        let empty = driver
+            .list(&VfsPath::parse("/empty").unwrap())
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // A healthy non-root directory never triggers a parent pre-resolve: every
+        // request targets the listed directory itself.
+        seen.lock().await.clear();
+        driver.list(&VfsPath::parse("/big").unwrap()).await.unwrap();
+        let requests = seen.lock().await.clone();
+        assert_eq!(requests.len(), 2, "one request per page, nothing else");
+        assert!(requests.iter().all(|(dir, _)| dir == "/apps/x-disk/big"));
     }
 }

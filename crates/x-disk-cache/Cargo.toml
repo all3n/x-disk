@@ -1,0 +1,27 @@
+[package]
+name = "x-disk-cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Block read-ahead cache for x-disk: a StorageDriver decorator backed by a disk LRU (redb index and sharded block files)"
+
+[dependencies]
+x-disk-spec.workspace = true
+x-disk-core.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+moka.workspace = true
+redb.workspace = true
+sha2.workspace = true
+crc32fast.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+x-disk-core = { path = "../x-disk-core", features = ["conformance"] }
+
+[lints]
+workspace = true
