@@ -79,8 +79,16 @@
 方案：
 
 - `x-disk-spec` 提供统一的请求错误转换：去掉 URL，只留错误类别与上下文。所有驱动与 API 改用它。
-- 百度令牌刷新改为 POST 表单，与 Google 分支一致（`crates/x-disk-api/src/lib.rs:444-452`），先用 `vfs-conformance` 的 mock 验证。
+- 百度令牌刷新改为 POST 表单，与 Google 分支一致（`crates/x-disk-api/src/lib.rs:444-452`）。GET 加查询串在 `all3n/diskfly` 里是生产可用的；POST 是否被百度接受、要不要带 `openapi=xpansdk` 参数（diskfly 带，x-disk 不带），两份代码都没验证过。切换之前用真实应用各验证一次，再用 `vfs-conformance` 的 mock 固化。
 - `access_token` 是百度接口规定的位置，无法挪走，靠去掉 URL 兜底。
+
+**刷新链路的健壮性（参考 `all3n/diskfly` 的 `internal/backend/baidu/baidu.go`）。** x-disk 遇到 401 或 errno `-6`、`110`、`111` 时只清掉缓存的令牌并报错（`crates/x-disk-drivers/src/baidu.rs:412-415`、`1014-1018`），同一次操作不重试；轮换后的 `refresh_token` 只留在内存里（`baidu.rs:249-257`）；驱动里没有重试循环。diskfly 有三处做法值得移植：
+
+- 鉴权失败后刷新令牌并重试一次，调用方看不到那次失败（`baidu.go:1876-1893`，判定在 `1832-1871`）。
+- 刷新成功后把新令牌写回存储（`baidu.go:408-425`）。x-disk 的驱动现在没有写回密钥库的出口，需要加一个。
+- 对 5xx、429、408 与网络错误做有上限的退避重试，仅限幂等请求（`baidu.go:1777-1815`）。
+
+不照搬的部分：diskfly 同样把密钥放进 GET 查询串（`baidu.go:361-369`），并把响应体原样拼进错误信息（`baidu.go:393`、`400`）。
 
 **`exchange-code` 把密钥放在查询串里。** `exchange_baidu_oauth_code` 用 GET 加查询参数发送 `client_secret` 与授权码，失败时把含 URL 的错误返回给调用方（`crates/x-disk-api/src/lib.rs:582-599`）。改 POST 表单；OpenAPI 的请求与响应类型不变，导出后 `specs/` 无差异。
 
@@ -101,6 +109,7 @@
 - `vfs-conformance` 用哨兵值充当凭据，遍历各条错误路径，断言错误文本不含哨兵子串。
 - 每种内容类型都有响应头单测；控制台预览手动检查一遍。
 - 带鉴权头的请求，日志断言通过。
+- 令牌被服务端提前作废时，一次调用在内部刷新后成功；轮换后的 `refresh_token` 在进程重启后仍在使用。
 
 ### M10 WebDAV Class 2
 
