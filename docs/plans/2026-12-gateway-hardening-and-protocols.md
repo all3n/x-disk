@@ -1,0 +1,240 @@
+# 里程碑 7–15：网关加固与多协议支持
+
+> 状态：计划，尚未开始。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
+> 文中的行号以该提交为准；实现时以函数名为准。
+
+## 1. 背景
+
+本计划接续里程碑 1–6（访问控制、CI、流式上传、控制台文件操作、分块缓存、FUSE），内容来自两轮排查：
+
+- **代码评审（PR #1）**：FUSE 网关有一个栈溢出崩溃和一处删除与回写的竞争；凭据会出现在错误文本和 URL 里；`/dav` 的文件与控制台同源；前端依赖 `xlsx` 有两条高危告警。
+- **挂载实测（macOS 13.4.1，系统自带客户端）**：WebDAV、NFSv3、SMB 3.1.1 三条路线都能免 sudo 挂载。WebDAV 用现有网关，缺 `LOCK` 时只读；NFS 与 SMB 用架在 `VfsService` 上的仓库外原型跑通了完整读写。
+
+实测基线（本地目录驱动，256 MiB 文件；NFS 与 SMB 的数字来自原型，不是产品代码）：
+
+| 指标 | WebDAV | NFSv3 | SMB 3.1.1 |
+| :--- | :--- | :--- | :--- |
+| 顺序读 | 0.9–1.2 s（约 310 MB/s） | 1.8–3.0 s；`rsize`/`wsize` 取 1 MiB 并调大预读后 1.28 s | 1.2 s（约 218 MB/s） |
+| 随机读 4 MiB | 29–32 ms | 21–39 ms | 31 ms |
+| 写 32 MiB 到后端可见 | 0.14 s（写透） | 约 2.4 s（空闲回写） | 约 2.1 s（空闲回写） |
+| 建目录、移动、删除、覆盖重命名、中文名 | 全部通过 | 全部通过 | 全部通过 |
+| `fcntl` 字节范围锁 | 不支持 | 不支持 | 不支持 |
+| `cp -p` 保留修改时间 | 否 | 否 | 否 |
+
+## 2. 里程碑总览
+
+| 编号 | 名称 | 优先级 | 规模 | 依赖 |
+| :--- | :--- | :--- | :--- | :--- |
+| M7 | FUSE 稳定性：崩溃与文件复活 | P0 | 小 | 无 |
+| M8 | 凭据与同源安全 | P0 | 中 | 无 |
+| M10 | WebDAV Class 2：`LOCK`/`UNLOCK` | P1 | 中 | 无 |
+| M9 | 统一写入暂存层 | P1 | 中 | M7 |
+| M11 | SMB 2/3 网关 | P1 | 大 | M9，决策 D1 |
+| M13 | 免内核驱动的协议挂载 | P1 | 中 | M10（其余路线依赖 M11、M12） |
+| M12 | NFSv3 网关 | P2 | 中 | M9，决策 D2 |
+| M14 | CI 与依赖收尾 | P2 | 小 | 无 |
+| M15 | 保留修改时间 | P2（可选） | 中 | M9 |
+
+建议顺序 M7 → M8 → M10 → M9 → M11 → M13 → M14 → M12 → M15。M10 不依赖 M9，排在前面是因为改动最小、用户最先受益（系统客户端从此能写）。M7 与 M8 建议各作为一个小 PR 尽快合入。
+
+### 每个里程碑的共同门禁
+
+- 契约先行：涉及 VFS 语义、错误码或配置的条目，先改 `specs/`，再写代码。
+- `./manager check` 通过（fmt、clippy `-D warnings`、test、`deps-check`、`web-check`）。
+- 涉及 `specs/` 时，`cargo run -p x-disk-cli -- spec export --out-dir specs` 之后 `git diff --exit-code specs` 为空。
+- 每个里程碑通过门禁后立即提交（AGENTS.md 第 6 节）。
+
+## 3. 里程碑明细
+
+### M7 FUSE 稳定性
+
+**崩溃：属性查询无限递归。** `attr()` 在 `VfsService` 找不到路径时，经 `handle_formerly_at()` 沿文件的旧名继续查（`crates/x-disk-proto-fuse/src/fs.rs:349-351`、`236-241`）。`rename` 会把旧路径追加进句柄的 `former` 列表（`fs.rs:837-844`）。文件改走再改回之后，`former` 里就包含它的当前路径；此时在句柄仍打开时删除它，`getattr` 沿同一路径无限递归，栈溢出，挂载进程终止。评审时已用最小程序复现。
+
+方案：
+
+- `rename` 更新 `former` 时去掉与新路径相同的旧项。
+- `handle_formerly_at()` 不返回“当前路径就是查询路径”的句柄。
+- `attr()` 改为循环，最多跟随一次旧名，之后按“已删除但仍打开”回答。
+
+**文件复活：命名空间变更与在途上传的竞争。** `unlink` 先删云端对象、后把句柄标为孤儿（`fs.rs:777-788`）；`rename` 同样先改名、后处理目标路径上的句柄（`fs.rs:829-836`）；`release` 先把句柄移出表、再决定是否上传（`fs.rs:666-680`）。三者交叠时，正在进行的上传在删除之后才完成，或者 `unlink` 找不到已移出的句柄而拦不住它的上传，被删、被替换的文件重新出现。这违反契约第 11 节“被删、被替换的文件不会复活”。
+
+方案：
+
+- 命名空间变更前先冻结受影响的句柄：标为孤儿，等待其在途上传结束，然后才调用 `VfsService` 的 delete 或 rename。
+- `release` 先完成最终上传，再把句柄移出表。
+- 用一个可在上传时阻塞的测试驱动把竞争固定下来，不靠时序碰运气。
+
+契约：`vfs-semantics.md` 第 11 节“脱链与跟随”补一句命名空间变更与在途上传的先后。
+
+验收：
+
+- 回归测试：打开 A → 改名为 B → 改回 A → 删除 A → `getattr(A)` 返回属性。
+- 三条竞争各有一条确定性测试：flush 对 unlink、release 对 unlink、flush 对 rename 覆盖，断言结束后对象不存在。
+- 现有文件系统测试全部通过。
+
+### M8 凭据与同源安全
+
+**请求错误带出 URL。** 百度驱动的令牌刷新用 GET，`client_secret` 与 `refresh_token` 放在查询串里（`crates/x-disk-drivers/src/baidu.rs:201-212`）；网盘接口的 `access_token` 也在 URL 里（`baidu.rs:399-409`、`499-507`）。请求失败时直接把请求库的错误格式化进返回值（`baidu.rs` 约 24 处、`quark.rs` 约 19 处、`gdrive.rs` 约 11 处），而 reqwest 的错误文本包含完整 URL。全仓库没有调用 `without_url()`。这违反 AGENTS.md 的凭据红线。
+
+方案：
+
+- `x-disk-spec` 提供统一的请求错误转换：去掉 URL，只留错误类别与上下文。所有驱动与 API 改用它。
+- 百度令牌刷新改为 POST 表单，与 Google 分支一致（`crates/x-disk-api/src/lib.rs:444-452`），先用 `vfs-conformance` 的 mock 验证。
+- `access_token` 是百度接口规定的位置，无法挪走，靠去掉 URL 兜底。
+
+**`exchange-code` 把密钥放在查询串里。** `exchange_baidu_oauth_code` 用 GET 加查询参数发送 `client_secret` 与授权码，失败时把含 URL 的错误返回给调用方（`crates/x-disk-api/src/lib.rs:582-599`）。改 POST 表单；OpenAPI 的请求与响应类型不变，导出后 `specs/` 无差异。
+
+**`/dav` 在控制台的源下内联渲染可执行内容。** `detect_content_type()`（`crates/x-disk-proto-webdav/src/lib.rs:444` 起）把 `.html`、`.svg` 等按原类型内联返回，没有 CSP、`nosniff` 或沙箱头。控制台与 `/dav` 同源，令牌存放在 `sessionStorage`（`web/src/api/client.ts:37`），另有会话 Cookie。网盘里任何一个 HTML 或 SVG 文件被浏览器打开，其中的脚本就在控制台的源下运行，等同于交出控制面。
+
+方案：
+
+- 对可执行的内容类型（HTML、SVG、XML、XHTML）默认返回 `Content-Disposition: attachment`、`X-Content-Type-Options: nosniff` 和 `Content-Security-Policy: sandbox`。
+- 图片、音视频、PDF 保持内联，控制台的预览链接（`web/src/api/client.ts:263`）不受影响；`?download=1` 行为不变。
+- 控制台自身的响应（`crates/x-disk-cli/src/main.rs:799-848`）补上 `nosniff`、`frame-ancestors 'none'` 与 referrer-policy。
+
+契约：`vfs-semantics.md` 第 9 节增补“浏览器同源隔离”。
+
+**日志脱敏加回归测试。** 现在 TraceLayer 只记录方法与路径（`crates/x-disk-api/src/lib.rs:170-186`），符合红线。补一条测试锁住它：带 `Authorization` 与 `Cookie` 的请求，日志输出不含二者的值。
+
+验收：
+
+- `vfs-conformance` 用哨兵值充当凭据，遍历各条错误路径，断言错误文本不含哨兵子串。
+- 每种内容类型都有响应头单测；控制台预览手动检查一遍。
+- 带鉴权头的请求，日志断言通过。
+
+### M10 WebDAV Class 2
+
+**问题。** `OPTIONS` 声明 `DAV: 1, 2`（`crates/x-disk-proto-webdav/src/lib.rs:80-88`），却不支持 `LOCK`。macOS 系统客户端因此把挂载设为文件只读。Windows 客户端同样依赖 Class 2，这一点未验证。
+
+实测的 macOS 写入序列：`OPTIONS` → `PROPFIND`（depth 0）→ `PUT`（长度 0）→ `LOCK`（depth 0，timeout 600）→ 带 `If: (<opaquelocktoken:…>)` 的 `PUT` → `PROPFIND` → `UNLOCK`。
+
+方案：
+
+- 进程内锁表，按 Vfs 路径索引；只支持独占写锁；深度 0 与 1；有效期取 `Timeout` 头并设上限，到期自动失效。
+- `LOCK` 返回 `Lock-Token` 与 `lockdiscovery`；`UNLOCK` 校验 `Lock-Token` 后返回 204。
+- 带 `If` 的 `PUT`、`MOVE`、`DELETE`、`PROPFIND` 校验令牌：令牌不存在返回 412，资源被别的锁占住返回 423。
+- `PROPFIND` 增加 `supportedlock` 与 `lockdiscovery`；`Allow` 列出 `LOCK`、`UNLOCK`。
+- 锁表只在进程内存里，重启即清空，文档写明。
+
+契约：`vfs-semantics.md` 第 2 节之后增补“WebDAV 类别与锁”。
+
+验收：锁生命周期的单元测试；macOS `mount_webdav` 读写冒烟脚本；本地驱动下 256 MiB 顺序读不低于 300 MB/s。
+
+### M9 统一写入暂存层
+
+**动机。** FUSE 的暂存文件与句柄簿记（`crates/x-disk-proto-fuse/src/spool.rs` 与 `fs.rs`）只服务 FUSE。NFS 与 SMB 原型各自又实现了一遍同样的东西：本地暂存、按路径共享、空闲回写、孤儿处理。三份实现就是三份竞争窗口。
+
+方案：在 `x-disk-cache` 新增写入暂存组件（该 crate 只依赖 `x-disk-spec` 与 `x-disk-core`，协议层依赖它不违反 `deps-check`）：
+
+- `open_write(path, create)`：首次写入前按 8 MiB 分块把当前内容拉到本地暂存文件。
+- 覆盖层 `stat`、`read_range`、`list`：有暂存内容的路径优先回答暂存内容，同一进程内所有网关看到一致的数据。
+- `upload(file)`：`write_stream` 整体上传。
+- `settle(path)`：等待该路径及其后代的在途上传结束。
+- `orphan(path)`、`relocate(from, to)`。
+- 空闲回写（默认 2 s）、遗留暂存文件的清扫、暂存目录容量上限。
+
+FUSE 迁移到该组件，M7 的修复与测试一并迁移。WebDAV 的 `PUT` 保持写透，是否接入覆盖层在实现时决定。
+
+契约：`vfs-semantics.md` 新增第 12 节“写入暂存与回写语义”，把第 11 节的暂存条目上提为通用规则，并写明各协议的落盘时机：FUSE 首次 `flush`，SMB 与 NFS 创建即写空对象并空闲回写，WebDAV 写透。
+
+验收：组件单元测试覆盖并发上传、删除、改名，以及进程重启后的遗留文件清理；FUSE 契约测试结果不变；`deps-check` 通过。
+
+### M11 SMB 2/3 网关
+
+对应 AGENTS.md 拓扑中的 `x-disk-proto-smb`（`smb-server` + mDNS，实现 `ShareBackend`）。
+
+**前置决策 D1（工具链）。** `smb-server` 0.12.2 需要 Rust 1.95，而工作区的 `rust-version` 与 CI 的工具链固定在 1.87.0（`.github/workflows/ci.yml:32`）。
+
+范围：
+
+- `ShareBackend` 建在 `VfsService` 与 M9 的暂存层之上，协议层不依赖 `x-disk-drivers`。
+- 认证：每共享一组用户名与密码，来自命令行或密钥库；NTLM 由 crate 处理。
+- `x-disk serve` 增加监听地址与只读开关；445 端口需要管理员权限，开发时默认用高端口。
+- 大小写敏感性按驱动的 `case_insensitive` 处理（契约第 4 节）。
+- `.DS_Store` 与 `._*` 在边界丢弃；声明不支持命名流与扩展属性。
+- mDNS 广播做成可选特性。
+
+实测得到的实现约束：
+
+- macOS 客户端在应用关闭文件约 58 秒后才发 `Close`，所以不能等 `Close` 才回写：创建时写空对象，内容空闲 2 秒回写，`flush`、`rename` 时立即回写。
+- 暂存内容按路径共享：客户端会用另一个句柄读回刚写的内容。
+- `BackendCapabilities` 与 `OpenIntent` 是非穷尽的枚举与结构，要按字段赋值并留通配分支。
+- 服务端进程消失时已有挂载会卡住，卸载必须在服务停止之前完成；服务端恢复后客户端自动重连，原挂载可继续使用。守护进程的退出流程要据此设计。
+
+测试：后端单元测试走临时本地目录驱动；CI 里用 `smbclient` 做协议级读写；macOS 上用 `mount_smbfs` 做挂载冒烟。
+
+契约与文档：`vfs-semantics.md` 新增第 13 节“SMB 网关语义”；README 补启用方式；AGENTS.md 的仓库状态段更新。
+
+### M13 免内核驱动的协议挂载
+
+**动机。** `x-disk mount` 现在离不开 macFUSE、WinFsp 或 FUSE 3。实测证明在 macOS 上三条协议路线都能免 sudo 挂载，本机的 macFUSE 又加载不了。AGENTS.md 第 4 节要求缺少内核驱动时协议网关照常运行，这一步把“照常运行”延伸到“照常挂载”。
+
+方案：
+
+- `x-disk mount <目录> --via auto|fuse|webdav|smb|nfs`。`auto` 在 FUSE 环境检测失败时改用协议挂载，并说明原因。
+- 协议服务在进程内启动，默认只监听回环地址；局域网共享走 `x-disk serve` 的独立开关。
+- 调用系统命令挂载并在 Ctrl-C 时卸载。macOS 上已验证的三条命令：
+  - `/sbin/mount_webdav http://localhost:端口/dav <目录>`（URL 必须用主机名，写 `127.0.0.1` 会被拒绝）
+  - `/sbin/mount_nfs -o port=端口,mountport=端口,tcp,vers=3,soft,nolocks localhost:/xdisk <目录>`
+  - `/sbin/mount_smbfs //用户:密码@localhost:端口/xdisk <目录>`
+- 文档写明各路线的差异：NFS 必须带 `nolocks`，读 1 MiB 块更快；三条路线都没有字节范围锁，也不保留修改时间。
+
+待验证后才能定稿（决策 D3）：
+
+- 带令牌时 WebDAV 的挂载方式。实测用的是无令牌的临时实例；把令牌写进 URL 会出现在进程列表里，需要比较 URL、钥匙串、专用 SMB 账号几种做法。
+- Windows（`net use`）与 Linux（需要 root 或 gvfs）的挂载命令。
+
+契约：`vfs-semantics.md` 新增第 14 节“协议挂载语义”。
+
+验收：macOS 上三条路线各一条挂载冒烟脚本，覆盖读、写、改名、删除与中文文件名；后端没有留下 `._*` 或 `.DS_Store`。
+
+### M12 NFSv3 网关
+
+**前置决策 D2（范围）。** NFS 不在 AGENTS.md 第 2 节的拓扑里，加入它属于范围变更，需要同步修改拓扑说明。
+
+范围：新 crate `x-disk-proto-nfs`，基于 `nfsserve` 0.11（Rust 1.87 可编译），实现 `NFSFileSystem`，建在 M9 的暂存层之上；文件号在进程内存里维护，导出名、监听端口可配；全部文件归守护进程的用户所有。
+
+实测得到的实现约束：
+
+- NFSv3 没有 `close`，只能靠空闲回写。
+- nfsserve 没有网络锁管理协议，也没有 `COMMIT`；请求格式错误时会断开整个 TCP 连接。
+- macOS 客户端默认把一次写入拆成 32 KiB 的 `WRITE`，暂存层要扛得住高频小块写。
+
+测试：协议级探针脚本（MOUNT、GETATTR、READDIR、LOOKUP、READ、WRITE）；macOS 上用 `mount_nfs` 做挂载冒烟。
+
+契约与文档：`vfs-semantics.md` 新增第 15 节“NFS 网关语义”；AGENTS.md 拓扑加入该 crate。
+
+### M14 CI 与依赖收尾
+
+- 升级 GitHub Actions：`actions/checkout@v4`、`pnpm/action-setup@v4`、`actions/setup-node@v4` 仍面向 Node.js 20，CI 已给出弃用警告。
+- CI 为 M11 增加 `smbclient`，为 M10、M13 增加可在 Linux 上跑的协议测试。
+- 前端依赖 `xlsx`（npm 上的 0.18.5）有两条高危告警：原型污染与正则拒绝服务。处理方式见决策 D5。
+- README 更新挂载说明；AGENTS.md 的仓库状态段随各里程碑更新。
+
+### M15 保留修改时间（可选）
+
+**动机。** 三条路线都不保留修改时间。rsync 这类工具默认靠修改时间加大小判断是否要传，修改时间丢失意味着每次都全量重传；Finder 与资源管理器的按时间排序也不正常。
+
+范围：
+
+- `StorageDriver` 增加设置修改时间的可选能力，由 `DriverCapabilities` 声明；`vfs-conformance` 加用例。
+- WebDAV 实现 `PROPPATCH` 的 `getlastmodified`；SMB 的 `set_times`、NFS 的 SETATTR、FUSE 的 `setattr` 落到该能力上。
+- 契约第 11 节“对 atime、mtime、mode 的修改被接受但不落盘”相应修改。
+- macOS 的 WebDAV 客户端不发 `PROPPATCH`，这条路线仍然不保留，文档写明。
+
+## 4. 需要决定的事项
+
+| 编号 | 事项 | 建议 |
+| :--- | :--- | :--- |
+| D1 | SMB 需要 Rust 1.95：整体提高 MSRV，还是让该 crate 不进默认构建？ | 整体提高。M11 的第一个提交同时改工作区 `rust-version`、CI 的工具链版本和文档；M7–M10 仍可在 1.87 上完成。代价是开发机要 `rustup update`。 |
+| D2 | 是否把 NFS 纳入仓库拓扑？ | 纳入，排在 SMB 之后。它在 macOS 上没有锁，价值主要在其他客户端；如果周期紧可以整体后移。 |
+| D3 | 协议挂载如何选路线、如何传递凭据？ | 默认 `--via auto`。macOS 上优先 SMB 或 WebDAV，凭据先比较三种做法再定。 |
+| D4 | 暂存但未上传的内容是否对其他网关可见？ | 可见（M9 的覆盖层）。否则经 SMB 写了一半的文件在 Web 控制台里看不到。 |
+| D5 | 前端的 `xlsx` 怎么处理？ | npm 上没有修复版本。改用 SheetJS 官方发布的 0.20 及以上的构建，或者去掉这个依赖。 |
+
+## 5. 不在本计划范围内
+
+- Finder 界面操作（拖拽、扩展属性、`.DS_Store` 的实际写入）。
+- Windows 与 Linux 的系统客户端，以及局域网访问。
+- 真实云盘驱动下的表现：所有数字来自本地目录驱动。
+- DLNA（Phase 3 的另一项）与 WASM 插件（Phase 4）。
