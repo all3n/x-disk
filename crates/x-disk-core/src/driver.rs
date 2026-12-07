@@ -100,6 +100,14 @@ pub trait StorageDriver: Send + Sync {
     fn credentials(&self) -> Option<CredentialStatus> {
         None
     }
+
+    /// Asks the drive whether it takes the credentials the driver was built with. The control
+    /// plane asks before it puts a freshly built driver in place of a running one
+    /// (`vfs-semantics.md`, section 15): a drive that refuses them is `CredentialExpired`, and
+    /// a driver that is given none has nothing to ask.
+    async fn check_credentials(&self) -> VfsResult<()> {
+        Ok(())
+    }
 }
 
 /// Where a driver hands a credential its drive replaced in place of one it was built with.

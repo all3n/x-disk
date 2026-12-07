@@ -200,6 +200,20 @@ export interface SecretSummary {
   updated_at_ms: number;
 }
 
+/** What became of a mount that takes a credential from the secret that was saved. */
+export interface SecretMountUpdate {
+  mount_path: string;
+  /** Whether the mount now runs on the new value. */
+  rebuilt: boolean;
+  /** Why the mount was left as it was, or why the new value could not be checked first. */
+  reason?: string;
+}
+
+export interface PutSecretResponse extends SecretSummary {
+  /** Empty when no saved mount takes a credential from the secret. */
+  mounts: SecretMountUpdate[];
+}
+
 export interface SecretListResponse {
   database_kind: DatabaseKind;
   secrets: SecretSummary[];

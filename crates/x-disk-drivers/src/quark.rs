@@ -796,7 +796,7 @@ impl QuarkDriver {
         warn!(
             driver_id = %self.id,
             event = "quark_cookie_expired",
-            "Quark cookie expired; update secret and remount"
+            "the drive would not take the Cookie; the mount has to be authorized again"
         );
     }
 }
@@ -1211,6 +1211,10 @@ impl StorageDriver for QuarkDriver {
         })
     }
 
+    async fn check_credentials(&self) -> VfsResult<()> {
+        self.check_heartbeat().await
+    }
+
     fn start(&self) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -1268,7 +1272,7 @@ impl Probe {
             warn!(
                 driver_id = %self.driver_id,
                 event = "quark_cookie_expired",
-                "Quark cookie expired; update secret and remount"
+                "the drive would not take the Cookie; the mount has to be authorized again"
             );
             return Err(VfsError::CredentialExpired(
                 "quark cookie expired".to_string(),

@@ -1,6 +1,6 @@
 # 里程碑 7–16：网关加固与多协议支持
 
-> 状态：进行中，已完成 M7、M8、M10、M9、M11、M13，M16 交付到第三部分。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
+> 状态：进行中，已完成 M7、M8、M10、M9、M11、M13、M16。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
 > 文中的行号以该提交为准；实现时以函数名为准。
 
 ## 1. 背景
@@ -307,14 +307,14 @@ FUSE 迁移到该组件，M7 的修复与测试一并迁移。WebDAV 的 `PUT` �
 
 契约：`vfs-semantics.md` 新增第 14 节“协议挂载语义”。
 
-### M16 凭据生命周期自动化（进行中）
+### M16 凭据生命周期自动化（已完成）
 
 **进度。** 分四个提交交付，每个都先改契约：
 
 1. 错误码区分（决策 D6）——已完成。
 2. 统一令牌管理：单飞续期、被拒后重试、瞬态重试、轮换写回、挂载时开始后台续期——已完成。
 3. 凭据状态与事件：`MountInfo.credential`、指标流的 `credential` 事件、控制台的显示与重新授权入口——已完成。
-4. 密钥更新自动生效：`PUT /api/v1/secrets/{key}` 之后重建引用它的挂载。
+4. 密钥更新自动生效：`PUT /api/v1/secrets/{key}` 之后重建引用它的挂载——已完成。
 
 **勘察后定稿的实现设计**（与下文原方案的出入及理由）：
 
@@ -342,6 +342,11 @@ FUSE 迁移到该组件，M7 的修复与测试一并迁移。WebDAV 的 `PUT` �
 - 验证时发现并修掉的控制台缺陷：后端导出的驱动 Schema 把凭据字段写成 `{"allOf": [{"$ref": "#/definitions/SecretString"}]}`，表单只认直接的 `$ref`，所以 S3、Google、百度、夸克的凭据输入框一直是明文文本框，没有“已加密保存，留空保持不变”的提示，编辑已有挂载时还要求重新输入保密字段（否则报“请输入 Secret Key”），“重新授权”走不通。现在按 `allOf` 里的引用识别。
 - 验收对应：令牌的状态跟随续期（`what_is_told_of_the_credentials_follows_the_renewals`）；夸克探测前后与 Cookie 死掉时的状态（两个夸克驱动测试）；VFS 汇总（`the_vfs_tells_of_each_mount_s_credentials_what_its_driver_says`）；指标流（`the_stream_tells_of_each_mount_s_credentials_as_they_come_and_change`）与挂载列表（`the_mount_listing_tells_what_each_drive_said_of_its_credentials`）。控制台的三种结果（突然失效、重新授权被接受、重新授权仍被拒）对着一个替身控制面用浏览器看过，仓库里没有自动化的界面测试。
 - “夸克 Cookie 失效后，控制台在两次心跳之内显示已失效”：心跳间隔默认 1800 秒；任何一次请求被 401 或 403 拒绝时立即显示，不等下一次心跳。
+
+**已完成：密钥更新自动生效。** `PUT /api/v1/secrets/{key}` 保存之后，保存的配置里或所用代理的密码里以 `secret://<key>` 引用它的挂载都以新值重建：重新解析配置、重新构建驱动，并先问一次网盘（`StorageDriver::check_credentials`：令牌驱动续期一次，夸克探测一次 Cookie，其余驱动无需核对）。网盘明确拒绝新凭据时保留原来的驱动；没能问成（网络故障或 15 秒内没有答复）时照样换上，由状态与事件说明结果。响应在原有字段上追加 `mounts`，每个受影响的挂载一项（`mount_path`、`rebuilt`、`reason`），命令行 `secret set` 与控制台照此说明结果。
+
+- 与原方案的出入：不另外记录“挂载引用了哪些键”，更新时扫一遍保存的配置即可，`DriverConfig::uses_secret` 与 `ProxyProfile::uses_secret` 负责判断；受影响的挂载并行核对，不会因为一个网盘慢而让后面的都等。
+- 验收对应：保存密钥后引用它的挂载以新值重建、不引用的不动（`a_saved_secret_builds_again_the_mounts_that_take_a_credential_from_it`）；网盘拒绝时保留原来的驱动、没能问成时照样换上并说明（`a_mount_runs_on_as_it_was_when_its_drive_refuses_the_new_value_of_its_secret`）；代理密码引用同一个键时也算（`a_mount_is_built_again_when_the_secret_behind_its_proxy_s_password_is_saved`）；超时的归类（`a_drive_that_does_not_answer_in_time_does_not_hold_the_new_value_back`）。另外对一个带临时数据库的一次性网关实例走了一遍：S3 挂载引用 `secret://` 键，保存密钥后响应与日志都说该挂载已重建，CLI 与控制台照此提示。真实网盘拒绝新凭据的路径只有单元测试。
 
 **现状（勘察时的）。** 三个带凭据的驱动各写了一套刷新逻辑：
 

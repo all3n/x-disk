@@ -178,6 +178,13 @@ impl TokenManager {
         self.kept.invalidate().await;
     }
 
+    /// Asks the provider whether it takes the refresh token the manager was built with. The
+    /// control plane asks before the driver is mounted in place of a running one
+    /// (`vfs-semantics.md`, section 15); what the provider rotates is handed over all the same.
+    pub async fn check(&self) -> VfsResult<()> {
+        self.kept.renew().await.map(|_| ())
+    }
+
     /// What the drive said of the credentials, for the control plane.
     pub fn credentials(&self) -> CredentialStatus {
         self.kept
@@ -694,6 +701,48 @@ mod tests {
 
     fn count(asked: &Asked) -> usize {
         asked.count.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_check_asks_the_provider_and_says_whether_it_took_the_credentials() {
+        let (base, asked) = provider(grants(3600), Duration::ZERO).await;
+        let manager = manager_with(format!("{base}/token"), Client::new());
+
+        // Taken: the token is in hand for whoever mounts the driver, and the control plane
+        // is told.
+        manager.check().await.unwrap();
+        assert_eq!(count(&asked), 1);
+        assert_eq!(manager.access_token().await.unwrap(), "at-1");
+        assert_eq!(count(&asked), 1);
+        assert_eq!(manager.credentials().state, CredentialState::Valid);
+
+        // Refused: that is what the caller is told, in the provider's words.
+        let (base, _) = provider(
+            Arc::new(|_, _| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({
+                        "error": "invalid_grant",
+                        "error_description": "refresh token has been used",
+                    }),
+                )
+            }),
+            Duration::ZERO,
+        )
+        .await;
+        let refused = manager_with(format!("{base}/token"), Client::new());
+        let error = refused.check().await.expect_err("refused");
+        assert!(matches!(
+            &error,
+            VfsError::CredentialExpired(said) if said == "refresh token has been used"
+        ));
+        assert_eq!(refused.credentials().state, CredentialState::Expired);
+
+        // Not asked: a provider that cannot be reached says nothing of the credentials.
+        let unreachable = manager_with(refused_address().await, Client::new());
+        let error = unreachable.check().await.expect_err("not asked");
+        assert!(matches!(error, VfsError::Backend(_)));
+        assert_eq!(unreachable.credentials().state, CredentialState::Expiring);
     }
 
     #[tokio::test]

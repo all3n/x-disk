@@ -38,8 +38,8 @@ use x_disk_spec::{
     build_baidu_oauth_authorize_url, export_driver_schemas_json, parse_google_oauth_json, ApiError,
     BaiduDriverConfig, BuildInfo, DriverConfig, ExchangeBaiduOAuthCodeResponse, GDriveDriverConfig,
     HealthResponse, LocalDriverConfig, MemoryDriverConfig, MountInfo, ParsedGoogleOAuth,
-    ProxyListResponse, ProxyProtocol, ProxySummary, QuarkDriverConfig, S3DriverConfig,
-    SecretListResponse, SecretString, SecretSummary,
+    ProxyListResponse, ProxyProtocol, ProxySummary, PutSecretResponse, QuarkDriverConfig,
+    S3DriverConfig, SecretListResponse, SecretString,
 };
 
 mod proto_mount;
@@ -1329,11 +1329,28 @@ async fn run_client_secret(client: &ClientOpts, action: SecretAction) -> Result<
                 "value": value,
                 "description": description,
             }));
-            let summary: SecretSummary = send_json(req, &[StatusCode::OK]).await?;
+            let saved: PutSecretResponse = send_json(req, &[StatusCode::OK]).await?;
             println!(
                 "Saved secret '{}' (updated_at_ms={})",
-                summary.key, summary.updated_at_ms
+                saved.secret.key, saved.secret.updated_at_ms
             );
+            // What became of each mount that takes a credential from the secret.
+            for mount in saved.mounts {
+                match (mount.rebuilt, mount.reason) {
+                    (true, None) => {
+                        println!("  mount {} runs on the new value now", mount.mount_path)
+                    }
+                    (true, Some(why)) => println!(
+                        "  mount {} runs on the new value now, unchecked: {why}",
+                        mount.mount_path
+                    ),
+                    (false, why) => println!(
+                        "  mount {} runs on as it was: {}",
+                        mount.mount_path,
+                        why.unwrap_or_default()
+                    ),
+                }
+            }
         }
         SecretAction::Delete { key } => {
             let req = build_request(

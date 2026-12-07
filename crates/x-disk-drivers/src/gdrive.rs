@@ -1536,6 +1536,10 @@ impl StorageDriver for GDriveDriver {
         Some(self.token_manager.credentials())
     }
 
+    async fn check_credentials(&self) -> VfsResult<()> {
+        self.token_manager.check().await
+    }
+
     async fn invalidate_cache(&self) {
         self.drop_operator().await;
         self.entries.invalidate_all();

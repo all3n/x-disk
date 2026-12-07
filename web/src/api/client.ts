@@ -13,10 +13,10 @@ import type {
   MountInfo,
   ParseCredentialFileResponse,
   ProxyListResponse,
+  PutSecretResponse,
   ProxySummary,
   PutProxyPayload,
   SecretListResponse,
-  SecretSummary,
   ServerStatus,
 } from "./types";
 
@@ -193,8 +193,8 @@ export function putSecret(
   key: string,
   value: string,
   description?: string
-): Promise<SecretSummary> {
-  return apiFetch<SecretSummary>(`/api/v1/secrets/${encodeURIComponent(key)}`, {
+): Promise<PutSecretResponse> {
+  return apiFetch<PutSecretResponse>(`/api/v1/secrets/${encodeURIComponent(key)}`, {
     method: "PUT",
     body: JSON.stringify({
       value,

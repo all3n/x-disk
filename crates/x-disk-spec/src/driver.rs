@@ -297,6 +297,19 @@ impl DriverConfig {
         }
     }
 
+    /// Whether one of the credential fields is the secret `key` stands for: the control plane
+    /// builds the mount again when that secret is saved again.
+    pub fn uses_secret(&self, key: &str) -> bool {
+        let uses = |secret: &SecretString| is_secret_ref(secret, key);
+        match self {
+            Self::S3(cfg) => uses(&cfg.secret_access_key),
+            Self::GDrive(cfg) => uses(&cfg.client_secret) || uses(&cfg.refresh_token),
+            Self::Baidu(cfg) => uses(&cfg.secret_key) || uses(&cfg.refresh_token),
+            Self::Quark(cfg) => uses(&cfg.cookie),
+            Self::Memory(_) | Self::Local(_) => false,
+        }
+    }
+
     /// Exports a UI-safe configuration JSON for form pre-filling:
     /// non-secret fields and `secret://<key>` references are preserved verbatim,
     /// while raw inline secrets are blanked and listed in `redacted_secret_fields`.
@@ -420,6 +433,15 @@ fn merge_secret(incoming: &SecretString, existing: &SecretString) -> SecretStrin
     } else {
         incoming.clone()
     }
+}
+
+/// Whether `secret` is the reference to the secret `key` stands for.
+pub(crate) fn is_secret_ref(secret: &SecretString, key: &str) -> bool {
+    secret
+        .expose_secret()
+        .strip_prefix(SECRET_REF_PREFIX)
+        .map(str::trim)
+        == Some(key)
 }
 
 pub(crate) async fn resolve_secret_field<F, Fut>(

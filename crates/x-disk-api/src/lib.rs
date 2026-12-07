@@ -18,16 +18,19 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use futures::stream::{self, Stream};
 use futures::StreamExt;
+use futures::{
+    future,
+    stream::{self, Stream},
+};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, SecurityScheme};
 use utoipa::OpenApi;
 use x_disk_core::auth::{www_authenticate, Unauthenticated};
 use x_disk_core::{
-    AuthStatus, CacheMode, DriverFactory, GatewayAuth, SecretStore, StoredCredentials, VfsPath,
-    VfsService, SESSION_COOKIE_NAME,
+    AuthStatus, CacheMode, DriverFactory, GatewayAuth, PersistedMount, SecretStore,
+    StoredCredentials, VfsPath, VfsService, SESSION_COOKIE_NAME,
 };
 use x_disk_spec::{
     parse_google_oauth_json, ApiError, AuthLoginRequest, AuthStatusResponse, BaiduDriverConfig,
@@ -40,8 +43,9 @@ use x_disk_spec::{
     MemoryDriverConfig, MetricsSnapshot, MountConfigSnapshot, MountInfo,
     ParseCredentialFileRequest, ParseCredentialFileResponse, ProcessInfo, ProxyListResponse,
     ProxyProfile, ProxyProtocol, ProxySummary, PutProxyRequest, PutSecretRequest,
-    QuarkDriverConfig, ResourceUsage, S3DriverConfig, SecretListResponse, SecretString,
-    SecretSummary, ServerStatus, UnmountQuery, VfsError, VfsResult,
+    PutSecretResponse, QuarkDriverConfig, ResourceUsage, S3DriverConfig, SecretListResponse,
+    SecretMountUpdate, SecretString, SecretSummary, ServerStatus, UnmountQuery, VfsError,
+    VfsResult,
 };
 
 /// Shared runtime state injected into control-plane handlers.
@@ -128,6 +132,8 @@ impl ApiState {
         CredentialEvent,
         SecretSummary,
         PutSecretRequest,
+        PutSecretResponse,
+        SecretMountUpdate,
         SecretListResponse,
         ProxyProtocol,
         ProxySummary,
@@ -1094,7 +1100,7 @@ async fn list_secrets(_auth: RequireAuth, State(state): State<ApiState>) -> Resp
     ),
     request_body = PutSecretRequest,
     responses(
-        (status = 200, description = "Secret encrypted and saved", body = SecretSummary),
+        (status = 200, description = "Secret encrypted and saved. Every mount that takes a credential from it is built again on the new value, unless its drive refused it; `mounts` says what became of each (`vfs-semantics.md`, section 15)", body = PutSecretResponse),
         (status = 400, description = "Invalid secret key", body = ApiError),
         (status = 401, description = "Missing or invalid Bearer token", body = ApiError),
         (status = 501, description = "Server secret store is not configured", body = ApiError)
@@ -1115,16 +1121,172 @@ async fn put_secret(
         ));
     };
 
-    match store
+    let key = key.trim();
+    let saved = store
         .put_secret(
-            key.trim(),
+            key,
             req.value.expose_secret().as_bytes(),
             req.description.as_deref(),
         )
+        .await;
+    let summary = match saved {
+        Ok(summary) => summary,
+        Err(err) => return api_error_response(&err),
+    };
+    // Every mount that takes a credential from this secret runs on the new value from now on.
+    let mounts = rebuilt_on(&state, key).await;
+    Json(PutSecretResponse {
+        secret: summary,
+        mounts,
+    })
+    .into_response()
+}
+
+/// How long a drive is given to say whether it takes a mount's new credentials.
+const ASKED_FOR: Duration = Duration::from_secs(15);
+
+/// What became of each mount that takes a credential from the secret `key` stands for, built
+/// again on its new value (`vfs-semantics.md`, section 15). A mount whose drive refused the
+/// new credentials runs on as it was; all the others run on the new driver, a drive that could
+/// not be asked included.
+async fn rebuilt_on(state: &ApiState, key: &str) -> Vec<SecretMountUpdate> {
+    let (Some(store), Some(factory)) = (&state.secret_store, &state.driver_factory) else {
+        return Vec::new();
+    };
+    let mounts = match store.list_mounts().await {
+        Ok(mounts) => mounts,
+        Err(err) => {
+            tracing::error!(
+                secret = key,
+                error = %err,
+                "the mounts that take a credential from a saved secret could not be looked for; they run on as they were"
+            );
+            return Vec::new();
+        }
+    };
+    // Asked all at once: a drive may take its time, and none of them waits for another.
+    let again = mounts
+        .into_iter()
+        .map(|mount| built_again(store, factory.as_ref(), &state.vfs, mount, key));
+    future::join_all(again)
         .await
-    {
-        Ok(summary) => Json(summary).into_response(),
-        Err(err) => api_error_response(&err),
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// What the drive said of the credentials of a freshly built driver, when it was asked.
+enum Answer {
+    /// It takes them.
+    Takes,
+    /// It would not: the mount is left as it was.
+    Refused(String),
+    /// It could not be asked in time, or not at all. That says nothing of the credentials:
+    /// the driver is put in place all the same, and the control plane is told of the outcome
+    /// as the drive comes to say it.
+    Unchecked(String),
+}
+
+/// What the drive's answer, or its silence, says of the credentials.
+fn the_answer(answer: Result<VfsResult<()>, tokio::time::error::Elapsed>) -> Answer {
+    match answer {
+        Ok(Ok(())) => Answer::Takes,
+        Ok(Err(VfsError::CredentialExpired(said))) => Answer::Refused(said),
+        Ok(Err(err)) => Answer::Unchecked(format!("the drive could not be asked: {err}")),
+        Err(_) => Answer::Unchecked("the drive did not answer in time".to_string()),
+    }
+}
+
+/// Builds the mount again on the new value of the secret `key` stands for and says what became
+/// of it, when the mount takes a credential from it: from its saved configuration, or from the
+/// password of the proxy it uses. `None` for a mount that takes none from it.
+async fn built_again(
+    store: &Arc<dyn SecretStore>,
+    factory: &dyn DriverFactory,
+    vfs: &VfsService,
+    mount: PersistedMount,
+    key: &str,
+) -> Option<SecretMountUpdate> {
+    let config: DriverConfig = serde_json::from_slice(&mount.config_json).ok()?;
+    let proxy = match mount.proxy_id.as_deref() {
+        Some(id) => store.get_proxy(id).await.ok().flatten(),
+        None => None,
+    };
+    if !(config.uses_secret(key) || proxy.is_some_and(|proxy| proxy.uses_secret(key))) {
+        return None;
+    }
+    Some(build_again(store, factory, vfs, &mount, config, key).await)
+}
+
+async fn build_again(
+    store: &Arc<dyn SecretStore>,
+    factory: &dyn DriverFactory,
+    vfs: &VfsService,
+    mount: &PersistedMount,
+    config: DriverConfig,
+    key: &str,
+) -> SecretMountUpdate {
+    let tried = async {
+        let mount_path = VfsPath::parse(&mount.mount_path).map_err(|err| err.to_string())?;
+        let proxy = resolve_proxy_profile(mount.proxy_id.as_deref(), Some(store.as_ref()))
+            .await
+            .map_err(|err| err.to_string())?;
+        let config = resolve_config_secrets(&config, Some(store.as_ref()))
+            .await
+            .map_err(|err| err.to_string())?;
+        let driver = factory
+            .build_with_proxy(&mount.driver_id, &config, proxy.as_ref())
+            .map_err(|err| err.to_string())?;
+
+        // What the drive rotates from here on is kept where the old credential came from.
+        StoredCredentials::attach(driver.as_ref(), mount_path.as_str(), Some(store));
+
+        // The drive is asked whether it takes the new credentials before the driver is put in
+        // place of the one that runs.
+        let answer = the_answer(tokio::time::timeout(ASKED_FOR, driver.check_credentials()).await);
+        Ok::<_, String>((mount_path, driver, answer))
+    }
+    .await;
+    let (mount_path, driver, answer) = match tried {
+        Ok(built) => built,
+        Err(reason) => return left_as_it_was(mount, key, reason),
+    };
+
+    let unchecked = match answer {
+        Answer::Takes => None,
+        Answer::Unchecked(said) => Some(said),
+        Answer::Refused(said) => return left_as_it_was(mount, key, said),
+    };
+    match vfs.remount_with_proxy(mount_path, driver, mount.proxy_id.clone()) {
+        Ok(()) => {
+            tracing::info!(
+                mount = %mount.mount_path,
+                secret = key,
+                unchecked = unchecked.as_deref().unwrap_or_default(),
+                "the mount was built again on the new value of a secret"
+            );
+            SecretMountUpdate {
+                mount_path: mount.mount_path.clone(),
+                rebuilt: true,
+                reason: unchecked,
+            }
+        }
+        Err(err) => left_as_it_was(mount, key, err.to_string()),
+    }
+}
+
+/// Says the mount was left as it was, in the log and to the caller.
+fn left_as_it_was(mount: &PersistedMount, key: &str, reason: String) -> SecretMountUpdate {
+    tracing::warn!(
+        mount = %mount.mount_path,
+        secret = key,
+        reason = %reason,
+        "a mount that takes a credential from a saved secret runs on as it was"
+    );
+    SecretMountUpdate {
+        mount_path: mount.mount_path.clone(),
+        rebuilt: false,
+        reason: Some(reason),
     }
 }
 
@@ -3387,6 +3549,381 @@ mod tests {
         );
         let (event, _) = events.next().await.unwrap();
         assert_eq!(event, "metrics");
+    }
+
+    /// A drive for the tests of what becomes of a mount when a secret is saved. Every driver
+    /// is built on the resolved configuration, and says of a credential that starts with
+    /// `refused:` that the drive would not take it, and of one that starts with `not asked:`
+    /// that the drive could not be asked.
+    #[derive(Default)]
+    struct Drive {
+        /// Each build: the driver asked for, the credential it was built with, and its proxy.
+        built: Mutex<Vec<(String, String, Option<String>)>>,
+    }
+
+    impl DriverFactory for Drive {
+        fn build(
+            &self,
+            driver_id: &str,
+            config: &DriverConfig,
+        ) -> VfsResult<Arc<dyn StorageDriver>> {
+            self.build_with_proxy(driver_id, config, None)
+        }
+
+        fn build_with_proxy(
+            &self,
+            driver_id: &str,
+            config: &DriverConfig,
+            proxy: Option<&ProxyProfile>,
+        ) -> VfsResult<Arc<dyn StorageDriver>> {
+            let DriverConfig::S3(s3) = config else {
+                return Err(VfsError::Unsupported(
+                    "these tests mount S3 drives only".to_string(),
+                ));
+            };
+            let credential = s3.secret_access_key.expose_secret().to_owned();
+            let mut built = self.built.lock().unwrap();
+            built.push((
+                driver_id.to_owned(),
+                credential.clone(),
+                proxy.map(|proxy| proxy.id.clone()),
+            ));
+            // Each build has a name of its own: what the VFS holds says which build it is.
+            Ok(Arc::new(Said(
+                format!("{driver_id}-{}", built.len()),
+                credential,
+            )))
+        }
+    }
+
+    struct Said(String, String);
+
+    #[async_trait]
+    impl StorageDriver for Said {
+        fn driver_id(&self) -> &str {
+            &self.0
+        }
+
+        fn driver_kind(&self) -> DriverKind {
+            DriverKind::S3
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+
+        async fn stat(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
+            Err(VfsError::NotFound(path.to_string()))
+        }
+
+        async fn list(&self, _path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
+            Ok(vec![])
+        }
+
+        async fn read_range(&self, path: &VfsPath, _range: ReadRange) -> VfsResult<Bytes> {
+            Err(VfsError::NotFound(path.to_string()))
+        }
+
+        async fn write(&self, path: &VfsPath, _data: Bytes) -> VfsResult<EntryMeta> {
+            Err(VfsError::PermissionDenied(path.to_string()))
+        }
+
+        async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
+            Err(VfsError::PermissionDenied(path.to_string()))
+        }
+
+        async fn delete(&self, path: &VfsPath) -> VfsResult<()> {
+            Err(VfsError::PermissionDenied(path.to_string()))
+        }
+
+        async fn check_credentials(&self) -> VfsResult<()> {
+            if let Some(said) = self.1.strip_prefix("refused:") {
+                return Err(VfsError::CredentialExpired(said.to_owned()));
+            }
+            if let Some(said) = self.1.strip_prefix("not asked:") {
+                return Err(VfsError::Backend(said.to_owned()));
+            }
+            Ok(())
+        }
+    }
+
+    /// A server with a store and the [`Drive`] factory, under `token`.
+    async fn server_with_a_drive(token: &str) -> (Router, Arc<VfsService>, Arc<Drive>) {
+        let store = Arc::new(
+            SqlSecretStore::connect("sqlite::memory:", derive_master_key("api-test-master-key"))
+                .await
+                .expect("connect sqlite memory"),
+        );
+        let drive = Arc::new(Drive::default());
+        let vfs = Arc::new(VfsService::new());
+        let app = api_router(ApiState {
+            system: Arc::clone(&SYSTEM),
+            vfs: Arc::clone(&vfs),
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: Some(Arc::clone(&drive) as Arc<dyn DriverFactory>),
+            secret_store: Some(store),
+            api_token: Some(SecretString::new(token)),
+        });
+        (app, vfs, drive)
+    }
+
+    /// What the server answered to a request with a JSON body, as JSON.
+    async fn answered(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let shown = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, shown)
+    }
+
+    fn s3_config(secret_access_key: &str) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "s3",
+            "endpoint": "https://drive.invalid",
+            "bucket": "b",
+            "region": "auto",
+            "access_key_id": "id",
+            "secret_access_key": secret_access_key,
+            "prefix": null,
+        })
+    }
+
+    /// What the drive was asked to build since it had built `seen` drivers.
+    fn builds_since(drive: &Drive, seen: usize) -> Vec<(String, String, Option<String>)> {
+        drive.built.lock().unwrap()[seen..].to_vec()
+    }
+
+    #[tokio::test]
+    async fn a_saved_secret_builds_again_the_mounts_that_take_a_credential_from_it() {
+        let token = "api-token";
+        let (app, vfs, drive) = server_with_a_drive(token).await;
+        let saved = |value: &str| serde_json::json!({ "value": value });
+
+        // A secret no mount takes a credential from changes none.
+        let (status, shown) = answered(
+            &app,
+            "PUT",
+            "/api/v1/secrets/drive-key",
+            token,
+            saved("first"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (shown["key"].clone(), shown["mounts"].clone()),
+            (serde_json::json!("drive-key"), serde_json::json!([]))
+        );
+
+        for (path, credential) in [("/drive", "secret://drive-key"), ("/other", "typed-in")] {
+            let (status, _) = answered(
+                &app,
+                "POST",
+                "/api/v1/mounts",
+                token,
+                serde_json::json!({ "mount_path": path, "config": s3_config(credential) }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let running: Vec<String> = vfs
+            .mounts()
+            .iter()
+            .map(|mount| mount.driver_id.clone())
+            .collect();
+        let seen = drive.built.lock().unwrap().len();
+
+        // Saved again: the mount that takes its credential from the secret runs on the new
+        // value, and no other mount is touched.
+        let (status, shown) = answered(
+            &app,
+            "PUT",
+            "/api/v1/secrets/drive-key",
+            token,
+            saved("second"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            shown["mounts"],
+            serde_json::json!([{ "mount_path": "/drive", "rebuilt": true }])
+        );
+        assert_eq!(
+            builds_since(&drive, seen),
+            [("s3-drive-1".to_owned(), "second".to_owned(), None)]
+        );
+        let mounts: Vec<(String, String)> = vfs
+            .mounts()
+            .iter()
+            .map(|mount| (mount.mount_path.clone(), mount.driver_id.clone()))
+            .collect();
+        assert_eq!(
+            mounts,
+            [
+                ("/drive".to_owned(), "s3-drive-1-3".to_owned()),
+                ("/other".to_owned(), running[1].clone())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mount_runs_on_as_it_was_when_its_drive_refuses_the_new_value_of_its_secret() {
+        let token = "api-token";
+        let (app, vfs, drive) = server_with_a_drive(token).await;
+        let (status, _) = answered(
+            &app,
+            "PUT",
+            "/api/v1/secrets/drive-key",
+            token,
+            serde_json::json!({ "value": "first" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = answered(
+            &app,
+            "POST",
+            "/api/v1/mounts",
+            token,
+            serde_json::json!({ "mount_path": "/drive", "config": s3_config("secret://drive-key") }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let running = vfs.mounts()[0].driver_id.clone();
+        let seen = drive.built.lock().unwrap().len();
+
+        // Refused: the mount keeps the driver it runs on, and the caller is told what the
+        // drive said.
+        let (_, shown) = answered(
+            &app,
+            "PUT",
+            "/api/v1/secrets/drive-key",
+            token,
+            serde_json::json!({ "value": "refused:the drive would not take it" }),
+        )
+        .await;
+        assert_eq!(
+            shown["mounts"],
+            serde_json::json!([{
+                "mount_path": "/drive",
+                "rebuilt": false,
+                "reason": "the drive would not take it",
+            }])
+        );
+        assert_eq!(vfs.mounts()[0].driver_id, running);
+        assert_eq!(builds_since(&drive, seen).len(), 1);
+
+        // Not asked: that says nothing of the credentials. The new value is used all the
+        // same, and the caller is told that it was not checked.
+        let (_, shown) = answered(
+            &app,
+            "PUT",
+            "/api/v1/secrets/drive-key",
+            token,
+            serde_json::json!({ "value": "not asked:the network is down" }),
+        )
+        .await;
+        assert_eq!(
+            shown["mounts"],
+            serde_json::json!([{
+                "mount_path": "/drive",
+                "rebuilt": true,
+                "reason": "the drive could not be asked: storage backend error: the network is down",
+            }])
+        );
+        assert_eq!(vfs.mounts()[0].driver_id, "s3-drive-1-3");
+    }
+
+    #[tokio::test]
+    async fn a_mount_is_built_again_when_the_secret_behind_its_proxy_s_password_is_saved() {
+        let token = "api-token";
+        let (app, vfs, drive) = server_with_a_drive(token).await;
+        let (status, _) = answered(
+            &app,
+            "PUT",
+            "/api/v1/secrets/egress-pw",
+            token,
+            serde_json::json!({ "value": "first" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = answered(
+            &app,
+            "PUT",
+            "/api/v1/proxies/egress",
+            token,
+            serde_json::json!({
+                "name": "Egress",
+                "protocol": "http",
+                "host": "127.0.0.1",
+                "port": 1080,
+                "password": "secret://egress-pw",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = answered(
+            &app,
+            "POST",
+            "/api/v1/mounts",
+            token,
+            serde_json::json!({
+                "mount_path": "/drive",
+                "proxy_id": "egress",
+                "config": s3_config("typed-in"),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let seen = drive.built.lock().unwrap().len();
+
+        let (status, shown) = answered(
+            &app,
+            "PUT",
+            "/api/v1/secrets/egress-pw",
+            token,
+            serde_json::json!({ "value": "rotated" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            shown["mounts"],
+            serde_json::json!([{ "mount_path": "/drive", "rebuilt": true }])
+        );
+        assert_eq!(
+            builds_since(&drive, seen),
+            [(
+                "s3-drive-1".to_owned(),
+                "typed-in".to_owned(),
+                Some("egress".to_owned())
+            )]
+        );
+        assert_eq!(vfs.mounts()[0].proxy_id.as_deref(), Some("egress"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drive_that_does_not_answer_in_time_does_not_hold_the_new_value_back() {
+        let silent = tokio::time::timeout(ASKED_FOR, std::future::pending::<VfsResult<()>>()).await;
+        assert!(matches!(
+            the_answer(silent),
+            Answer::Unchecked(ref said) if said == "the drive did not answer in time"
+        ));
     }
 
     #[tokio::test]

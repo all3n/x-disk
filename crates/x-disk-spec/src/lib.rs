@@ -14,7 +14,8 @@ pub use api::{
     ExchangeGoogleOAuthCodeResponse, HealthResponse, HostInfo, ListEntriesQuery,
     ListEntriesResponse, MetricsSnapshot, MountConfigSnapshot, MountInfo,
     ParseCredentialFileRequest, ParseCredentialFileResponse, ProcessInfo, PutSecretRequest,
-    ResourceUsage, SecretListResponse, SecretSummary, ServerStatus, UnmountQuery,
+    PutSecretResponse, ResourceUsage, SecretListResponse, SecretMountUpdate, SecretSummary,
+    ServerStatus, UnmountQuery,
 };
 pub use driver::{
     build_baidu_oauth_authorize_url, builtin_driver_schema_descriptors, export_driver_schemas_json,
@@ -38,6 +39,51 @@ mod tests {
         let json = serde_json::to_string(&secret).expect("serialize secret");
         assert_eq!(json, "\"[REDACTED]\"");
         assert_eq!(secret.expose_secret(), "super-secret-token");
+    }
+
+    #[test]
+    fn a_configuration_and_a_proxy_say_whether_they_take_a_credential_from_a_secret() {
+        let quark = |cookie: &str| {
+            DriverConfig::Quark(QuarkDriverConfig {
+                cookie: SecretString::from(cookie),
+                root_fid: None,
+                referer: None,
+                user_agent: None,
+                heartbeat_interval_secs: None,
+            })
+        };
+        assert!(quark("secret://quark-cookie").uses_secret("quark-cookie"));
+        // Another secret, and a value typed in, are not it.
+        assert!(!quark("secret://quark-cookie").uses_secret("quark-cookie-2"));
+        assert!(!quark("typed-in").uses_secret("typed-in"));
+
+        let baidu = DriverConfig::Baidu(BaiduDriverConfig {
+            app_key: "cid".to_string(),
+            secret_key: SecretString::from("secret://baidu-app"),
+            refresh_token: SecretString::from("typed-in"),
+            root_path: None,
+            user_agent: None,
+            chunk_size_bytes: None,
+            concurrency: None,
+        });
+        assert!(baidu.uses_secret("baidu-app"));
+        assert!(!baidu.uses_secret("typed-in"));
+
+        let proxy = |password: Option<&str>| ProxyProfile {
+            id: "egress".to_string(),
+            name: "Egress".to_string(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            username: None,
+            password: password.map(SecretString::from),
+            no_proxy: None,
+            description: None,
+            updated_at_ms: 0,
+        };
+        assert!(proxy(Some("secret://egress-pw")).uses_secret("egress-pw"));
+        assert!(!proxy(Some("typed-in")).uses_secret("typed-in"));
+        assert!(!proxy(None).uses_secret("egress-pw"));
     }
 
     #[test]

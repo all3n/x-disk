@@ -79,6 +79,29 @@ pub struct CredentialEvent {
     pub credential: Option<CredentialStatus>,
 }
 
+/// What became of a mount that takes a credential from the secret that was saved
+/// (`vfs-semantics.md`, section 15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SecretMountUpdate {
+    pub mount_path: String,
+    /// Whether the mount now runs on the new value.
+    pub rebuilt: bool,
+    /// Why the mount was left as it was, in the drive's words, or why the new value could not
+    /// be checked before the mount was rebuilt on it all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What saving a secret came to: the secret as it is kept, and what became of each mount that
+/// takes a credential from it (`vfs-semantics.md`, section 15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PutSecretResponse {
+    #[serde(flatten)]
+    pub secret: SecretSummary,
+    #[serde(default)]
+    pub mounts: Vec<SecretMountUpdate>,
+}
+
 /// Query parameters for `GET /api/v1/fs/list`.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 pub struct ListEntriesQuery {

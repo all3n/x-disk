@@ -637,11 +637,11 @@ paths:
         required: true
       responses:
         '200':
-          description: Secret encrypted and saved
+          description: Secret encrypted and saved. Every mount that takes a credential from it is built again on the new value, unless its drive refused it; `mounts` says what became of each (`vfs-semantics.md`, section 15)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SecretSummary'
+                $ref: '#/components/schemas/PutSecretResponse'
         '400':
           description: Invalid secret key
           content:
@@ -1765,6 +1765,18 @@ components:
           - 'null'
         value:
           type: string
+    PutSecretResponse:
+      allOf:
+      - $ref: '#/components/schemas/SecretSummary'
+      - type: object
+        properties:
+          mounts:
+            type: array
+            items:
+              $ref: '#/components/schemas/SecretMountUpdate'
+      description: |-
+        What saving a secret came to: the secret as it is kept, and what became of each mount that
+        takes a credential from it (`vfs-semantics.md`, section 15).
     QuarkDriverConfig:
       type: object
       description: Configuration schema for Quark Netdisk (Cookie heartbeat + Proxy Stream).
@@ -1884,6 +1896,27 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SecretSummary'
+    SecretMountUpdate:
+      type: object
+      description: |-
+        What became of a mount that takes a credential from the secret that was saved
+        (`vfs-semantics.md`, section 15).
+      required:
+      - mount_path
+      - rebuilt
+      properties:
+        mount_path:
+          type: string
+        reason:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Why the mount was left as it was, in the drive's words, or why the new value could not
+            be checked before the mount was rebuilt on it all the same.
+        rebuilt:
+          type: boolean
+          description: Whether the mount now runs on the new value.
     SecretSummary:
       type: object
       description: Metadata summary of a server-managed encrypted secret (never contains the secret value).

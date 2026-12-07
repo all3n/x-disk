@@ -620,6 +620,10 @@ impl StorageDriver for BaiduDriver {
         Some(self.token_manager.credentials())
     }
 
+    async fn check_credentials(&self) -> VfsResult<()> {
+        self.token_manager.check().await
+    }
+
     async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
         if path.is_root() {
             return Err(VfsError::AlreadyExists(path.to_string()));

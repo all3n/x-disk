@@ -718,6 +718,10 @@ impl StorageDriver for ReadAheadCache {
     fn credentials(&self) -> Option<CredentialStatus> {
         self.inner.credentials()
     }
+
+    async fn check_credentials(&self) -> VfsResult<()> {
+        self.inner.check_credentials().await
+    }
 }
 
 #[cfg(test)]
@@ -877,6 +881,7 @@ mod tests {
     /// A driver that notes what is asked of it about its credentials, and nothing else.
     struct Noted {
         starts: AtomicUsize,
+        asks: AtomicUsize,
         sink: StdMutex<Option<Arc<dyn CredentialSink>>>,
     }
 
@@ -925,6 +930,11 @@ mod tests {
         fn set_credential_sink(&self, sink: Arc<dyn CredentialSink>) {
             *self.sink.lock().unwrap() = Some(sink);
         }
+
+        async fn check_credentials(&self) -> VfsResult<()> {
+            self.asks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
     }
 
     #[derive(Default)]
@@ -945,6 +955,7 @@ mod tests {
         let cache = BlockCache::open(CacheConfig::new(not_a_dir.path())).await;
         let noted = Arc::new(Noted {
             starts: AtomicUsize::new(0),
+            asks: AtomicUsize::new(0),
             sink: StdMutex::new(None),
         });
         let mounted = cache.wrap(Arc::clone(&noted) as Arc<dyn StorageDriver>);
@@ -968,6 +979,10 @@ mod tests {
             *rotations.0.lock().unwrap(),
             [("refresh_token".to_string(), "rt-1".to_string())]
         );
+
+        // So is the question whether the drive takes the driver's credentials.
+        mounted.check_credentials().await.unwrap();
+        assert_eq!(noted.asks.load(Ordering::SeqCst), 1);
     }
 
     #[async_trait]

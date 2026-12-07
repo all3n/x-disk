@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::driver::{resolve_secret_field, DatabaseKind, SecretString};
+use crate::driver::{is_secret_ref, resolve_secret_field, DatabaseKind, SecretString};
 use crate::error::{VfsError, VfsResult};
 
 /// Supported outbound proxy transport protocols.
@@ -111,6 +111,14 @@ impl ProxyProfile {
             endpoint: self.endpoint(),
             updated_at_ms: self.updated_at_ms,
         }
+    }
+
+    /// Whether the password is the secret `key` stands for: the control plane builds the
+    /// mounts that use the proxy again when that secret is saved again.
+    pub fn uses_secret(&self, key: &str) -> bool {
+        self.password
+            .as_ref()
+            .is_some_and(|password| is_secret_ref(password, key))
     }
 
     /// Serializes this profile with raw `password` exposed for AEAD storage encryption.
