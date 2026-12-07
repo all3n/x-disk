@@ -407,7 +407,7 @@ FUSE 迁移到该组件，M7 的修复与测试一并迁移。WebDAV 的 `PUT` �
 - AGENTS.md 状态段补了凭据生命周期；README 的挂载说明 M13 时已更新。
 - sysinfo 保持 `default-features = false, features = ["system"]`，已是按需裁剪的最小接入，不动。
 
-**没有做的：** `pnpm audit` 在本机走的是 npmmirror 镜像，没有审计端点可用；两条高危针对 npm 上的 0.18.5，0.20.3 是上游修复版本本身。本机 macOS 没有 smbclient，本地跑的是跳过路径；两次尝试从源码构建 Samba 都因上游下载被限流（git.openldap.org 对出口 IP 返回 429）未完成，协议级的真实执行由 CI 新增的 smbclient 步骤完成（该测试的通过与否要在首次推送后的工作流日志里确认）。
+**没有做的：** `pnpm audit` 在本机走的是 npmmirror 镜像，没有审计端点可用；两条高危针对 npm 上的 0.18.5，0.20.3 是上游修复版本本身。本机后来装上了 Samba 4.25.2（前两次源码构建被上游对出口 IP 的 429 限流挡住，后台重试成功），协议级测试对着真实客户端跑通过；它抓到并修掉测试自身的一个问题——`#[tokio::test]` 是单线程运行时，阻塞的 `std::process::Command::output()` 会把同运行时里网关的任务饿死在协商阶段，改成 `tokio::process` 的异步等待后即通过。
 
 - 升级 GitHub Actions：`actions/checkout@v4`、`pnpm/action-setup@v4`、`actions/setup-node@v4` 仍面向 Node.js 20，CI 已给出弃用警告。
 - CI 为 M11 增加 `smbclient`，为 M10、M13 增加可在 Linux 上跑的协议测试。

@@ -4,7 +4,7 @@
 //!
 //! Skipped where there is no `smbclient`; the CI installs it.
 
-use std::{net::SocketAddr, path::Path, process::Command, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use x_disk_cache::{Staging, StagingConfig};
 use x_disk_core::{StorageDriver, VfsPath, VfsService};
@@ -16,7 +16,7 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Whether the machine has the Samba client.
 fn smbclient() -> bool {
-    Command::new("smbclient")
+    std::process::Command::new("smbclient")
         .arg("--version")
         .output()
         .is_ok_and(|out| out.status.success())
@@ -53,9 +53,15 @@ async fn served(dir: &Path) -> (SocketAddr, SmbAccount, Arc<Staging>, Serving) {
     (address, account, staging, gateway.serve())
 }
 
-/// What the client said to `commands`, or why it was refused.
-fn asked(address: SocketAddr, account: &SmbAccount, commands: &str) -> Result<String, String> {
-    let outcome = Command::new("smbclient")
+/// What the client said to `commands`, or why it was refused. Asked off the runtime's
+/// threads: the gateway is served by this very runtime, and a blocking wait would
+/// starve it mid-negotiation.
+async fn asked(
+    address: SocketAddr,
+    account: &SmbAccount,
+    commands: &str,
+) -> Result<String, String> {
+    let outcome = tokio::process::Command::new("smbclient")
         .arg(format!("//{}/x-disk", address.ip()))
         .arg("-p")
         .arg(address.port().to_string())
@@ -64,6 +70,7 @@ fn asked(address: SocketAddr, account: &SmbAccount, commands: &str) -> Result<St
         .arg("-c")
         .arg(commands)
         .output()
+        .await
         .map_err(|err| format!("cannot run smbclient: {err}"))?;
     let said = String::from_utf8_lossy(&outcome.stdout).to_string()
         + &String::from_utf8_lossy(&outcome.stderr);
@@ -95,7 +102,9 @@ async fn the_samba_client_reads_and_writes_through_the_share() {
         local.display(),
         read_back.display()
     );
-    let said = asked(address, &account, &commands).expect("the client went through");
+    let said = asked(address, &account, &commands)
+        .await
+        .expect("the client went through");
     assert!(said.contains("hello.txt"), "the listing was said: {said}");
 
     // What was read back came through the share from the drive.
@@ -104,7 +113,9 @@ async fn the_samba_client_reads_and_writes_through_the_share() {
         "from the test"
     );
     // What was removed is gone from the share, and from the drive with it.
-    let said = asked(address, &account, "cd \\site; ls").expect("listed again");
+    let said = asked(address, &account, "cd \\site; ls")
+        .await
+        .expect("listed again");
     assert!(!said.contains("hello.txt"), "the removal was told: {said}");
     assert!(said.contains("kept.txt"), "the kept file is listed: {said}");
     assert!(!dir.path().join("site/hello.txt").exists());
