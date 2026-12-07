@@ -9,6 +9,7 @@ description = "Cross-platform FUSE gateway exposing the x-disk-core VFS namespac
 [dependencies]
 x-disk-spec.workspace = true
 x-disk-core.workspace = true
+x-disk-cache.workspace = true
 unifuse.workspace = true
 bytes.workspace = true
 futures.workspace = true

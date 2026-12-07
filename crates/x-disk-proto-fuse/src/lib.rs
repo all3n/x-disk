@@ -12,7 +12,6 @@
 
 pub mod fs;
 mod preflight;
-mod spool;
 
 pub use fs::{FuseOptions, VfsFuse};
 pub use preflight::{check_environment, Environment};

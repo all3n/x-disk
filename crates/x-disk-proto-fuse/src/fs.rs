@@ -26,7 +26,7 @@ use unifuse::{
 use x_disk_core::{VfsPath, VfsService};
 use x_disk_spec::{EntryKind, EntryMeta, ReadRange, VfsError};
 
-use crate::spool::Spool;
+use x_disk_cache::StagingFile;
 
 /// Settings of one mount.
 #[derive(Debug, Clone)]
@@ -94,7 +94,7 @@ struct Handle {
     /// Opened for writing.
     writable: bool,
     /// The staged content, once this handle created, wrote or truncated the file.
-    staged: Staged<Option<Spool>>,
+    staged: Staged<Option<StagingFile>>,
     /// Staged content the drive does not hold yet.
     dirty: AtomicBool,
     /// Handed out by `create` and not picked up by `open` yet.
@@ -110,7 +110,13 @@ struct Handle {
 }
 
 impl Handle {
-    fn file(id: u64, path: VfsPath, writable: bool, spool: Option<Spool>, fresh: bool) -> Self {
+    fn file(
+        id: u64,
+        path: VfsPath,
+        writable: bool,
+        spool: Option<StagingFile>,
+        fresh: bool,
+    ) -> Self {
         Self {
             id,
             path: Mutex::new(path),
@@ -279,8 +285,8 @@ impl VfsFuse {
         }
     }
 
-    async fn stage(&self) -> Result<Spool, FsError> {
-        Spool::create(&self.options.spool_dir)
+    async fn stage(&self) -> Result<StagingFile, FsError> {
+        StagingFile::create(&self.options.spool_dir)
             .await
             .map_err(|err| FsError::Other(format!("cannot create a local staging file: {err}")))
     }
@@ -346,7 +352,7 @@ impl VfsFuse {
                 if let Some(editor) = self.last_editor(&current, u64::MAX) {
                     if let Ok(staged) = editor.staged.try_lock() {
                         if let Some(spool) = staged.as_ref() {
-                            return Ok(self.file_attr(spool.len()));
+                            return Ok(self.file_attr(spool.size()));
                         }
                     }
                 }
@@ -367,7 +373,7 @@ impl VfsFuse {
         match self.handles_below(&current, false).first() {
             Some(ghost) => {
                 let staged = match ghost.staged.try_lock() {
-                    Ok(slot) => slot.as_ref().map_or(0, Spool::len),
+                    Ok(slot) => slot.as_ref().map_or(0, StagingFile::size),
                     Err(_) => 0,
                 };
                 Ok(self.file_attr(staged))
