@@ -401,7 +401,18 @@ FUSE 迁移到该组件，M7 的修复与测试一并迁移。WebDAV 的 `PUT` �
 
 契约与文档：`vfs-semantics.md` 新增第 15 节“NFS 网关语义”；AGENTS.md 拓扑加入该 crate。
 
-### M14 CI 与依赖收尾
+### M14 CI 与依赖收尾（已完成）
+
+**已完成。**
+
+- Actions 升到 Node.js 24 的版本：`actions/checkout@v5`、`actions/setup-node@v5`；`pnpm/action-setup@v4` 与 `Swatinem/rust-cache@v2` 用活动主标签，等它们发布 Node 24 版本后自动跟上（workflow 里有注释说明）。
+- CI 增加一步 `apt-get install smbclient`；`crates/x-disk-proto-smb/tests/smbclient.rs` 用 Samba 客户端对网关做协议级读写（列目录、上传、取回、删除、网关停止后暂存内容落盘、经共享删除的不落盘），本机没有 `smbclient` 时自动跳过。
+- M10 与 M13 的 Linux 可跑协议测试：`crates/x-disk-proto-webdav/tests/real_server.rs` 把网关架在真实 TCP 监听上，用 reqwest 独立客户端走 PUT、整读与 Range 读、PROPFIND、非 ASCII 文件名、DELETE——协议挂载靠的就是一个普通 HTTP 客户端对这套语义的理解。
+- 决策 D5：`web/package.json` 的 `xlsx` 从 npm 的 0.18.5（两条高危，npm 上无修复版本）换成 SheetJS 官方发布的 `0.20.3` 构建（`cdn.sheetjs.com` 的 tarball，锁文件记录其完整性），预览代码不变。
+- AGENTS.md 状态段补了凭据生命周期；README 的挂载说明 M13 时已更新。
+- sysinfo 保持 `default-features = false, features = ["system"]`，已是按需裁剪的最小接入，不动。
+
+**没有做的：** `pnpm audit` 在本机走的是 npmmirror 镜像，没有审计端点可用；两条高危针对 npm 上的 0.18.5，0.20.3 是上游修复版本本身。本机 macOS 没有 smbclient，本地跑的是跳过路径；两次尝试从源码构建 Samba 都因上游下载被限流（git.openldap.org 对出口 IP 返回 429）未完成，协议级的真实执行由 CI 新增的 smbclient 步骤完成（该测试的通过与否要在首次推送后的工作流日志里确认）。
 
 - 升级 GitHub Actions：`actions/checkout@v4`、`pnpm/action-setup@v4`、`actions/setup-node@v4` 仍面向 Node.js 20，CI 已给出弃用警告。
 - CI 为 M11 增加 `smbclient`，为 M10、M13 增加可在 Linux 上跑的协议测试。

@@ -22,9 +22,14 @@ uuid.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 http-body-util.workspace = true
+# A directory of the machine stands in for a drive, and an HTTP client that is not the
+# gateway's own stack asks the real listener.
+tempfile.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
 tower.workspace = true
+x-disk-drivers.workspace = true
+reqwest.workspace = true
 
 [lints]
 workspace = true
