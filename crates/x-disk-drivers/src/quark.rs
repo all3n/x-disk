@@ -1137,28 +1137,28 @@ impl StorageDriver for QuarkDriver {
         let entry = self.resolve_entry(path).await?;
 
         let url = format!("{}/1/clouddrive/file/delete", self.api_base);
+        // Quark answers 200 and puts its refusal in the body, so the body has to be read.
         let resp = self
-            .apply_quark_headers(self.http.post(&url))
-            .query(&[("pr", "ucpro"), ("fr", "pc")])
-            .json(&serde_json::json!({
-                "action_type": 2,
-                "filelist": [entry.fid],
-                "exclude_fids": []
-            }))
-            .send()
+            .send_checked(
+                self.apply_quark_headers(self.http.post(&url))
+                    .query(&[("pr", "ucpro"), ("fr", "pc")])
+                    .json(&serde_json::json!({
+                        "action_type": 2,
+                        "filelist": [entry.fid],
+                        "exclude_fids": []
+                    })),
+                "delete",
+            )
+            .await?;
+        let parsed: QuarkGenericResp = resp
+            .json()
             .await
-            .map_err(|e| request_failed("quark delete failed", e))?;
-
-        let status = resp.status();
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            self.mark_expired();
-            return Err(VfsError::AuthExpired(format!("quark delete HTTP {status}")));
-        }
-        if !status.is_success() {
-            return Err(VfsError::Backend(format!(
-                "quark delete returned HTTP {status}"
-            )));
-        }
+            .map_err(|e| request_failed("quark delete JSON invalid", e))?;
+        self.note_expiry(check_quark_status(
+            parsed.code,
+            parsed.status,
+            parsed.message.as_deref(),
+        ))?;
 
         if entry.is_dir {
             self.invalidate_entry_tree(path).await;
@@ -1637,5 +1637,62 @@ mod tests {
                 "no failure from {expected}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_delete_quark_refuses_is_not_a_success() {
+        use crate::test_support::serve;
+
+        // Quark answers 200 and says no in the body.
+        let base = serve(Arc::new(|request: &str| {
+            if request.starts_with("GET /1/clouddrive/file/sort") {
+                return Some(
+                    serde_json::json!({
+                        "status": 200,
+                        "code": 0,
+                        "data": {
+                            "list": [{
+                                "fid": "fid-file",
+                                "file_name": "clip.bin",
+                                "size": 10,
+                                "dir": false,
+                                "updated_at": 1700000000000_i64
+                            }]
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            assert!(
+                request.starts_with("POST /1/clouddrive/file/delete"),
+                "{request}"
+            );
+            Some(
+                serde_json::json!({
+                    "status": 200,
+                    "code": 23008,
+                    "message": "file not exist"
+                })
+                .to_string(),
+            )
+        }))
+        .await;
+
+        let cfg = QuarkDriverConfig {
+            cookie: SecretString::new("__pus=delete-test"),
+            root_fid: Some("0".to_string()),
+            referer: None,
+            user_agent: None,
+            heartbeat_interval_secs: Some(0),
+        };
+        let driver = QuarkDriver::with_api_base("quark-refused-delete", &cfg, &base).unwrap();
+        let error = driver
+            .delete(&VfsPath::parse("/clip.bin").unwrap())
+            .await
+            .expect_err("a refused delete must fail");
+        assert!(
+            matches!(error, VfsError::NotFound(ref message) if message == "file not exist"),
+            "{error}"
+        );
     }
 }
