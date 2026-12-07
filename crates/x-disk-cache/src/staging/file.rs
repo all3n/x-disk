@@ -1,8 +1,8 @@
-//! Write staging: the local copies of the files a gateway is writing, uploaded as a whole.
+//! The local copy of one file while a gateway writes it.
 //!
 //! An object store replaces whole objects, so a file is not written through to the drive as it
-//! is edited. Its content is kept in a local file while a gateway writes it, and the result is
-//! uploaded as a whole. [`StagingFile`] is that local file; every gateway stages through it.
+//! is edited: its content is fetched into this file once, the edits land here, and the result
+//! is uploaded as a whole.
 
 use std::{
     io,
@@ -16,7 +16,6 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use x_disk_core::{CacheMode, VfsPath, VfsService, GATEWAY_CHUNK};
 use x_disk_spec::{EntryMeta, ReadRange, VfsError};
 
-/// Keeps the staging file names of one process apart.
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
 /// The local copy of one file while a gateway writes it.
@@ -80,6 +79,18 @@ impl StagingFile {
     ) -> Result<(), VfsError> {
         // The size comes from the drive itself: a stale cached one would cut the file short.
         let size = vfs.stat_with(path, CacheMode::Bypass).await?.size;
+        self.fetch_sized(vfs, path, size, limit).await
+    }
+
+    /// [`fetch`](Self::fetch) for a file the caller has just asked the drive about, `size`
+    /// bytes long, so that the drive is not asked twice.
+    pub async fn fetch_sized(
+        &mut self,
+        vfs: &VfsService,
+        path: &VfsPath,
+        size: u64,
+        limit: Option<u64>,
+    ) -> Result<(), VfsError> {
         let want = limit.unwrap_or(u64::MAX).min(size);
         let mut offset = 0;
         while offset < want {
@@ -149,13 +160,13 @@ impl StagingFile {
 
 impl Drop for StagingFile {
     fn drop(&mut self) {
-        // Whatever a crash leaves behind is swept when the staging area is next opened.
+        // Whatever a crash leaves behind is swept when the staging is next opened.
         let _ = std::fs::remove_file(&self.on_disk);
     }
 }
 
 /// The name of the staging file number `seq` of the process `pid`.
-pub(crate) fn file_name(pid: u32, seq: u64) -> String {
+pub(super) fn file_name(pid: u32, seq: u64) -> String {
     format!("{pid}-{seq}.part")
 }
 
@@ -204,6 +215,7 @@ mod tests {
         writes: AtomicU64,
         /// Set when the drive is to announce more than it gives.
         holds_back: AtomicBool,
+        stats: AtomicU64,
     }
 
     #[async_trait]
@@ -226,6 +238,7 @@ mod tests {
         }
 
         async fn stat(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
+            self.stats.fetch_add(1, Ordering::SeqCst);
             if path.is_root() {
                 return Ok(EntryMeta {
                     path: "/".to_string(),
@@ -314,6 +327,7 @@ mod tests {
             reads: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             holds_back: AtomicBool::new(false),
+            stats: AtomicU64::new(0),
         });
         let vfs = Arc::new(VfsService::new());
         vfs.mount(VfsPath::parse("/drive").unwrap(), drive.clone())
@@ -369,6 +383,22 @@ mod tests {
         staged.fetch(&vfs, &file, Some(4)).await.unwrap();
         assert_eq!(staged.read_at(0, 100).await.unwrap(), b"0123");
         assert_eq!(drive.reads.load(Ordering::SeqCst), reads_before + 1);
+    }
+
+    #[tokio::test]
+    async fn a_staging_file_fetches_the_size_it_is_given_without_asking_again() {
+        let (vfs, drive) = drive();
+        let dir = tempfile::tempdir().unwrap();
+        let file = VfsPath::parse("/drive/file").unwrap();
+
+        let mut staged = StagingFile::create(dir.path()).await.unwrap();
+        staged.fetch_sized(&vfs, &file, 10, Some(4)).await.unwrap();
+        assert_eq!(staged.read_at(0, 100).await.unwrap(), b"0123");
+        assert_eq!(
+            drive.stats.load(Ordering::SeqCst),
+            0,
+            "asked the drive again"
+        );
     }
 
     #[tokio::test]

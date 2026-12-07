@@ -3736,6 +3736,7 @@ dependencies = [
  "bytes",
  "crc32fast",
  "futures",
+ "libc",
  "moka",
  "redb",
  "sha2",
