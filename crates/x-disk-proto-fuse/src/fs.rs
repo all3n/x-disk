@@ -2,7 +2,8 @@
 //!
 //! Every operation lands on the [`VfsService`] except for what the mount answers on its own:
 //! files being edited are staged locally and uploaded as a whole, files are created on the drive
-//! only once there is content, and the metadata macOS Finder writes next to every file is
+//! only once there is content, a file that is deleted or replaced waits for the uploads in
+//! flight before it goes, and the metadata macOS Finder writes next to every file is
 //! swallowed here. `specs/contracts/vfs-semantics.md`, section 11, has the details.
 
 use std::{
@@ -236,7 +237,10 @@ impl VfsFuse {
     fn handle_formerly_at(&self, path: &VfsPath) -> Option<Arc<Handle>> {
         lock(&self.handles)
             .values()
-            .find(|handle| lock(&handle.former).iter().any(|former| former == path))
+            // A file that was renamed away and back again is at `path`, not away from it.
+            .find(|handle| {
+                handle.path() != *path && lock(&handle.former).iter().any(|former| former == path)
+            })
             .cloned()
     }
 
@@ -283,10 +287,11 @@ impl VfsFuse {
 
     /// Uploads what a handle staged, if anything.
     async fn sync(&self, handle: &Handle) -> Result<(), FsError> {
+        let mut staged = handle.staged.lock().await;
+        // Judged under the lock: the file may have left the namespace while the handle waited.
         if !handle.dirty.load(Ordering::SeqCst) || handle.orphaned.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let mut staged = handle.staged.lock().await;
         let Some(spool) = staged.as_mut() else {
             return Ok(());
         };
@@ -329,29 +334,37 @@ impl VfsFuse {
 
     /// What the kernel is told about `path`.
     async fn attr(&self, path: &VfsPath) -> Result<FileAttr, FsError> {
-        // A file a handle is still editing is as long as its staged content.
-        if !self.live_handles(path).is_empty() {
-            if let Some(editor) = self.last_editor(path, u64::MAX) {
-                if let Ok(staged) = editor.staged.try_lock() {
-                    if let Some(spool) = staged.as_ref() {
-                        return Ok(self.file_attr(spool.len()));
+        // Nothing is there under the name the kernel asked for. The platform adapters keep
+        // asking for the name a file had when it was opened, so a renamed file answers to it
+        // for as long as the handle lives: the names are followed to where the file is now.
+        // Each name is left at most once, so the walk ends whatever the handles remember.
+        let mut seen = HashSet::new();
+        let mut current = path.clone();
+        loop {
+            // A file a handle is still editing is as long as its staged content.
+            if !self.live_handles(&current).is_empty() {
+                if let Some(editor) = self.last_editor(&current, u64::MAX) {
+                    if let Ok(staged) = editor.staged.try_lock() {
+                        if let Some(spool) = staged.as_ref() {
+                            return Ok(self.file_attr(spool.len()));
+                        }
                     }
                 }
             }
-        }
-        match self.vfs.stat(path).await {
-            Ok(meta) => return Ok(self.attr_of(&meta)),
-            Err(VfsError::NotFound(_)) => {}
-            Err(err) => return Err(translate(err, path)),
-        }
-        // Nothing is there now. The platform adapters keep asking for the name a file had
-        // when it was opened, so a renamed file answers to it for as long as the handle lives.
-        if let Some(moved) = self.handle_formerly_at(path) {
-            return Box::pin(self.attr(&moved.path())).await;
+            match self.vfs.stat(&current).await {
+                Ok(meta) => return Ok(self.attr_of(&meta)),
+                Err(VfsError::NotFound(_)) => {}
+                Err(err) => return Err(translate(err, path)),
+            }
+            let unseen = seen.insert(current.clone());
+            match self.handle_formerly_at(&current) {
+                Some(moved) if unseen => current = moved.path(),
+                _ => break,
+            }
         }
         // The same goes for a file deleted while it is open: it exists until the handle
         // closes, as an unnamed file does on a disk.
-        match self.handles_below(path, false).first() {
+        match self.handles_below(&current, false).first() {
             Some(ghost) => {
                 let staged = match ghost.staged.try_lock() {
                     Ok(slot) => slot.as_ref().map_or(0, Spool::len),
@@ -429,6 +442,50 @@ impl VfsFuse {
             .await
             .map_err(|err| translate(err, path))?;
         Ok(())
+    }
+}
+
+/// The open handles of a file that is about to leave the namespace or to be replaced.
+///
+/// While this exists they upload nothing, and an upload one of them had in progress has run
+/// out before the namespace changes. Dropped without [`commit`](Self::commit), it gives the
+/// handles back what they were: a change that was refused, or abandoned, costs them nothing.
+struct Departing {
+    /// Each handle with whether it was an orphan already.
+    handles: Vec<(Arc<Handle>, bool)>,
+}
+
+impl Departing {
+    fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    async fn seal(handles: Vec<Arc<Handle>>) -> Self {
+        let sealed: Vec<(Arc<Handle>, bool)> = handles
+            .into_iter()
+            .map(|handle| {
+                let orphaned = handle.orphaned.swap(true, Ordering::SeqCst);
+                (handle, orphaned)
+            })
+            .collect();
+        // The staged content stays locked for as long as an upload of it runs.
+        for (handle, _) in &sealed {
+            let _staged = handle.staged.lock().await;
+        }
+        Self { handles: sealed }
+    }
+
+    /// The file is gone for good: its handles stay orphans.
+    fn commit(mut self) {
+        self.handles.clear();
+    }
+}
+
+impl Drop for Departing {
+    fn drop(&mut self) {
+        for (handle, orphaned) in &self.handles {
+            handle.orphaned.store(*orphaned, Ordering::SeqCst);
+        }
     }
 }
 
@@ -663,7 +720,7 @@ impl UniFuseFilesystem for VfsFuse {
     }
 
     async fn release(&self, _path: &Path, fh: FileHandle) -> Result<(), FsError> {
-        let Some(handle) = lock(&self.handles).remove(&fh.0) else {
+        let Some(handle) = lock(&self.handles).get(&fh.0).cloned() else {
             return Ok(());
         };
         // Content nobody flushed belongs on the drive all the same, unless the file is gone.
@@ -679,6 +736,8 @@ impl UniFuseFilesystem for VfsFuse {
                 );
             }
         }
+        // Listed until its last upload is over: a file deleted meanwhile waits for that one.
+        lock(&self.handles).remove(&fh.0);
         Ok(())
     }
 
@@ -751,13 +810,12 @@ impl UniFuseFilesystem for VfsFuse {
         if !self.children(&path).await?.is_empty() || !self.live_children(&path).is_empty() {
             return Err(FsError::NotEmpty);
         }
+        let departing = Departing::seal(self.handles_below(&path, true)).await;
         self.vfs
             .delete(&path)
             .await
             .map_err(|err| translate(err, &path))?;
-        for handle in self.handles_below(&path, true) {
-            handle.orphaned.store(true, Ordering::SeqCst);
-        }
+        departing.commit();
         Ok(())
     }
 
@@ -767,8 +825,11 @@ impl UniFuseFilesystem for VfsFuse {
             return Ok(());
         }
         self.deny_changes()?;
+        // Open handles stop uploading before anything goes, and an upload one of them has in
+        // progress is waited for: nothing can bring the file back.
+        let departing = Departing::seal(self.handles_below(&path, false)).await;
         // A file created but not flushed yet exists for the applications using the mount.
-        let staged = !self.handles_below(&path, false).is_empty();
+        let staged = departing.len() > 0;
         match self.vfs.stat(&path).await {
             Ok(meta) => {
                 if meta.kind != EntryKind::File {
@@ -782,10 +843,7 @@ impl UniFuseFilesystem for VfsFuse {
             Err(VfsError::NotFound(_)) if staged => {}
             Err(err) => return Err(translate(err, &path)),
         }
-        // Open handles keep what they staged, but may not bring the file back.
-        for handle in self.handles_below(&path, false) {
-            handle.orphaned.store(true, Ordering::SeqCst);
-        }
+        departing.commit();
         Ok(())
     }
 
@@ -816,6 +874,9 @@ impl UniFuseFilesystem for VfsFuse {
                 .stat(&to)
                 .await
                 .is_ok_and(|meta| meta.kind == EntryKind::Directory);
+        // Whatever `to` held is replaced: its open handles stop uploading before that happens,
+        // and an upload one of them has in progress is waited for.
+        let replaced = Departing::seal(self.handles_below(&to, true)).await;
         if replaces_dir {
             // POSIX replaces an empty directory; the VFS would merge into it.
             if !self.children(&to).await?.is_empty() {
@@ -830,16 +891,19 @@ impl UniFuseFilesystem for VfsFuse {
             .rename(&from, &to)
             .await
             .map_err(|err| translate(err, &from))?;
-        // Whatever `to` held is replaced: its open handles may not bring it back.
-        for handle in self.handles_below(&to, true) {
-            handle.orphaned.store(true, Ordering::SeqCst);
-        }
+        replaced.commit();
         for handle in self.handles_below(&from, true) {
             let rest = handle.path().strip_prefix(&from);
             if let Some(Ok(moved)) = rest.map(|rest| to.join(rest.as_str())) {
-                let former = lock(&handle.path).clone();
+                let current = lock(&handle.path).clone();
+                let mut names = lock(&handle.former);
+                // A name the file is at again is not a former one.
+                names.retain(|name| *name != moved);
+                if current != moved {
+                    names.push(current);
+                }
+                drop(names);
                 *lock(&handle.path) = moved;
-                lock(&handle.former).push(former);
             }
         }
         Ok(())
