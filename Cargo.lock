@@ -4172,6 +4172,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "x-disk-api",
  "x-disk-cache",
  "x-disk-core",

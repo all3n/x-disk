@@ -42,6 +42,8 @@ use x_disk_spec::{
     SecretListResponse, SecretString, SecretSummary,
 };
 
+mod proto_mount;
+
 #[derive(Parser)]
 #[command(
     name = "x-disk",
@@ -90,7 +92,8 @@ enum Commands {
         #[command(subcommand)]
         action: DriverAction,
     },
-    /// Mount the drives at a local directory (FUSE: macFUSE, FUSE 3 or WinFsp).
+    /// Mount the drives at a local directory: through FUSE (macFUSE, FUSE 3 or WinFsp), or,
+    /// where there is no driver, through a protocol the system can mount by itself.
     Mount(MountArgs),
 }
 
@@ -213,10 +216,29 @@ struct SourceArgs {
     cache_ttl: String,
 }
 
+/// How a mount reaches the drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Via {
+    /// FUSE when the machine can, else a protocol, saying why it changed over.
+    Auto,
+    /// Through the kernel driver (macFUSE, WinFsp, FUSE 3) only.
+    Fuse,
+    /// The WebDAV gateway in this process, mounted by the system's own client. Needs no driver.
+    Webdav,
+    /// The SMB gateway in this process, mounted by the system's own client. Needs no driver.
+    Smb,
+}
+
 #[derive(Args)]
 struct MountArgs {
     /// Existing directory to mount the drives on (e.g. /mnt/x-disk).
     target: PathBuf,
+
+    /// How the drives reach the directory. `fuse` needs the kernel driver; `webdav` and `smb`
+    /// run the gateway in this process and let the system's own client mount it, which needs
+    /// no driver; `auto` uses FUSE when the machine can and a protocol otherwise, saying why.
+    #[arg(long, value_enum, default_value_t = Via::Auto)]
+    via: Via,
 
     #[command(flatten)]
     source: SourceArgs,
@@ -1739,8 +1761,41 @@ fn run_driver_guide(kind: &str) -> Result<(), String> {
 /// Puts the drives `serve` offers behind a directory of this machine, until it is unmounted.
 async fn run_mount(args: MountArgs) -> Result<(), String> {
     fuse::check_mount_point(&args.target)?;
-    // A missing kernel driver is said here, in a few seconds, instead of a hang and a bare errno.
-    let environment = fuse::check_environment(args.allow_other).await;
+    // `auto` looks at the host first: it mounts through FUSE where the host can, and through a
+    // protocol where it cannot, saying what is missing.
+    let (via, looked) = match args.via {
+        Via::Auto => {
+            let environment = fuse::check_environment(args.allow_other).await;
+            let via = if environment.ready {
+                Via::Fuse
+            } else if let Some(via) = proto_mount::fallback() {
+                info!(
+                    missing = %environment.describe(),
+                    via = %via,
+                    "this machine cannot mount through FUSE; mounting through a protocol instead"
+                );
+                via
+            } else {
+                // Nowhere else to go: the FUSE route says what is missing.
+                Via::Fuse
+            };
+            (via, Some(environment))
+        }
+        via => (via, None),
+    };
+    if via == Via::Fuse {
+        return run_mount_fuse(args, looked).await;
+    }
+    proto_mount::mount(&args, via).await
+}
+
+/// Mounts the drives at `args.target` through FUSE. The host was looked at already when
+/// `looked` holds what was found.
+async fn run_mount_fuse(args: MountArgs, looked: Option<fuse::Environment>) -> Result<(), String> {
+    let environment = match looked {
+        Some(environment) => environment,
+        None => fuse::check_environment(args.allow_other).await,
+    };
     if !environment.ready {
         return Err(environment.describe());
     }
@@ -2225,6 +2280,11 @@ mod tests {
 
         let args = mount_with(&["--read-only", "--allow-other", "--cache-size", "2GiB"]);
         assert!(args.read_only && args.allow_other);
+        // How the drives reach the directory is said in one word, and FUSE is asked for by default.
+        assert_eq!(mount_with(&[]).via, Via::Auto);
+        assert_eq!(mount_with(&["--via", "webdav"]).via, Via::Webdav);
+        assert_eq!(mount_with(&["--via", "smb"]).via, Via::Smb);
+        assert_eq!(mount_with(&["--via", "fuse"]).via, Via::Fuse);
         let config = cache_config(&args.source, Path::new("/tmp/x-disk-cache")).unwrap();
         assert_eq!(config.capacity_bytes, 2 * 1024 * 1024 * 1024);
     }
@@ -2236,6 +2296,7 @@ mod tests {
         let missing = MountArgs {
             target: dir.path().join("missing"),
             source: source_with(&words),
+            via: Via::Auto,
             read_only: false,
             allow_other: false,
         };
@@ -2253,6 +2314,7 @@ mod tests {
         let misplaced = MountArgs {
             target: file.clone(),
             source: source_with(&words),
+            via: Via::Auto,
             read_only: false,
             allow_other: false,
         };
@@ -2265,6 +2327,7 @@ mod tests {
         let err = run_mount(MountArgs {
             target: dir.path().to_path_buf(),
             source: source_with(&words),
+            via: Via::Auto,
             read_only: false,
             allow_other: false,
         })

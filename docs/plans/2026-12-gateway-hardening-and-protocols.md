@@ -1,6 +1,6 @@
 # 里程碑 7–16：网关加固与多协议支持
 
-> 状态：进行中，已完成 M7、M8、M10、M9、M11。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
+> 状态：进行中，已完成 M7、M8、M10、M9、M11、M13。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
 > 文中的行号以该提交为准；实现时以函数名为准。
 
 ## 1. 背景
@@ -252,7 +252,41 @@ FUSE 迁移到该组件，M7 的修复与测试一并迁移。WebDAV 的 `PUT` �
 
 契约与文档：`vfs-semantics.md` 新增第 13 节“SMB 网关语义”；README 补启用方式；AGENTS.md 的仓库状态段更新。
 
-### M13 免内核驱动的协议挂载
+### M13 免内核驱动的协议挂载（已完成）
+
+**动机。** `x-disk mount` 此前离不开 macFUSE、WinFsp 或 FUSE 3，而本机的 macFUSE 加载不了。AGENTS.md 第 4 节要求缺少内核驱动时协议网关照常运行，这一步把“照常运行”延伸到“照常挂载”。
+
+做法（`crates/x-disk-cli/src/proto_mount.rs`，`main.rs` 的 `run_mount`）：
+
+- `x-disk mount <目录> --via auto|fuse|webdav|smb`。`fuse` 只走 FUSE，环境不满足时照旧说明缺什么并以失败退出；`webdav`、`smb` 不看 FUSE 环境；`auto`（默认）先做 FUSE 环境检测，满足就走 FUSE，不满足时改走协议并在日志里写明缺的是什么、改走了哪条路线。
+- 协议网关在 `x-disk mount` 进程内启动，只监听回环地址，与 `x-disk serve` 的局域网共享（第 13 节）无关。SMB 直接复用 M11 的网关与 M9 的暂存表；WebDAV 复用 M10 的路由，只是挂在进程内一个随机的路径前缀下。
+- 由系统自带的客户端挂上：`mount_smbfs -N [-o ro] //x-disk:<口令>@localhost:端口/x-disk <目录>`、`mount_webdav [-o rdonly] http://localhost:端口/dav-<口令> <目录>`。
+- 结束：Ctrl-C 或 SIGTERM 时先卸载再停网关（网关先于挂载消失会让挂载卡死）。卸载报“忙”时重试，仍不行则 `umount -f`；实在卸不掉时网关继续运行并说明原因，等挂载被卸掉再退出。目录被别的途径卸载时，进程每 0.5 秒看一次挂载点的设备号，察觉后自行退出。
+
+与原方案的出入：
+
+- **凭据（决策 D3）。** 不用 API 令牌，也不用云盘凭据：每次运行随机生成一个口令，进程退出即作废，日志里不出现。SMB 网关以它为账号 `x-disk` 的密码，`mount_smbfs` 从地址里取。macOS 的 `mount_webdav` 不接受地址里的用户名与密码（带上即以退出码 22 拒绝），只从钥匙串或交互提问取凭据，所以 WebDAV 路线把口令用作路径前缀：这个进程里没有任何别的入口。代价是挂载期间本机任何进程都能访问网关；契约与 README 写明了这一点，介意的人用 `--via smb`。
+- `auto` 改走协议时只有 macOS 会回退（用 SMB：系统客户端能带上凭据，网关也支持字节范围锁）。Linux 与 Windows 的协议挂载这次没有做，这两个平台上 `auto` 等于 `fuse`，`--via webdav`、`--via smb` 直接说明“尚不支持”并退出。
+- `--allow-other` 只对 `fuse` 有意义，与其他路线一起给出时被拒绝：协议挂载只对挂载者可见。
+- `nfs` 路线随 M12 的 NFS 网关一起交付，这次没有。
+
+写的过程中被测试抓到并修掉的问题：
+
+- WebDAV 的路由挂在 `/` 下而客户端访问的是随机前缀，得到 404，`mount_webdav` 以退出码 19 拒绝。改为把路由嵌到前缀之下。
+- `mount_webdav` 的选项必须写在地址前面，`-o rdonly` 放在后面是用法错误。
+- 冒烟脚本本身的两处：已退出但尚未被父进程回收的子进程仍能通过 `kill -0`，改看进程状态；`--allow-other` 的检查用了一个不存在的挂载点，先撞上了挂载点检查。
+
+验收：
+
+- `scripts/proto-mount-smoke.sh`：每轮自己起一个 `x-disk mount`，走临时目录、不带数据库，用 macOS 自带的 `mount_smbfs` 与 `mount_webdav` 挂上，62 项检查全过。`webdav`、`smb`、`auto` 三条路线各一轮读写（小文件读、中文目录读、写入、复制、改名、中文名、删除、网盘上没有多出任何文件），卸载后进程自行退出且退出码为 0，停止信号后卸载并退出，`--read-only` 下写入被系统拒绝，`--allow-other` 与 `--via smb` 一起给出时被拒绝，结束时没有残留的挂载。
+- CLI 的 27 个测试里有 `--via` 的解析与默认值、口令不出现在拒绝理由里、`auto` 只在能挂协议的平台上回退、`--allow-other` 的拒绝。
+- 全工作区 251 个测试通过；clippy、`deps-check` 通过；`spec export` 的 OpenAPI 与 JSON Schema 没有变化（这一步不改管理面）。
+- 两条路线在挂载表里留下什么，冒烟脚本里各有一项检查（另有进程外读者的手工实测）：WebDAV 不带任何凭据、照挂载表里的地址就能读到网盘（macOS 登记这个地址时少了末尾两个字符，补全最多 256 次尝试，已穷举验证）；SMB 的挂载表里是 `//x-disk@localhost:端口/x-disk`，没有密码。两条路线的日志里都不出现口令。
+- 没有做的：Windows（`net use`）与 Linux 的挂载命令没有验证，也没有实现。
+
+契约与文档：`vfs-semantics.md` 新增第 14 节“协议挂载语义”；README 的功能列表与快速开始补了 `--via`；AGENTS.md 的仓库状态段更新。
+
+以下为原始方案，保留备查。
 
 **动机。** `x-disk mount` 现在离不开 macFUSE、WinFsp 或 FUSE 3。实测证明在 macOS 上三条协议路线都能免 sudo 挂载，本机的 macFUSE 又加载不了。AGENTS.md 第 4 节要求缺少内核驱动时协议网关照常运行，这一步把“照常运行”延伸到“照常挂载”。
 
@@ -272,8 +306,6 @@ FUSE 迁移到该组件，M7 的修复与测试一并迁移。WebDAV 的 `PUT` �
 - Windows（`net use`）与 Linux（需要 root 或 gvfs）的挂载命令。
 
 契约：`vfs-semantics.md` 新增第 14 节“协议挂载语义”。
-
-验收：macOS 上三条路线各一条挂载冒烟脚本，覆盖读、写、改名、删除与中文文件名；后端没有留下 `._*` 或 `.DS_Store`。
 
 ### M16 凭据生命周期自动化
 
@@ -354,7 +386,7 @@ FUSE 迁移到该组件，M7 的修复与测试一并迁移。WebDAV 的 `PUT` �
 | :--- | :--- | :--- |
 | D1 | SMB 需要 Rust 1.95：整体提高 MSRV，还是让该 crate 不进默认构建？ | 整体提高。M11 的第一个提交同时改工作区 `rust-version`、CI 的工具链版本和文档；M7–M10 仍可在 1.87 上完成。代价是开发机要有 1.95：仓库带上 `rust-toolchain.toml`（1.95.0），rustup 在仓库目录内自动选用并按需安装，机器的默认工具链不用动。 |
 | D2 | 是否把 NFS 纳入仓库拓扑？ | 纳入，排在 SMB 之后。它在 macOS 上没有锁，价值主要在其他客户端；如果周期紧可以整体后移。 |
-| D3 | 协议挂载如何选路线、如何传递凭据？ | 默认 `--via auto`。macOS 上优先 SMB 或 WebDAV，凭据先比较三种做法再定。 |
+| D3 | 协议挂载如何选路线、如何传递凭据？ | 默认 `--via auto`。macOS 上优先 SMB 或 WebDAV，凭据先比较三种做法再定。已定（M13）：macOS 回退到 SMB；凭据是每次运行随机生成的口令，不用 API 令牌。 |
 | D4 | 暂存但未上传的内容是否对其他网关可见？ | 可见（M9 的覆盖层）。否则经 SMB 写了一半的文件在 Web 控制台里看不到。 |
 | D5 | 前端的 `xlsx` 怎么处理？ | npm 上没有修复版本。改用 SheetJS 官方发布的 0.20 及以上的构建，或者去掉这个依赖。 |
 | D6 | 驱动凭据失效时，控制面与 `/dav` 返回什么状态码？ | 502 加独立错误码，与现在换取 OAuth 令牌失败时的用法一致；401 只表示网关自身的鉴权。备选是 424。 |

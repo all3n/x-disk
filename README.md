@@ -15,7 +15,7 @@
 - `crates/x-disk-proto-webdav`：纯 Rust 异步 WebDAV 网关（支持 UTF-8 路径编解码、`OPTIONS`、`PROPFIND`、`GET`/`HEAD` Range 与 `302` 直链、`PUT`、`MKCOL`、`DELETE`、`COPY`、`MOVE`）
 - `crates/x-disk-api`：Axum + Utoipa 控制面 API（含 `/api/v1/secrets` 加密凭据管理、`/api/v1/mounts` 动态持久化挂载、SSE 实时指标流与可选 Bearer 鉴权）
 - `crates/x-disk-cache`：分块预读缓存——插在 VFS 与云盘驱动之间的 `StorageDriver` 装饰器，磁盘 LRU 块存储（`redb` 索引 + CRC 校验）加顺序读预读，`serve --cache-dir <DIR>` 开启
-- `crates/x-disk-proto-fuse`：跨平台 FUSE 网关（`unifuse`：Linux / macOS 走 rfuse3，Windows 走 WinFsp），`x-disk mount <DIR>` 把网盘挂到本地目录；写入先落本地暂存再整体上传，Finder 的 `.DS_Store` / `._*` 不出本机
+- `crates/x-disk-proto-fuse`：跨平台 FUSE 网关（`unifuse`：Linux / macOS 走 rfuse3，Windows 走 WinFsp），`x-disk mount <DIR>` 把网盘挂到本地目录；写入先落本地暂存再整体上传，Finder 的 `.DS_Store` / `._*` 不出本机；没有内核驱动时可用 `--via webdav` / `--via smb` 改由系统自带的客户端挂载（macOS 上默认的 `--via auto` 会自动回退）
 - `crates/x-disk-proto-smb`：SMB 2/3 网关（`smb-server`），`x-disk serve --smb-bind [ADDR]` 把同一命名空间共享给系统自带的文件共享客户端（macOS 的 Finder 与 `mount_smbfs`、Windows 的资源管理器、Linux 的 `mount.cifs`）；默认关闭，不需要内核驱动
 - `crates/x-disk-cli`：`x-disk` 服务端守护进程与 HTTP 客户端 CLI（`serve` / `health` / `secret` / `mounts` / `spec export` / `driver list`）
 
@@ -45,6 +45,12 @@ cargo run -p x-disk-cli -- serve --no-db --cache-dir ./x-disk-cache --cache-size
 # 把同一批网盘挂到本地目录（macOS 需 macFUSE，Linux 需 FUSE 3，Windows 需 WinFsp；缺什么会直接说明）
 # 读取走代理流与分块预读缓存；写入先落到本地暂存，flush 时整体上传；--read-only 为只读挂载
 cargo run -p x-disk-cli -- mount /mnt/x-disk --no-db --cache-dir ./x-disk-cache
+
+# 没有内核驱动的机器（或驱动加载不了）：--via auto 是默认值，FUSE 环境不满足时改走协议挂载，并在日志里说明缺什么
+# 目前只有 macOS 会回退（走 SMB）；--via webdav / --via smb 可以直接指定路线。协议网关在 x-disk mount 进程里只监听
+# 回环地址，由系统自带的客户端挂上，不需要 sudo。凭据是每次运行随机生成的口令，进程退出即作废；WebDAV 路线下
+# 本机任何进程都能凭挂载表里的地址访问网盘，介意就用 --via smb。卸载目录或 Ctrl-C 都会让 x-disk mount 退出
+cargo run -p x-disk-cli -- mount /mnt/x-disk --no-db --via smb
 
 # 同时以 SMB 共享出去，不需要内核驱动：给出地址即开启（HOST:PORT，或只写端口即监听 127.0.0.1）
 # 账号用户名取 --smb-user（默认 x-disk），密码取环境变量 X_DISK_SMB_PASSWORD，未设置时沿用 API 令牌
