@@ -2,6 +2,7 @@ import type {
   ApiError,
   AuthStatusResponse,
   CreateMountPayload,
+  CredentialEvent,
   DriverSchemasResponse,
   EntryMeta,
   ExchangeCredentialCodeResponse,
@@ -475,7 +476,8 @@ export async function davReadText(vfsPath: string): Promise<string> {
 
 export function subscribeMetrics(
   onMessage: (snap: MetricsSnapshot) => void,
-  onError?: () => void
+  onError?: () => void,
+  onCredential?: (event: CredentialEvent) => void
 ): () => void {
   const es = new EventSource("/api/v1/metrics/stream");
   const listener = (ev: MessageEvent<string>) => {
@@ -486,12 +488,23 @@ export function subscribeMetrics(
       // Ignore malformed frames.
     }
   };
+  // The same stream tells of a mount's credentials: every mount when it opens, then each
+  // time its drive's word about them changes.
+  const credentialListener = (ev: MessageEvent<string>) => {
+    try {
+      onCredential?.(JSON.parse(ev.data) as CredentialEvent);
+    } catch {
+      // Ignore malformed frames.
+    }
+  };
   es.addEventListener("metrics", listener as EventListener);
+  es.addEventListener("credential", credentialListener as EventListener);
   es.onerror = () => {
     onError?.();
   };
   return () => {
     es.removeEventListener("metrics", listener as EventListener);
+    es.removeEventListener("credential", credentialListener as EventListener);
     es.close();
   };
 }

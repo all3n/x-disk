@@ -14,8 +14,8 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use x_disk_core::{ByteStream, StorageDriver, VfsPath};
 use x_disk_spec::{
-    DriverCapabilities, DriverKind, EntryKind, EntryMeta, ProxyProfile, QuarkDriverConfig,
-    ReadRange, SecretString, VfsError, VfsResult,
+    CredentialState, CredentialStatus, DriverCapabilities, DriverKind, EntryKind, EntryMeta,
+    ProxyProfile, QuarkDriverConfig, ReadRange, SecretString, VfsError, VfsResult,
 };
 
 #[cfg(test)]
@@ -1191,6 +1191,26 @@ impl StorageDriver for QuarkDriver {
         Ok(())
     }
 
+    fn credentials(&self) -> Option<CredentialStatus> {
+        let cookie = &self.cookie_state;
+        if !cookie.checked.load(Ordering::SeqCst) {
+            return Some(CredentialStatus::UNKNOWN);
+        }
+        // A Cookie has no time it runs out at: it is taken until the drive says otherwise.
+        Some(match cookie.alive() {
+            true => CredentialStatus {
+                state: CredentialState::Valid,
+                reason: None,
+                expires_at_ms: None,
+            },
+            false => CredentialStatus {
+                state: CredentialState::Expired,
+                reason: Some("the drive refused the Cookie".to_string()),
+                expires_at_ms: None,
+            },
+        })
+    }
+
     fn start(&self) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -1392,6 +1412,7 @@ mod tests {
         // Built is not started: nothing is asked.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(probes.load(Ordering::SeqCst), 0);
+        assert_eq!(driver.credentials(), Some(CredentialStatus::UNKNOWN));
 
         // Started: at once, so that a Cookie that died meanwhile is known of, then every
         // interval.
@@ -1401,6 +1422,14 @@ mod tests {
             "asked at once and every interval"
         );
         assert!(driver.is_cookie_alive());
+        assert_eq!(
+            driver.credentials(),
+            Some(CredentialStatus {
+                state: CredentialState::Valid,
+                reason: None,
+                expires_at_ms: None,
+            })
+        );
 
         // Started again: one task still, not two.
         driver.start();
@@ -1428,6 +1457,14 @@ mod tests {
         driver.start();
         assert!(probes_reach(&probes, 1).await);
         assert!(!driver.is_cookie_alive());
+        assert_eq!(
+            driver.credentials(),
+            Some(CredentialStatus {
+                state: CredentialState::Expired,
+                reason: Some("the drive refused the Cookie".to_string()),
+                expires_at_ms: None,
+            })
+        );
     }
 
     #[derive(Clone)]

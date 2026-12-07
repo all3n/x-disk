@@ -31,16 +31,17 @@ use x_disk_core::{
 };
 use x_disk_spec::{
     parse_google_oauth_json, ApiError, AuthLoginRequest, AuthStatusResponse, BaiduDriverConfig,
-    BlockCacheStats, BuildInfo, CreateMountRequest, DatabaseKind, DriverCapabilities, DriverConfig,
-    DriverCredentialImport, DriverKind, DriverOAuthFlow, DriverSchemaDescriptor,
-    DriverSchemasResponse, DriverSetupGuide, EntryKind, EntryMeta, ExchangeBaiduOAuthCodeRequest,
-    ExchangeBaiduOAuthCodeResponse, ExchangeGoogleOAuthCodeRequest,
-    ExchangeGoogleOAuthCodeResponse, GDriveDriverConfig, HealthResponse, HostInfo,
-    ListEntriesQuery, ListEntriesResponse, LocalDriverConfig, MemoryDriverConfig, MetricsSnapshot,
-    MountConfigSnapshot, MountInfo, ParseCredentialFileRequest, ParseCredentialFileResponse,
-    ProcessInfo, ProxyListResponse, ProxyProfile, ProxyProtocol, ProxySummary, PutProxyRequest,
-    PutSecretRequest, QuarkDriverConfig, ResourceUsage, S3DriverConfig, SecretListResponse,
-    SecretString, SecretSummary, ServerStatus, UnmountQuery, VfsError, VfsResult,
+    BlockCacheStats, BuildInfo, CreateMountRequest, CredentialEvent, CredentialStatus,
+    DatabaseKind, DriverCapabilities, DriverConfig, DriverCredentialImport, DriverKind,
+    DriverOAuthFlow, DriverSchemaDescriptor, DriverSchemasResponse, DriverSetupGuide, EntryKind,
+    EntryMeta, ExchangeBaiduOAuthCodeRequest, ExchangeBaiduOAuthCodeResponse,
+    ExchangeGoogleOAuthCodeRequest, ExchangeGoogleOAuthCodeResponse, GDriveDriverConfig,
+    HealthResponse, HostInfo, ListEntriesQuery, ListEntriesResponse, LocalDriverConfig,
+    MemoryDriverConfig, MetricsSnapshot, MountConfigSnapshot, MountInfo,
+    ParseCredentialFileRequest, ParseCredentialFileResponse, ProcessInfo, ProxyListResponse,
+    ProxyProfile, ProxyProtocol, ProxySummary, PutProxyRequest, PutSecretRequest,
+    QuarkDriverConfig, ResourceUsage, S3DriverConfig, SecretListResponse, SecretString,
+    SecretSummary, ServerStatus, UnmountQuery, VfsError, VfsResult,
 };
 
 /// Shared runtime state injected into control-plane handlers.
@@ -124,6 +125,7 @@ impl ApiState {
         CreateMountRequest,
         MountConfigSnapshot,
         MountInfo,
+        CredentialEvent,
         SecretSummary,
         PutSecretRequest,
         SecretListResponse,
@@ -850,14 +852,8 @@ async fn create_mount(
         state.secret_store.as_ref(),
     );
 
-    let info = MountInfo {
-        mount_path: mount_path.as_str().to_string(),
-        driver_kind: driver.driver_kind(),
-        driver_id: driver.driver_id().to_string(),
-        proxy_id: proxy_id.clone(),
-        capabilities: driver.capabilities(),
-    };
-
+    let driver_id = driver.driver_id().to_string();
+    let driver_kind = driver.driver_kind();
     if let Err(err) = state
         .vfs
         .mount_with_proxy(mount_path.clone(), driver, proxy_id.clone())
@@ -878,8 +874,8 @@ async fn create_mount(
         if let Err(err) = store
             .save_mount(
                 mount_path.as_str(),
-                &info.driver_id,
-                info.driver_kind,
+                &driver_id,
+                driver_kind,
                 &raw_json,
                 proxy_id.as_deref(),
             )
@@ -890,6 +886,9 @@ async fn create_mount(
         }
     }
 
+    let Some(info) = mounted(&state.vfs, &mount_path) else {
+        return api_error_response(&VfsError::NotFound(mount_path.to_string()));
+    };
     (StatusCode::CREATED, Json(info)).into_response()
 }
 
@@ -986,14 +985,8 @@ async fn update_mount(
         state.secret_store.as_ref(),
     );
 
-    let info = MountInfo {
-        mount_path: mount_path.as_str().to_string(),
-        driver_kind: driver.driver_kind(),
-        driver_id: driver.driver_id().to_string(),
-        proxy_id: proxy_id.clone(),
-        capabilities: driver.capabilities(),
-    };
-
+    let driver_id = driver.driver_id().to_string();
+    let driver_kind = driver.driver_kind();
     if let Some(store) = &state.secret_store {
         let raw_json = match serde_json::to_vec(&merged_config.to_unredacted_json()) {
             Ok(bytes) => bytes,
@@ -1006,8 +999,8 @@ async fn update_mount(
         if let Err(err) = store
             .save_mount(
                 mount_path.as_str(),
-                &info.driver_id,
-                info.driver_kind,
+                &driver_id,
+                driver_kind,
                 &raw_json,
                 proxy_id.as_deref(),
             )
@@ -1017,11 +1010,24 @@ async fn update_mount(
         }
     }
 
-    if let Err(err) = state.vfs.remount_with_proxy(mount_path, driver, proxy_id) {
+    if let Err(err) = state
+        .vfs
+        .remount_with_proxy(mount_path.clone(), driver, proxy_id)
+    {
         return api_error_response(&err);
     }
 
+    let Some(info) = mounted(&state.vfs, &mount_path) else {
+        return api_error_response(&VfsError::NotFound(mount_path.to_string()));
+    };
     (StatusCode::OK, Json(info)).into_response()
+}
+
+/// What the VFS holds of the mount at `mount_path`.
+fn mounted(vfs: &VfsService, mount_path: &VfsPath) -> Option<MountInfo> {
+    vfs.mounts()
+        .into_iter()
+        .find(|info| info.mount_path == mount_path.as_str())
 }
 
 #[utoipa::path(
@@ -1403,7 +1409,7 @@ async fn get_openapi_json(
     get,
     path = "/api/v1/metrics/stream",
     responses(
-        (status = 200, description = "Server-Sent Events stream of MetricsSnapshot JSON events", content_type = "text/event-stream", body = MetricsSnapshot),
+        (status = 200, description = "Server-Sent Events stream. A `metrics` event carries a MetricsSnapshot every five seconds. A `credential` event's data is a CredentialEvent, for a mount whose credentials changed state: every mount is told once when the stream opens, then whenever it changes, and with no credentials when it is gone (`vfs-semantics.md`, section 15).", content_type = "text/event-stream", body = MetricsSnapshot),
         (status = 401, description = "Missing or invalid credentials", body = ApiError),
     )
 )]
@@ -1411,20 +1417,78 @@ async fn stream_metrics(
     _auth: RequireAuth,
     State(state): State<ApiState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let initial = snapshot_for(&state.vfs, &state.system);
-    let interval_stream = stream::unfold(state, |state| async move {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let snap = snapshot_for(&state.vfs, &state.system);
-        Some((snap, state))
-    });
+    // Every mount's credentials are told at once, then whenever they change, each time before
+    // the snapshot that saw them.
+    let opening = credentials_of(&state.vfs)
+        .into_iter()
+        .filter_map(credential_event)
+        .chain(std::iter::once(metrics_event(&state)));
+    let told = credentials_of(&state.vfs);
+    let ongoing = stream::unfold((state, told), |(state, mut told)| async move {
+        tokio::time::sleep(METRICS_EVERY).await;
+        let now = credentials_of(&state.vfs);
+        let mut events: Vec<Event> = until_told(&told, &now)
+            .into_iter()
+            .filter_map(credential_event)
+            .collect();
+        told = now;
+        events.push(metrics_event(&state));
+        Some((events, (state, told)))
+    })
+    .flat_map(stream::iter);
 
-    let full_stream = stream::once(async move { initial }).chain(interval_stream);
-    let event_stream = full_stream.map(|snap| {
-        let payload = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
-        Ok(Event::default().event("metrics").data(payload))
-    });
+    Sse::new(stream::iter(opening).chain(ongoing).map(Ok)).keep_alive(KeepAlive::default())
+}
 
-    Sse::new(event_stream).keep_alive(KeepAlive::default())
+/// How often the metrics stream takes a snapshot, and looks at the credentials.
+const METRICS_EVERY: Duration = Duration::from_secs(5);
+
+/// What a mount's drive said of its credentials; `None` for a mount whose drive is given none,
+/// and for one that is gone.
+type Credentials = Vec<(String, Option<CredentialStatus>)>;
+
+/// What each mount's drive said of its credentials, in mount order.
+fn credentials_of(vfs: &VfsService) -> Credentials {
+    vfs.mounts()
+        .into_iter()
+        .map(|info| (info.mount_path, info.credential))
+        .collect()
+}
+
+/// What has to be told for `told` to be true of `now`: every mount whose credentials are not
+/// as they were told, new ones included, and every mount that is gone, told without any.
+fn until_told(told: &Credentials, now: &Credentials) -> Credentials {
+    let mut to_tell = Vec::new();
+    for (path, credential) in now {
+        if told
+            .iter()
+            .any(|(told_path, told)| told_path == path && told == credential)
+        {
+            continue;
+        }
+        to_tell.push((path.clone(), credential.clone()));
+    }
+    for (path, _) in told {
+        if !now.iter().any(|(now_path, _)| now_path == path) {
+            to_tell.push((path.clone(), None));
+        }
+    }
+    to_tell
+}
+
+fn credential_event((mount_path, credential): (String, Option<CredentialStatus>)) -> Option<Event> {
+    let payload = serde_json::to_string(&CredentialEvent {
+        mount_path,
+        credential,
+    })
+    .ok()?;
+    Some(Event::default().event("credential").data(payload))
+}
+
+fn metrics_event(state: &ApiState) -> Event {
+    let payload = serde_json::to_string(&snapshot_for(&state.vfs, &state.system))
+        .unwrap_or_else(|_| "{}".to_string());
+    Event::default().event("metrics").data(payload)
 }
 
 /// Resolves any `secret://<key>` references inside `config` via `store`.
@@ -1670,7 +1734,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
     use x_disk_core::{derive_master_key, SqlSecretStore, StorageDriver};
-    use x_disk_spec::{builtin_driver_schema_descriptors, ReadRange};
+    use x_disk_spec::{builtin_driver_schema_descriptors, CredentialState, ReadRange};
 
     use super::*;
 
@@ -3108,6 +3172,221 @@ mod tests {
             error.message,
             "drive credentials expired: baidu errno 110 on list"
         );
+    }
+
+    /// A drive whose word about its credentials can be changed while it is mounted.
+    struct Saying(Mutex<Option<CredentialStatus>>);
+
+    #[async_trait]
+    impl StorageDriver for Saying {
+        fn driver_id(&self) -> &str {
+            "saying"
+        }
+
+        fn driver_kind(&self) -> DriverKind {
+            DriverKind::Baidu
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+
+        async fn stat(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
+            Err(VfsError::NotFound(path.to_string()))
+        }
+
+        async fn list(&self, _path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
+            Ok(vec![])
+        }
+
+        async fn read_range(&self, path: &VfsPath, _range: ReadRange) -> VfsResult<Bytes> {
+            Err(VfsError::NotFound(path.to_string()))
+        }
+
+        async fn write(&self, path: &VfsPath, _data: Bytes) -> VfsResult<EntryMeta> {
+            Err(VfsError::PermissionDenied(path.to_string()))
+        }
+
+        async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
+            Err(VfsError::PermissionDenied(path.to_string()))
+        }
+
+        async fn delete(&self, path: &VfsPath) -> VfsResult<()> {
+            Err(VfsError::PermissionDenied(path.to_string()))
+        }
+
+        fn credentials(&self) -> Option<CredentialStatus> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// The event stream's events as `(event, data)`, with what is not an event left out.
+    fn events(body: Body) -> std::pin::Pin<Box<dyn Stream<Item = (String, String)> + Send>> {
+        fn told(frame: &str) -> Option<(String, String)> {
+            let event = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("event: "))?
+                .to_owned();
+            let data = frame
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some((event, data))
+        }
+        let (held, ready) = (String::new(), std::collections::VecDeque::new());
+        Box::pin(stream::unfold(
+            (body.into_data_stream(), held, ready),
+            |(mut body, mut held, mut ready)| async move {
+                loop {
+                    // What is held is read to its end before more is asked for: reading ahead
+                    // would take the next snapshot before the test has changed anything.
+                    while let Some(at) = held.find("\n\n") {
+                        let frame = held[..at].to_owned();
+                        held = held[at + 2..].to_owned();
+                        ready.extend(told(&frame));
+                    }
+                    if let Some(next) = ready.pop_front() {
+                        return Some((next, (body, held, ready)));
+                    }
+                    match body.next().await {
+                        Some(Ok(chunk)) => held.push_str(&String::from_utf8_lossy(&chunk)),
+                        _ => return None,
+                    }
+                }
+            },
+        ))
+    }
+
+    /// A server with a mount whose drive said its credentials were refused, and one that is
+    /// given none.
+    async fn server_with_a_refused_drive(token: &str) -> (Router, Arc<VfsService>, Arc<Saying>) {
+        let vfs = Arc::new(VfsService::new());
+        let drive = Arc::new(Saying(Mutex::new(Some(CredentialStatus {
+            state: CredentialState::Expired,
+            reason: Some("refresh token has been used".to_string()),
+            expires_at_ms: None,
+        }))));
+        vfs.mount(
+            VfsPath::parse("/baidu").unwrap(),
+            Arc::clone(&drive) as Arc<dyn StorageDriver>,
+        )
+        .unwrap();
+        vfs.mount(
+            VfsPath::parse("/local").unwrap(),
+            Arc::new(StubEmptyDriver("local".to_string())),
+        )
+        .unwrap();
+        let app = api_router(ApiState {
+            system: Arc::clone(&SYSTEM),
+            vfs: Arc::clone(&vfs),
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: None,
+            secret_store: None,
+            api_token: Some(SecretString::new(token)),
+        });
+        (app, vfs, drive)
+    }
+
+    #[tokio::test]
+    async fn the_mount_listing_tells_what_each_drive_said_of_its_credentials() {
+        let token = "api-token";
+        let (app, _, _) = server_with_a_refused_drive(token).await;
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/mounts")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let shown: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            shown[0]["credential"],
+            serde_json::json!({
+                "state": "expired",
+                "reason": "refresh token has been used"
+            })
+        );
+        // A drive that is given no credentials has nothing to say.
+        assert!(shown[1].get("credential").is_none());
+        assert_eq!(shown[1]["mount_path"], "/local");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_stream_tells_of_each_mount_s_credentials_as_they_come_and_change() {
+        let token = "api-token";
+        let (app, vfs, drive) = server_with_a_refused_drive(token).await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/metrics/stream")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut events = events(response.into_body());
+
+        // Opening: every mount is told once, a drive given no credentials included, then the
+        // metrics.
+        assert_eq!(
+            events.next().await,
+            Some((
+                "credential".to_owned(),
+                r#"{"mount_path":"/baidu","credential":{"state":"expired","reason":"refresh token has been used"}}"#
+                    .to_owned()
+            ))
+        );
+        assert_eq!(
+            events.next().await,
+            Some((
+                "credential".to_owned(),
+                r#"{"mount_path":"/local"}"#.to_owned()
+            ))
+        );
+        let (event, _) = events.next().await.unwrap();
+        assert_eq!(event, "metrics");
+
+        // Nothing changed: only the metrics.
+        let (event, _) = events.next().await.unwrap();
+        assert_eq!(event, "metrics");
+
+        // The drive's word changed: it is told before the snapshot that saw it.
+        *drive.0.lock().unwrap() = Some(CredentialStatus {
+            state: CredentialState::Valid,
+            reason: None,
+            expires_at_ms: Some(1_800_000_000_000),
+        });
+        assert_eq!(
+            events.next().await,
+            Some((
+                "credential".to_owned(),
+                r#"{"mount_path":"/baidu","credential":{"state":"valid","expires_at_ms":1800000000000}}"#
+                    .to_owned()
+            ))
+        );
+        let (event, _) = events.next().await.unwrap();
+        assert_eq!(event, "metrics");
+
+        // A mount that is gone is told without any credentials.
+        vfs.unmount(&VfsPath::parse("/baidu").unwrap()).unwrap();
+        assert_eq!(
+            events.next().await,
+            Some((
+                "credential".to_owned(),
+                r#"{"mount_path":"/baidu"}"#.to_owned()
+            ))
+        );
+        let (event, _) = events.next().await.unwrap();
+        assert_eq!(event, "metrics");
     }
 
     #[tokio::test]

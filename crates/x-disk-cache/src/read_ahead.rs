@@ -22,8 +22,8 @@ use x_disk_core::{
     BlockCacheObserver, ByteStream, CredentialSink, DriverFactory, StorageDriver, VfsPath,
 };
 use x_disk_spec::{
-    BlockCacheStats, DriverCapabilities, DriverConfig, DriverKind, EntryKind, EntryMeta,
-    ProxyProfile, ReadRange, VfsError, VfsResult,
+    BlockCacheStats, CredentialStatus, DriverCapabilities, DriverConfig, DriverKind, EntryKind,
+    EntryMeta, ProxyProfile, ReadRange, VfsError, VfsResult,
 };
 
 use crate::store::{block_key, file_id_of, BlockKey, BlockStore, FileId};
@@ -713,6 +713,10 @@ impl StorageDriver for ReadAheadCache {
 
     fn set_credential_sink(&self, sink: Arc<dyn CredentialSink>) {
         self.inner.set_credential_sink(sink);
+    }
+
+    fn credentials(&self) -> Option<CredentialStatus> {
+        self.inner.credentials()
     }
 }
 

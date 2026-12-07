@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   CloudServerOutlined,
   DashboardOutlined,
@@ -7,6 +7,7 @@ import {
   KeyOutlined,
   LockOutlined,
   PieChartOutlined,
+  WarningOutlined,
 } from "@ant-design/icons";
 import {
   Badge,
@@ -33,6 +34,8 @@ import {
 } from "./api/client";
 import type {
   AuthStatusResponse,
+  CredentialEvent,
+  CredentialState,
   HealthResponse,
   MetricsSnapshot,
   MountInfo,
@@ -75,6 +78,10 @@ export function App() {
   const [telemetryPoints, setTelemetryPoints] = useState<TelemetryPoint[]>([]);
   const [resourcePoints, setResourcePoints] = useState<TelemetryPoint[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
+  // What each mount's drive last said of its credentials, so that a refusal is told once, and
+  // the mounts saved again with new credentials, to tell how the drive took them.
+  const toldCredentials = useRef(new Map<string, CredentialState | undefined>());
+  const waitingForTheDrive = useRef(new Set<string>());
   // The build the gateway runs, for the version at the bottom of the sidebar.
   const [systemStatus, setSystemStatus] = useState<ServerStatus | null>(null);
 
@@ -118,10 +125,45 @@ export function App() {
     void refreshAuth();
   }, [refreshGlobal, refreshAuth]);
 
+  // A mount's drive said something of its credentials: it is shown on the mount, a refusal
+  // the stream has not told before is said out loud, and a mount that was authorized again is
+  // told either way. What the stream tells when it opens is the state of things, not news.
+  const tellCredentials = useCallback((event: CredentialEvent, news: boolean) => {
+    const was = toldCredentials.current.get(event.mount_path);
+    toldCredentials.current.set(event.mount_path, event.credential?.state);
+    setMounts((prev) =>
+      prev.map((mount) =>
+        mount.mount_path === event.mount_path ? { ...mount, credential: event.credential } : mount
+      )
+    );
+    const said = event.credential?.reason ? `（${event.credential.reason}）` : "";
+    if (event.credential?.state === "expired" && was !== "expired") {
+      if (waitingForTheDrive.current.delete(event.mount_path)) {
+        message.error(`${event.mount_path}：网盘仍然拒绝新的凭据${said}`);
+      } else if (news) {
+        message.error(`${event.mount_path} 的凭据已失效${said}，请在「挂载管理」里重新授权`);
+      }
+    } else if (
+      event.credential?.state === "valid" &&
+      waitingForTheDrive.current.delete(event.mount_path)
+    ) {
+      message.success(`${event.mount_path}：网盘接受了新的凭据`);
+    }
+  }, []);
+
+  // The mount was saved again with new credentials: how the drive takes them is told once it
+  // says.
+  const authorizedAgain = useCallback((mountPath: string) => {
+    waitingForTheDrive.current.add(mountPath);
+  }, []);
+
   // Re-subscribed whenever the session changes: an unauthenticated stream is refused with 401.
   useEffect(() => {
+    // The stream tells of every mount before its first snapshot; that is not news.
+    let opened = false;
     const unsubscribe = subscribeMetrics(
       (snap) => {
+        opened = true;
         setSseConnected(true);
         setLatestMetric(snap);
         const label = new Date(snap.timestamp_ms).toLocaleTimeString("zh-CN", {
@@ -145,10 +187,11 @@ export function App() {
       },
       () => {
         setSseConnected(false);
-      }
+      },
+      (event) => tellCredentials(event, opened)
     );
     return unsubscribe;
-  }, [authRevision]);
+  }, [authRevision, tellCredentials]);
 
   const handleLogin = async () => {
     const trimmed = tokenDraft.trim();
@@ -198,6 +241,9 @@ export function App() {
   // The tag when the build is on one, else what the build made of the tag, the commit and the
   // version; until the gateway said which, the version the health check carries.
   const build = systemStatus?.build ?? null;
+  // Mounts whose drive refused its credentials: nothing can be asked of them until they are
+  // authorized again.
+  const refusedMounts = mounts.filter((mount) => mount.credential?.state === "expired");
   const { version, dirty } = splitDirtyVersion(build?.display ?? health?.version ?? "");
   const versionDetails = build
     ? [
@@ -276,6 +322,16 @@ export function App() {
               <Tag color="cyan">DB: {health.database_kind}</Tag>
             )}
             <Tag color="blue">挂载: {mounts.length}</Tag>
+            {refusedMounts.length > 0 && (
+              <Button
+                size="small"
+                danger
+                icon={<WarningOutlined />}
+                onClick={() => setActiveTab("mounts")}
+              >
+                凭据失效: {refusedMounts.length}
+              </Button>
+            )}
           </Space>
 
           <Space>
@@ -356,6 +412,7 @@ export function App() {
               key={`mounts-${authRevision}`}
               mounts={mounts}
               onRefreshMounts={refreshGlobal}
+              onAuthorizedAgain={authorizedAgain}
             />
           )}
           {authChecked && !needsLogin && activeTab === "proxies" && (

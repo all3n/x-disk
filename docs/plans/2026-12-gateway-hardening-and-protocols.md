@@ -1,6 +1,6 @@
 # 里程碑 7–16：网关加固与多协议支持
 
-> 状态：进行中，已完成 M7、M8、M10、M9、M11、M13。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
+> 状态：进行中，已完成 M7、M8、M10、M9、M11、M13，M16 交付到第三部分。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
 > 文中的行号以该提交为准；实现时以函数名为准。
 
 ## 1. 背景
@@ -313,7 +313,7 @@ FUSE 迁移到该组件，M7 的修复与测试一并迁移。WebDAV 的 `PUT` �
 
 1. 错误码区分（决策 D6）——已完成。
 2. 统一令牌管理：单飞续期、被拒后重试、瞬态重试、轮换写回、挂载时开始后台续期——已完成。
-3. 凭据状态与事件：`MountInfo.credential`、指标流的 `credential` 事件、控制台的显示与重新授权入口。
+3. 凭据状态与事件：`MountInfo.credential`、指标流的 `credential` 事件、控制台的显示与重新授权入口——已完成。
 4. 密钥更新自动生效：`PUT /api/v1/secrets/{key}` 之后重建引用它的挂载。
 
 **勘察后定稿的实现设计**（与下文原方案的出入及理由）：
@@ -335,6 +335,13 @@ FUSE 迁移到该组件，M7 的修复与测试一并迁移。WebDAV 的 `PUT` �
 - 被测试拦下的两处设计失误：对已被网关拒绝的 refresh_token 再问一次只会再被拒绝，所以 `authorized` 在提供方拒绝后不再重发；后台续期任务只持有管理器的弱引用，管理器一放下任务就结束，不会让一个已卸载的挂载继续续期。
 - 夸克的心跳从构造时挪到 `start()`，并且第一步就探测一次：原先跳过第一个刻度，默认要等 30 分钟才做第一次探测。
 - 验收对应：令牌被网盘提前作废时一次调用内部续期后成功（百度与 Google 各一个驱动层面的测试）；到期前后台已续期（`a_started_manager_renewal_ahead_of_time_and_stops_with_the_manager`）；轮换后的 refresh_token 写回（`StoredCredentials` 的两个测试）。“进程重启后仍被使用”没有端到端测：写回落盘由测试覆盖，重启后的读取走的是原有的挂载恢复路径。
+
+**已完成：凭据状态与事件。** `StorageDriver::credentials()` 让 VFS 汇总 `MountInfo` 时向每个驱动要一句状态（`valid`、`expiring`、`expired`、`unknown`，带网盘的话与访问令牌的到期时间）；没有凭据的驱动返回空，`MountInfo` 里就没有这个字段。指标流每次轮询时比较每个挂载的状态，变了就发 `credential` 事件；连接建立时先把每个挂载各发一次，卸载了的挂载发一个不带状态的。块缓存装饰器把 `credentials` 转发到内层驱动。
+
+- 控制台：挂载页多一列“凭据”；失效的挂载列在表格上方的告警里，带网盘的原话；操作里多一个“重新授权”，打开的就是现有的挂载编辑表单，表单里说明网盘拒绝了什么。顶栏在有线盘凭据失效时给出入口，凭据突然失效时弹一次提示。重新授权保存后按状态的变化说明结果：网盘接受了新凭据，或者仍然拒绝它。
+- 验证时发现并修掉的控制台缺陷：后端导出的驱动 Schema 把凭据字段写成 `{"allOf": [{"$ref": "#/definitions/SecretString"}]}`，表单只认直接的 `$ref`，所以 S3、Google、百度、夸克的凭据输入框一直是明文文本框，没有“已加密保存，留空保持不变”的提示，编辑已有挂载时还要求重新输入保密字段（否则报“请输入 Secret Key”），“重新授权”走不通。现在按 `allOf` 里的引用识别。
+- 验收对应：令牌的状态跟随续期（`what_is_told_of_the_credentials_follows_the_renewals`）；夸克探测前后与 Cookie 死掉时的状态（两个夸克驱动测试）；VFS 汇总（`the_vfs_tells_of_each_mount_s_credentials_what_its_driver_says`）；指标流（`the_stream_tells_of_each_mount_s_credentials_as_they_come_and_change`）与挂载列表（`the_mount_listing_tells_what_each_drive_said_of_its_credentials`）。控制台的三种结果（突然失效、重新授权被接受、重新授权仍被拒）对着一个替身控制面用浏览器看过，仓库里没有自动化的界面测试。
+- “夸克 Cookie 失效后，控制台在两次心跳之内显示已失效”：心跳间隔默认 1800 秒；任何一次请求被 401 或 403 拒绝时立即显示，不等下一次心跳。
 
 **现状（勘察时的）。** 三个带凭据的驱动各写了一套刷新逻辑：
 

@@ -17,8 +17,8 @@ use tokio::sync::RwLock;
 use tracing::debug;
 use x_disk_core::{ByteStream, CredentialSink, StorageDriver, VfsPath};
 use x_disk_spec::{
-    DriverCapabilities, DriverKind, EntryKind, EntryMeta, GDriveDriverConfig, ProxyProfile,
-    ReadRange, VfsError, VfsResult,
+    CredentialStatus, DriverCapabilities, DriverKind, EntryKind, EntryMeta, GDriveDriverConfig,
+    ProxyProfile, ReadRange, VfsError, VfsResult,
 };
 
 use crate::opendal_adapter::{map_opendal_err, OpenDalDriver};
@@ -1530,6 +1530,10 @@ impl StorageDriver for GDriveDriver {
 
     fn set_credential_sink(&self, sink: Arc<dyn CredentialSink>) {
         self.token_manager.set_sink(sink);
+    }
+
+    fn credentials(&self) -> Option<CredentialStatus> {
+        Some(self.token_manager.credentials())
     }
 
     async fn invalidate_cache(&self) {

@@ -12,8 +12,8 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use x_disk_core::{ByteStream, CredentialSink, StorageDriver, VfsPath};
 use x_disk_spec::{
-    BaiduDriverConfig, DriverCapabilities, DriverKind, EntryKind, EntryMeta, ProxyProfile,
-    ReadRange, VfsError, VfsResult,
+    BaiduDriverConfig, CredentialStatus, DriverCapabilities, DriverKind, EntryKind, EntryMeta,
+    ProxyProfile, ReadRange, VfsError, VfsResult,
 };
 
 #[cfg(test)]
@@ -614,6 +614,10 @@ impl StorageDriver for BaiduDriver {
 
     fn set_credential_sink(&self, sink: Arc<dyn CredentialSink>) {
         self.token_manager.set_sink(sink);
+    }
+
+    fn credentials(&self) -> Option<CredentialStatus> {
+        Some(self.token_manager.credentials())
     }
 
     async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {

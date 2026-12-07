@@ -285,7 +285,7 @@ paths:
       operationId: stream_metrics
       responses:
         '200':
-          description: Server-Sent Events stream of MetricsSnapshot JSON events
+          description: 'Server-Sent Events stream. A `metrics` event carries a MetricsSnapshot every five seconds. A `credential` event''s data is a CredentialEvent, for a mount whose credentials changed state: every mount is told once when the stream opens, then whenever it changes, and with no credentials when it is gone (`vfs-semantics.md`, section 15).'
           content:
             text/event-stream:
               schema:
@@ -945,6 +945,51 @@ components:
           type:
           - string
           - 'null'
+    CredentialEvent:
+      type: object
+      description: |-
+        What the credentials of a mount came to, told on the metrics stream whenever it changes
+        (`vfs-semantics.md`, section 15).
+      required:
+      - mount_path
+      properties:
+        credential:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/CredentialStatus'
+            description: Absent for a mount whose drive is given no credentials, and for one that is gone.
+        mount_path:
+          type: string
+    CredentialState:
+      type: string
+      description: What a mount's drive said of the credentials it is given (`vfs-semantics.md`, section 15).
+      enum:
+      - valid
+      - expiring
+      - expired
+      - unknown
+    CredentialStatus:
+      type: object
+      description: The state of a mount's credentials, and what the drive said of them.
+      required:
+      - state
+      properties:
+        expires_at_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            When the access token runs out, in milliseconds since the Unix epoch, when the drive
+            said.
+          minimum: 0
+        reason:
+          type:
+          - string
+          - 'null'
+          description: Why the state is not `valid`, in the drive's words, when it said anything.
+        state:
+          $ref: '#/components/schemas/CredentialState'
     DatabaseKind:
       type: string
       description: Supported database backends for server-managed secrets and persisted mounts.
@@ -1504,6 +1549,13 @@ components:
       properties:
         capabilities:
           $ref: '#/components/schemas/DriverCapabilities'
+        credential:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/CredentialStatus'
+            description: |-
+              What the drive said of the credentials it is given; absent for a drive that is given
+              none (`vfs-semantics.md`, section 15).
         driver_id:
           type: string
         driver_kind:

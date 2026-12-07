@@ -151,12 +151,32 @@ export interface AuthStatusResponse {
   auth_method: string | null;
 }
 
+/** What a mount's drive said of the credentials it is given (`vfs-semantics.md`, section 15). */
+export type CredentialState = "valid" | "expiring" | "expired" | "unknown";
+
+export interface CredentialStatus {
+  state: CredentialState;
+  /** Why the state is not `valid`, in the drive's words, when it said anything. */
+  reason?: string;
+  /** When the access token runs out, in milliseconds since the Unix epoch, when the drive said. */
+  expires_at_ms?: number;
+}
+
+/** What the credentials of a mount came to, told on the metrics stream whenever it changes. */
+export interface CredentialEvent {
+  mount_path: string;
+  /** Absent for a mount whose drive is given no credentials, and for one that is gone. */
+  credential?: CredentialStatus;
+}
+
 export interface MountInfo {
   mount_path: string;
   driver_kind: DriverKind;
   driver_id: string;
   proxy_id?: string | null;
   capabilities: DriverCapabilities;
+  /** Absent for a drive that is given no credentials. */
+  credential?: CredentialStatus;
 }
 
 export interface EntryMeta {

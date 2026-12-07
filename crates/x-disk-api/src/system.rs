@@ -186,13 +186,22 @@ mod tests {
 
     #[test]
     fn the_monitor_reports_the_process_it_runs_in_and_the_machine() {
+        let began = now_ms();
         let monitor = SystemMonitor::start(BuildInfo::default());
         let status = monitor.status();
+        let after = now_ms();
         assert_eq!(status.process.pid, std::process::id());
-        // The process started in the last minute, and has been running about as long.
-        let now = now_ms();
-        assert!(now - status.process.started_at_ms < 60_000);
-        assert!(status.process.resources.uptime_ms >= now - status.process.started_at_ms - 5);
+        // The process started in the last minute, and the reading says how long it has run
+        // since: taken while the monitor was started, so it is neither older nor newer.
+        assert!(after - status.process.started_at_ms < 60_000);
+        let uptime = status.process.resources.uptime_ms;
+        assert!(
+            began - status.process.started_at_ms <= uptime
+                && uptime <= after - status.process.started_at_ms,
+            "uptime {uptime} is not between {} and {}",
+            began - status.process.started_at_ms,
+            after - status.process.started_at_ms
+        );
         assert!(
             status.process.resources.memory_rss_bytes > 0,
             "a process has a resident set"

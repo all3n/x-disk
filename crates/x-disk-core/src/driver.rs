@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::{stream::BoxStream, StreamExt};
 use x_disk_spec::{
-    BlockCacheStats, DriverCapabilities, DriverConfig, DriverKind, EntryMeta, ProxyProfile,
-    ReadRange, SecretString, VfsError, VfsResult,
+    BlockCacheStats, CredentialStatus, DriverCapabilities, DriverConfig, DriverKind, EntryMeta,
+    ProxyProfile, ReadRange, SecretString, VfsError, VfsResult,
 };
 
 use crate::path::VfsPath;
@@ -94,6 +94,12 @@ pub trait StorageDriver: Send + Sync {
     /// Names where the driver hands a credential its drive replaced in place of one it was
     /// built with, for the process to keep. Called before [`start`](Self::start).
     fn set_credential_sink(&self, _sink: Arc<dyn CredentialSink>) {}
+
+    /// What the drive said of the credentials the driver is given, for the control plane;
+    /// `None` for a drive that is given none (`vfs-semantics.md`, section 15).
+    fn credentials(&self) -> Option<CredentialStatus> {
+        None
+    }
 }
 
 /// Where a driver hands a credential its drive replaced in place of one it was built with.

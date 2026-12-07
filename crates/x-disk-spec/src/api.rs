@@ -27,6 +27,56 @@ pub struct MountInfo {
     #[serde(default)]
     pub proxy_id: Option<String>,
     pub capabilities: DriverCapabilities,
+    /// What the drive said of the credentials it is given; absent for a drive that is given
+    /// none (`vfs-semantics.md`, section 15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<CredentialStatus>,
+}
+
+/// What a mount's drive said of the credentials it is given (`vfs-semantics.md`, section 15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialState {
+    /// The drive took them when it was last asked.
+    Valid,
+    /// It took them, but they run out soon and could not be renewed.
+    Expiring,
+    /// It would not take them: the mount has to be authorized again.
+    Expired,
+    /// The drive was not asked yet.
+    Unknown,
+}
+
+/// The state of a mount's credentials, and what the drive said of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CredentialStatus {
+    pub state: CredentialState,
+    /// Why the state is not `valid`, in the drive's words, when it said anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When the access token runs out, in milliseconds since the Unix epoch, when the drive
+    /// said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+
+impl CredentialStatus {
+    /// Nothing was asked of the drive yet.
+    pub const UNKNOWN: Self = Self {
+        state: CredentialState::Unknown,
+        reason: None,
+        expires_at_ms: None,
+    };
+}
+
+/// What the credentials of a mount came to, told on the metrics stream whenever it changes
+/// (`vfs-semantics.md`, section 15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CredentialEvent {
+    pub mount_path: String,
+    /// Absent for a mount whose drive is given no credentials, and for one that is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<CredentialStatus>,
 }
 
 /// Query parameters for `GET /api/v1/fs/list`.

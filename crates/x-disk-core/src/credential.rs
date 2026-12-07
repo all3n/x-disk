@@ -124,7 +124,8 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use x_disk_spec::{
-        BaiduDriverConfig, DriverCapabilities, DriverKind, EntryKind, EntryMeta, ReadRange,
+        BaiduDriverConfig, CredentialState, CredentialStatus, DriverCapabilities, DriverKind,
+        EntryKind, EntryMeta, ReadRange,
     };
 
     use super::*;
@@ -273,6 +274,18 @@ mod tests {
     struct Noted {
         starts: AtomicUsize,
         sink: std::sync::Mutex<Option<Arc<dyn CredentialSink>>>,
+        /// What the driver says of its credentials; `None` where it keeps none.
+        said: Option<CredentialStatus>,
+    }
+
+    impl Noted {
+        fn saying(said: Option<CredentialStatus>) -> Self {
+            Self {
+                starts: AtomicUsize::new(0),
+                sink: std::sync::Mutex::new(None),
+                said,
+            }
+        }
     }
 
     #[async_trait]
@@ -328,18 +341,16 @@ mod tests {
         fn set_credential_sink(&self, sink: Arc<dyn CredentialSink>) {
             *self.sink.lock().unwrap() = Some(sink);
         }
+
+        fn credentials(&self) -> Option<CredentialStatus> {
+            self.said.clone()
+        }
     }
 
     #[test]
     fn a_driver_begins_what_it_does_in_the_background_when_it_is_mounted() {
-        let first = Arc::new(Noted {
-            starts: AtomicUsize::new(0),
-            sink: std::sync::Mutex::new(None),
-        });
-        let second = Arc::new(Noted {
-            starts: AtomicUsize::new(0),
-            sink: std::sync::Mutex::new(None),
-        });
+        let first = Arc::new(Noted::saying(None));
+        let second = Arc::new(Noted::saying(None));
         let vfs = VfsService::new();
         let at = VfsPath::parse("/drive").unwrap();
 
@@ -366,10 +377,7 @@ mod tests {
         );
 
         // A mount that is refused begins nothing.
-        let third = Arc::new(Noted {
-            starts: AtomicUsize::new(0),
-            sink: std::sync::Mutex::new(None),
-        });
+        let third = Arc::new(Noted::saying(None));
         assert!(vfs
             .mount_with_proxy(at, Arc::clone(&third) as Arc<dyn StorageDriver>, None)
             .is_err());
@@ -389,10 +397,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let noted = Arc::new(Noted {
-            starts: AtomicUsize::new(0),
-            sink: std::sync::Mutex::new(None),
-        });
+        let noted = Arc::new(Noted::saying(None));
 
         // With a store, what the drive hands the driver ends up kept for that mount.
         StoredCredentials::attach(noted.as_ref(), "/baidu", Some(&store));
@@ -409,5 +414,38 @@ mod tests {
         let before = noted.sink.lock().unwrap().as_ref().map(Arc::as_ptr);
         StoredCredentials::attach(noted.as_ref(), "/nowhere", None);
         assert_eq!(noted.sink.lock().unwrap().as_ref().map(Arc::as_ptr), before);
+    }
+
+    #[test]
+    fn the_vfs_tells_of_each_mount_s_credentials_what_its_driver_says() {
+        let vfs = VfsService::new();
+        let refused = CredentialStatus {
+            state: CredentialState::Expired,
+            reason: Some("the drive would not renew the access token".to_string()),
+            expires_at_ms: None,
+        };
+        vfs.mount(
+            VfsPath::parse("/baidu").unwrap(),
+            Arc::new(Noted::saying(Some(refused.clone()))) as Arc<dyn StorageDriver>,
+        )
+        .unwrap();
+        vfs.mount(
+            VfsPath::parse("/local").unwrap(),
+            Arc::new(Noted::saying(None)) as Arc<dyn StorageDriver>,
+        )
+        .unwrap();
+
+        let told: Vec<_> = vfs
+            .mounts()
+            .into_iter()
+            .map(|mount| (mount.mount_path, mount.credential))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("/baidu".to_string(), Some(refused)),
+                ("/local".to_string(), None)
+            ]
+        );
     }
 }

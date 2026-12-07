@@ -225,6 +225,7 @@ impl VfsService {
                 driver_id: entry.driver.driver_id().to_string(),
                 proxy_id: entry.proxy_id.clone(),
                 capabilities: entry.driver.capabilities(),
+                credential: entry.driver.credentials(),
             })
             .collect()
     }

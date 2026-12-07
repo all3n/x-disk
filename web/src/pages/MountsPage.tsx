@@ -3,6 +3,7 @@ import {
   BookOutlined,
   DeleteOutlined,
   EditOutlined,
+  KeyOutlined,
   PlusOutlined,
   ReloadOutlined,
 } from "@ant-design/icons";
@@ -19,6 +20,7 @@ import {
   Space,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from "antd";
@@ -33,6 +35,8 @@ import {
   updateMount,
 } from "../api/client";
 import type {
+  CredentialStatus,
+  CredentialState,
   DriverCapabilities,
   DriverKind,
   DriverSchemaDescriptor,
@@ -43,10 +47,13 @@ import type {
 } from "../api/types";
 import { CredentialImportBox } from "../components/CredentialImportBox";
 import { SchemaDriverForm } from "../components/SchemaDriverForm";
+import { formatTimestampMs } from "../utils/format";
 
 interface MountsPageProps {
   mounts: MountInfo[];
   onRefreshMounts: () => Promise<void>;
+  /** The mount was saved again in place of credentials its drive had refused. */
+  onAuthorizedAgain: (mountPath: string) => void;
 }
 
 interface MountFormValues {
@@ -65,6 +72,30 @@ function CapabilityTags({ caps }: { caps: DriverCapabilities }) {
       {caps.supports_direct_link && <Tag color="purple">302 直链</Tag>}
       {caps.case_insensitive && <Tag color="orange">忽略大小写</Tag>}
     </Space>
+  );
+}
+
+const CREDENTIAL_WORDS: Record<CredentialState, { label: string; color: string }> = {
+  valid: { label: "有效", color: "green" },
+  expiring: { label: "即将到期", color: "warning" },
+  expired: { label: "已失效", color: "error" },
+  unknown: { label: "未确认", color: "default" },
+};
+
+// What the drive said of a mount's credentials; what it said exactly is in the tooltip.
+function CredentialTag({ status }: { status?: CredentialStatus }) {
+  if (!status) {
+    return <Typography.Text type="secondary">—</Typography.Text>;
+  }
+  const word = CREDENTIAL_WORDS[status.state];
+  const detail = [
+    status.reason,
+    status.expires_at_ms ? `访问令牌到期：${formatTimestampMs(status.expires_at_ms)}` : null,
+  ].filter(Boolean);
+  return (
+    <Tooltip title={detail.length > 0 ? detail.join("；") : undefined}>
+      <Tag color={word.color}>{word.label}</Tag>
+    </Tooltip>
   );
 }
 
@@ -95,7 +126,11 @@ function SetupGuidePanel({ guide }: { guide: DriverSetupGuide }) {
   );
 }
 
-export function MountsPage({ mounts, onRefreshMounts }: MountsPageProps) {
+export function MountsPage({
+  mounts,
+  onRefreshMounts,
+  onAuthorizedAgain,
+}: MountsPageProps) {
   const [schemas, setSchemas] = useState<DriverSchemaDescriptor[]>([]);
   const [secrets, setSecrets] = useState<SecretSummary[]>([]);
   const [proxies, setProxies] = useState<ProxySummary[]>([]);
@@ -247,6 +282,9 @@ export function MountsPage({ mounts, onRefreshMounts }: MountsPageProps) {
       if (editingMountPath) {
         await updateMount(payload);
         message.success(`已更新并热重载挂载 ${values.mount_path}`);
+        if (editingRefused) {
+          onAuthorizedAgain(values.mount_path);
+        }
       } else {
         await createMount(payload);
         message.success(`已挂载 ${values.mount_path}`);
@@ -263,6 +301,13 @@ export function MountsPage({ mounts, onRefreshMounts }: MountsPageProps) {
       setSubmitting(false);
     }
   };
+
+  // Mounts whose drive refused its credentials: they answer 502 until authorized again.
+  const refusedMounts = mounts.filter((mount) => mount.credential?.state === "expired");
+  const editingRefused = Boolean(
+    editingMountPath &&
+      refusedMounts.some((mount) => mount.mount_path === editingMountPath)
+  );
 
   const handleUnmount = async (mountPath: string) => {
     try {
@@ -304,6 +349,25 @@ export function MountsPage({ mounts, onRefreshMounts }: MountsPageProps) {
           />
         )}
 
+        {refusedMounts.length > 0 && (
+          <Alert
+            type="error"
+            showIcon
+            style={{ marginBlockEnd: 16 }}
+            message="网盘拒绝了这些挂载的凭据：访问它们只会得到 502，要重新授权"
+            description={
+              <ul style={{ margin: 0, paddingInlineStart: 20 }}>
+                {refusedMounts.map((mount) => (
+                  <li key={mount.mount_path}>
+                    <Typography.Text className="xd-mono">{mount.mount_path}</Typography.Text>
+                    {mount.credential?.reason ? `：${mount.credential.reason}` : ""}
+                  </li>
+                ))}
+              </ul>
+            }
+          />
+        )}
+
         <Table<MountInfo>
           rowKey="mount_path"
           dataSource={mounts}
@@ -312,8 +376,12 @@ export function MountsPage({ mounts, onRefreshMounts }: MountsPageProps) {
             {
               title: "挂载路径",
               dataIndex: "mount_path",
+              // The path stays on one line: a column of paths broken in the middle reads as
+              // other paths.
               render: (p: string) => (
-                <Typography.Text className="xd-mono">{p}</Typography.Text>
+                <Typography.Text className="xd-mono" style={{ whiteSpace: "nowrap" }}>
+                  {p}
+                </Typography.Text>
               ),
             },
             {
@@ -350,11 +418,29 @@ export function MountsPage({ mounts, onRefreshMounts }: MountsPageProps) {
               ),
             },
             {
+              title: "凭据",
+              dataIndex: "credential",
+              width: 110,
+              render: (credential?: CredentialStatus) => <CredentialTag status={credential} />,
+            },
+            {
               title: "操作",
               key: "actions",
-              width: 195,
+              width: 300,
               render: (_, record) => (
                 <Space size="small">
+                  {record.credential?.state === "expired" && (
+                    <Button
+                      size="small"
+                      type="primary"
+                      ghost
+                      icon={<KeyOutlined />}
+                      loading={loadingEditPath === record.mount_path}
+                      onClick={() => void openEditModal(record.mount_path)}
+                    >
+                      重新授权
+                    </Button>
+                  )}
                   <Button
                     size="small"
                     icon={<EditOutlined />}
@@ -439,6 +525,32 @@ export function MountsPage({ mounts, onRefreshMounts }: MountsPageProps) {
         onCancel={() => setModalOpen(false)}
       >
         <Form form={form} layout="vertical">
+          {editingRefused && (
+            <Alert
+              type="error"
+              showIcon
+              style={{ marginBlockEnd: 14 }}
+              message="网盘拒绝了当前凭据，重新授权后这个挂载才会恢复"
+              description={
+                <>
+                  {mounts
+                    .find((mount) => mount.mount_path === editingMountPath)
+                    ?.credential?.reason && (
+                    <>
+                      网盘的话：
+                      <Typography.Text type="danger">
+                        {mounts.find((mount) => mount.mount_path === editingMountPath)?.credential
+                          ?.reason}
+                      </Typography.Text>
+                      。
+                    </>
+                  )}
+                  重新完成授权，或者把被拒绝的凭据填成新的（留空的保密字段保持不变），保存后挂载以新凭据重建。
+                </>
+              }
+            />
+          )}
+
           {reusableMount && (
             <Alert
               type="info"

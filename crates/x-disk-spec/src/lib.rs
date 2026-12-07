@@ -9,9 +9,10 @@ pub mod vfs;
 
 pub use api::{
     AuthLoginRequest, AuthStatusResponse, BlockCacheStats, BuildInfo, CreateMountRequest,
-    DriverSchemasResponse, ExchangeBaiduOAuthCodeRequest, ExchangeBaiduOAuthCodeResponse,
-    ExchangeGoogleOAuthCodeRequest, ExchangeGoogleOAuthCodeResponse, HealthResponse, HostInfo,
-    ListEntriesQuery, ListEntriesResponse, MetricsSnapshot, MountConfigSnapshot, MountInfo,
+    CredentialEvent, CredentialState, CredentialStatus, DriverSchemasResponse,
+    ExchangeBaiduOAuthCodeRequest, ExchangeBaiduOAuthCodeResponse, ExchangeGoogleOAuthCodeRequest,
+    ExchangeGoogleOAuthCodeResponse, HealthResponse, HostInfo, ListEntriesQuery,
+    ListEntriesResponse, MetricsSnapshot, MountConfigSnapshot, MountInfo,
     ParseCredentialFileRequest, ParseCredentialFileResponse, ProcessInfo, PutSecretRequest,
     ResourceUsage, SecretListResponse, SecretSummary, ServerStatus, UnmountQuery,
 };
