@@ -71,8 +71,9 @@ pub struct Staging {
 }
 
 impl Staging {
-    /// Opens the staging under `dir` for the drives of `vfs`: what processes that are gone left
-    /// behind there is swept, and the uploader of files left alone starts.
+    /// Opens the staging under `dir` for the drives of `vfs`, which shows what it stages to
+    /// every gateway for as long as the table lives: what processes that are gone left behind
+    /// there is swept, and the uploader of files left alone starts.
     pub async fn open(
         vfs: Arc<VfsService>,
         dir: impl Into<PathBuf>,
@@ -85,13 +86,15 @@ impl Staging {
         sweep_leftovers(&dir).await;
         let room = Arc::new(Room::new(config.capacity));
         let staging = Arc::new(Self {
-            vfs,
+            vfs: Arc::clone(&vfs),
             dir,
             config,
             files: Mutex::new(HashMap::new()),
             room: Arc::clone(&room),
             uploader: Mutex::new(None),
         });
+        // What the table stages is what every gateway sees (`vfs-semantics.md`, section 12).
+        vfs.show_staging_of(&staging);
         staging.start_uploader();
         Ok(staging)
     }
@@ -949,15 +952,13 @@ mod tests {
         (vfs, drive)
     }
 
-    /// A staging table whose content the `VfsService` shows to every gateway.
+    /// A staging table, whose content the `VfsService` shows to every gateway.
     async fn shown_staging(
         vfs: &Arc<VfsService>,
         dir: &Path,
         config: StagingConfig,
     ) -> Arc<Staging> {
-        let staging = staging(vfs, dir, config).await;
-        vfs.show_staging_of(&staging);
-        staging
+        staging(vfs, dir, config).await
     }
 
     /// Settings under which nothing is uploaded unless a test asks for it.
@@ -1024,9 +1025,11 @@ mod tests {
         assert_eq!(again.read_at(0, 100).await.unwrap(), b"oNEW");
         // The drive is behind what is staged, and a reader is told as much without waiting.
         assert_eq!(staging.staged_size(&a), Some(4));
+        assert_eq!(held(&drive, "/dir/a"), b"old");
+        // Whoever reads through the VFS gets what is staged, not what the drive holds.
         assert_eq!(
             vfs.read_range(&a, ReadRange::full()).await.unwrap(),
-            &b"old"[..]
+            &b"oNEW"[..]
         );
         assert_eq!(
             staging.read_staged(&a, 1, 3).await.unwrap().unwrap(),

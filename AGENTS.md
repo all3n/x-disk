@@ -1,6 +1,6 @@
 # x-disk 项目工程指南与协作规范
 
-> **当前仓库状态**：Phase 1 核心骨架与 `web/` 前端控制台 MVP 已初始化并验证，已落地 `specs/` 契约目录、8 个工作区 Crate（`x-disk-spec`、`x-disk-core`、`x-disk-drivers`、`x-disk-cache`、`x-disk-proto-webdav`、`x-disk-proto-fuse`、`x-disk-api`、`x-disk-cli`）及 React + Ant Design + AntV (G2/S2) 前端控制台 `web/`（由 `x-disk serve` 自动托管 `web/dist`）；`x-disk mount <TARGET>` 经 unifuse 把网盘挂到本地目录（语义见 `specs/contracts/vfs-semantics.md` 第 11 节）；Phase 3–4 模块（`x-disk-proto-smb`、`x-disk-proto-dlna`、`x-disk-plugin-host`）尚待后续阶段落地，请勿假设未创建模块已存在。
+> **当前仓库状态**：Phase 1 核心骨架与 `web/` 前端控制台 MVP 已初始化并验证，已落地 `specs/` 契约目录、9 个工作区 Crate（`x-disk-spec`、`x-disk-core`、`x-disk-drivers`、`x-disk-cache`、`x-disk-proto-webdav`、`x-disk-proto-fuse`、`x-disk-proto-smb`、`x-disk-api`、`x-disk-cli`）及 React + Ant Design + AntV (G2/S2) 前端控制台 `web/`（由 `x-disk serve` 自动托管 `web/dist`）；`x-disk mount <TARGET>` 经 unifuse 把网盘挂到本地目录（语义见 `specs/contracts/vfs-semantics.md` 第 11 节）；`x-disk serve --smb-bind [ADDR]` 把同一命名空间以 SMB 2/3 共享给系统自带的客户端，默认关闭（语义见第 13 节）；构建需要 Rust 1.95；Phase 3–4 模块（`x-disk-proto-dlna`、`x-disk-plugin-host`）尚待后续阶段落地，请勿假设未创建模块已存在。
 
 ## 1. 项目概述
 

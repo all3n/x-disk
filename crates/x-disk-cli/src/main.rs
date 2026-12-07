@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -19,7 +20,9 @@ use x_disk_api::{
     api_router, export_openapi_yaml, resolve_config_secrets, resolve_proxy_profile, ApiState,
     SystemMonitor,
 };
-use x_disk_cache::{BlockCache, CacheConfig, CachedDriverFactory, DEFAULT_READ_AHEAD};
+use x_disk_cache::{
+    BlockCache, CacheConfig, CachedDriverFactory, Staging, StagingConfig, DEFAULT_READ_AHEAD,
+};
 use x_disk_core::{
     derive_master_key, BlockCacheObserver, DriverFactory, GatewayAuth, SecretStore, SqlSecretStore,
     VfsPath, VfsService,
@@ -29,6 +32,7 @@ use x_disk_drivers::{
     BuiltinDriverFactory,
 };
 use x_disk_proto_fuse::{self as fuse, FuseOptions, MountOptions};
+use x_disk_proto_smb::{Serving, SmbAccount, SmbGateway, SmbOptions};
 use x_disk_proto_webdav::{webdav_router, WebDavConfig};
 use x_disk_spec::{
     build_baidu_oauth_authorize_url, export_driver_schemas_json, parse_google_oauth_json, ApiError,
@@ -111,6 +115,54 @@ struct ServeArgs {
     /// Optional directory containing built React web UI assets (defaults to ./web/dist if present).
     #[arg(long, env = "X_DISK_WEB_DIR", value_name = "DIR")]
     web_dir: Option<PathBuf>,
+
+    /// Serve the drives over SMB too, for the file sharing the systems ship with (the Finder,
+    /// Explorer, `mount_smbfs`, `mount.cifs`): HOST:PORT, or PORT alone for 127.0.0.1. Off
+    /// unless given; given without a value, it is 127.0.0.1:1445. Port 445 needs the
+    /// administrator.
+    #[arg(
+        long,
+        env = "X_DISK_SMB_BIND",
+        value_name = "ADDR",
+        num_args = 0..=1,
+        default_missing_value = "127.0.0.1:1445"
+    )]
+    smb_bind: Option<String>,
+
+    /// Let the SMB clients read, and nothing else.
+    #[arg(long, env = "X_DISK_SMB_READ_ONLY", default_value_t = false)]
+    smb_read_only: bool,
+
+    /// The name the SMB clients see the drives under, as in smb://HOST/NAME/.
+    #[arg(
+        long,
+        env = "X_DISK_SMB_SHARE",
+        default_value = "x-disk",
+        value_name = "NAME"
+    )]
+    smb_share: String,
+
+    /// The name of the account the SMB clients log on with. Its password is
+    /// X_DISK_SMB_PASSWORD, or the API token when that is not set.
+    #[arg(
+        long,
+        env = "X_DISK_SMB_USER",
+        default_value = "x-disk",
+        value_name = "NAME"
+    )]
+    smb_user: String,
+
+    /// Let the SMB clients cache what they read and keep files open past their close, which
+    /// makes reading a good deal faster. A client then keeps showing what it cached after the
+    /// file changed through another gateway or on the drive itself.
+    #[arg(long, env = "X_DISK_SMB_LEASES", default_value_t = false)]
+    smb_leases: bool,
+
+    /// Announce the SMB share on the local network, for the Finder and the file managers to
+    /// find it. It needs an address that is not a loopback one.
+    #[cfg(feature = "smb-discovery")]
+    #[arg(long, default_value_t = false)]
+    smb_discovery: bool,
 }
 
 /// Where the drives of a process come from. `serve` and `mount` bring them up the same way.
@@ -667,10 +719,15 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
 
     let api_token = args
         .api_token
+        .clone()
         .filter(|t| !t.trim().is_empty())
         .map(SecretString::new);
     // One credential guards the control plane and the WebDAV gateway alike.
     let gateway_auth = GatewayAuth::new(api_token.clone());
+    // SMB is off unless an address is given for it; a gateway asked for serves from here on.
+    let mut smb = smb_gateway(&args, &vfs, api_token.as_ref())
+        .await?
+        .map(|(gateway, staging)| (gateway.serve(), staging));
 
     let api_state = ApiState {
         vfs: Arc::clone(&vfs),
@@ -720,12 +777,148 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
             .unwrap_or_else(|| "disabled (run ./manager web-build)".to_string()),
         webdav = format!("http://{}/dav", args.bind),
         openapi = format!("http://{}/api/v1/openapi.json", args.bind),
+        smb = smb
+            .as_ref()
+            .map(|(gateway, _)| {
+                format!(
+                    "smb://{}@{}/{}",
+                    args.smb_user.trim(),
+                    gateway.address(),
+                    args.smb_share
+                )
+            })
+            .unwrap_or_else(|| "disabled (--smb-bind)".to_owned()),
         "x-disk gateway listening"
     );
 
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| format!("server exited with error: {e}"))
+    let http = axum::serve(listener, app);
+    let serving = async {
+        match smb.as_mut() {
+            // Whichever stops first, for a listener that fails, ends the process.
+            Some((serving, _)) => tokio::select! {
+                result = http => result.map_err(|e| format!("server exited with error: {e}")),
+                result = serving.wait() => result,
+            },
+            None => http
+                .await
+                .map_err(|e| format!("server exited with error: {e}")),
+        }
+    };
+    // On a stop signal the HTTP server goes at once, as it always did; the SMB clients are
+    // given a moment to finish what they are doing.
+    #[cfg(unix)]
+    let outcome = until_signalled(serving).await?;
+    #[cfg(not(unix))]
+    let outcome = Some(serving.await);
+    match outcome {
+        Some(result) => result,
+        None => stopped_on_signal(smb).await,
+    }
+}
+
+/// How long a stop signal waits for the SMB clients, and then for what they staged.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// What a stop signal leaves to do before the process goes: the requests the SMB clients have
+/// in flight are answered and their connections close, then what they staged is uploaded.
+async fn stopped_on_signal(smb: Option<(Serving, Arc<Staging>)>) -> Result<(), String> {
+    if let Some((serving, staging)) = smb {
+        serving.stop();
+        if tokio::time::timeout(STOP_GRACE, serving.finished())
+            .await
+            .is_err()
+        {
+            warn!(
+                "the SMB gateway did not stop in time; its clients find it again once the server is back"
+            );
+        }
+        if tokio::time::timeout(STOP_GRACE, staging.settle(&VfsPath::root()))
+            .await
+            .is_err()
+        {
+            warn!("what the SMB clients staged could not all be uploaded before the stop");
+        }
+    }
+    Ok(())
+}
+
+/// The SMB gateway and the staging table its clients write through, when `serve` was asked for
+/// one. The account's password is X_DISK_SMB_PASSWORD, or the API token when that is not set.
+///
+/// # Errors
+///
+/// Returns what is wrong when the address, the account or the staging table is no good, or when
+/// nothing can listen for the clients.
+async fn smb_gateway(
+    args: &ServeArgs,
+    vfs: &Arc<VfsService>,
+    api_token: Option<&SecretString>,
+) -> Result<Option<(SmbGateway, Arc<Staging>)>, String> {
+    let Some(spec) = args
+        .smb_bind
+        .as_deref()
+        .map(str::trim)
+        .filter(|spec| !spec.is_empty())
+    else {
+        return Ok(None);
+    };
+    let password = std::env::var("X_DISK_SMB_PASSWORD")
+        .ok()
+        .filter(|password| !password.is_empty())
+        .or_else(|| api_token.map(|token| token.expose_secret().to_owned()))
+        .ok_or_else(|| {
+            "SMB is switched on but has no password: set X_DISK_SMB_PASSWORD, or let the password \
+             be the API token with X_DISK_API_TOKEN"
+                .to_owned()
+        })?;
+    let staging = Staging::open(
+        Arc::clone(vfs),
+        std::env::temp_dir().join("x-disk-staging"),
+        StagingConfig::default(),
+    )
+    .await
+    .map_err(|err| format!("cannot open the staging of the SMB clients: {err}"))?;
+    let account = SmbAccount::new(args.smb_user.trim(), password);
+    let gateway = SmbGateway::bind(
+        Arc::clone(vfs),
+        Arc::clone(&staging),
+        smb_address(spec)?,
+        &account,
+        &smb_share_options(args),
+    )
+    .await?;
+    Ok(Some((gateway, staging)))
+}
+
+/// How the share appears to the SMB clients, as `serve` was asked for it.
+fn smb_share_options(args: &ServeArgs) -> SmbOptions {
+    let options = SmbOptions {
+        share: args.smb_share.clone(),
+        read_only: args.smb_read_only,
+        announce: false,
+        leases: args.smb_leases,
+    };
+    #[cfg(feature = "smb-discovery")]
+    let options = if args.smb_discovery {
+        SmbOptions {
+            announce: true,
+            ..options
+        }
+    } else {
+        options
+    };
+    options
+}
+
+/// Where the SMB gateway listens, as the command line or the environment says: `HOST:PORT`, or
+/// a port alone, which is 127.0.0.1's.
+fn smb_address(spec: &str) -> Result<SocketAddr, String> {
+    let spec = spec.trim();
+    if let Ok(port) = spec.parse::<u16>() {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    spec.parse()
+        .map_err(|_| format!("--smb-bind takes HOST:PORT or PORT, not {spec:?}"))
 }
 
 /// The smallest block worth having: below it, a stream costs one index entry per handful of bytes.
@@ -2257,5 +2450,78 @@ mod tests {
             dropped.load(std::sync::atomic::Ordering::SeqCst),
             "the session was dropped before the wait returned, which is what unmounts"
         );
+    }
+
+    #[test]
+    fn an_smb_address_is_a_host_and_a_port_or_a_port_alone() {
+        let local: SocketAddr = "127.0.0.1:1445".parse().expect("an address");
+        assert_eq!(smb_address("1445"), Ok(local));
+        assert_eq!(smb_address(" 1445 "), Ok(local));
+        let every: SocketAddr = "0.0.0.0:445".parse().expect("an address");
+        assert_eq!(smb_address("0.0.0.0:445"), Ok(every));
+        let six: SocketAddr = "[::1]:1445".parse().expect("an address");
+        assert_eq!(smb_address("[::1]:1445"), Ok(six));
+        for not_an_address in ["localhost:1445", "70000", "", "445:"] {
+            assert!(
+                smb_address(not_an_address).is_err(),
+                "{not_an_address:?} is no address"
+            );
+        }
+    }
+
+    /// The arguments of `serve` as the command line gives them after `serve`.
+    fn served(words: &[&str]) -> ServeArgs {
+        let line: Vec<&str> = ["x-disk", "serve"]
+            .iter()
+            .copied()
+            .chain(words.iter().copied())
+            .collect();
+        match Cli::parse_from(line) {
+            Cli {
+                command: Commands::Serve(args),
+            } => args,
+            _ => unreachable!("serve was asked for"),
+        }
+    }
+
+    #[tokio::test]
+    async fn smb_stays_off_until_an_address_is_given_for_it() {
+        let vfs = Arc::new(VfsService::new());
+        let off = served(&["--no-db"]);
+        assert!(smb_gateway(&off, &vfs, None)
+            .await
+            .expect("nothing to set up")
+            .is_none());
+        // Given without a value, the gateway takes its default address.
+        let asked = served(&["--no-db", "--smb-bind"]);
+        assert_eq!(asked.smb_bind.as_deref(), Some("127.0.0.1:1445"));
+        let asked = served(&[
+            "--no-db",
+            "--smb-bind",
+            "0.0.0.0:445",
+            "--smb-read-only",
+            "--smb-share",
+            "drives",
+        ]);
+        assert_eq!(
+            (
+                asked.smb_bind.as_deref(),
+                asked.smb_read_only,
+                asked.smb_share.as_str()
+            ),
+            (Some("0.0.0.0:445"), true, "drives")
+        );
+        assert_eq!(
+            smb_share_options(&asked),
+            SmbOptions {
+                share: "drives".to_owned(),
+                read_only: true,
+                announce: false,
+                leases: false
+            }
+        );
+        // The clients get leases only when asked for them: they trade what a client sees for speed.
+        let asked = served(&["--no-db", "--smb-bind", "--smb-leases"]);
+        assert!(smb_share_options(&asked).leases);
     }
 }

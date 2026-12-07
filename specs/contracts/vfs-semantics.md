@@ -203,3 +203,23 @@
 - **并发打开**：文件正在被删除（已停止回写、网盘尚未答复）期间以写方式打开它的调用方，得到的是一份新的暂存内容，不随旧文件作废。
 - **容量上限**：暂存表里的文件合计不超过上限（默认 8 GiB）。会把总量推过上限的拉取与写入在动任何数据之前拒绝，返回错误文本为 `the local staging area is full` 的 `VFS_BACKEND_ERROR`；上限只约束暂存，不影响读取与写透。
 - **暂存文件**：放在系统临时目录下（FUSE 为 `x-disk-fuse/`，暂存表为 `x-disk-staging/`），文件名形如 `{pid}-{seq}.part`。不再使用的暂存文件随即删除；打开暂存目录时（暂存表打开、FUSE 挂载开始）清扫目录里属于已结束进程的遗留文件（例如被强行结束的挂载留下的），属于仍在运行的进程的不动。Windows 上没有可移植的办法判断进程是否还在，不清扫。
+
+## 13. SMB 网关语义 (SMB Gateway)
+
+`x-disk-proto-smb` 把 `VfsService` 命名空间以 SMB 2/3 共享出去（`smb-server`，实现它的 `ShareBackend`），供系统自带的客户端当网络磁盘使用：macOS 的 Finder 与 `mount_smbfs`、Windows 的资源管理器、Linux 的 `mount.cifs`。它是 VFS 之上的薄翻译层：除下列明确列出的本地行为外，每个操作都落到 `VfsService`。`VfsError` 映射为对应的 NTSTATUS——`NotFound → STATUS_OBJECT_NAME_NOT_FOUND`、`AlreadyExists → STATUS_OBJECT_NAME_COLLISION`、`IsADirectory → STATUS_FILE_IS_A_DIRECTORY`、`NotADirectory → STATUS_NOT_A_DIRECTORY`、`PermissionDenied → STATUS_ACCESS_DENIED`、`InvalidPath → STATUS_OBJECT_NAME_INVALID`、`Unsupported → STATUS_NOT_SUPPORTED`；暂存区已满（错误文本 `the local staging area is full`）报 `STATUS_DISK_FULL`；其余一律 `STATUS_UNEXPECTED_IO_ERROR`，原因写入日志。暂存写入遵循第 12 节，这里只写 SMB 特有的部分。
+
+- **共享与路径**：整个命名空间是一个共享（默认名 `x-disk`，`--smb-share` 可改），共享根对应 VFS 根 `/`，每个挂载是它下面的一个目录；挂载的增减立即反映，不需要重启网关。路径由 `smb-server` 先行校验（拒绝 `..`、空段与 Windows 不允许的字符），再逐段拼成 VFS 路径。共享跨多个挂载，只要有任一挂载区分大小写，共享就向客户端声明为区分大小写；声明不区分大小写的挂载由驱动自己解析名字（第 4 节）。
+- **监听与认证**：默认不监听。`x-disk serve --smb-bind [ADDR]`（或 `X_DISK_SMB_BIND`）开启，不带地址时监听 `127.0.0.1:1445`。账号一组：用户名取 `--smb-user`（或 `X_DISK_SMB_USER`，默认 `x-disk`），密码只取环境变量 `X_DISK_SMB_PASSWORD`，没有设置时沿用 API 令牌（`X_DISK_API_TOKEN`）；两者都没有时 SMB 不启动并说明原因，不提供匿名访问。NTLM 认证、会话签名与加密（按客户端的要求）、登录失败限速由 `smb-server` 处理。端口 445 需要管理员权限（Linux 上可用 `net.ipv4.ip_unprivileged_port_start` 放开），因此默认用高端口；绑定非回环地址之前应确认局域网内可信。
+- **读取**：一律经 `VfsService::read_range`（代理流；启用分块预读缓存时先命中缓存），不使用直链。起始于文件末尾或之后的读取返回空，不报错。客户端读自己正在写的文件时读到的是暂存的内容（第 12 节），用另一个句柄读回刚写的内容因此成立。
+- **写入暂存**：以写方式打开的文件在第一次写入时取用暂存表里该路径的暂存副本——同一进程内所有入口共用这一份——`write` 落在副本上，写入留下的空洞读回为零。回写时机按第 12 节：`flush` 与关闭时，以及文件空闲 2 秒时——macOS 客户端在应用关闭文件约一分钟之后才发 `Close`，不能等到那时。回写失败的内容留在暂存表里按空闲间隔重试，关闭时的失败报告给客户端（`STATUS_UNEXPECTED_IO_ERROR`）。
+- **创建与覆盖打开**：`FILE_CREATE` 立即在网盘上写入空对象，如同磁盘上的文件一创建就存在；因此建好没写就被删除的文件在网盘上短暂留下一个空对象。`FILE_OVERWRITE` 与 `FILE_OVERWRITE_IF` 覆盖已有文件时也立即把网盘上的对象清空；该路径已有的暂存副本随之截到零，正在通过别的句柄写它的调用方接着写的就是截断后的文件，如同磁盘上一样。
+- **截断**：作用于该路径的暂存副本。没有暂存副本时：截到 0 直接写入空对象；其余长度先拉取再截断，同第 11 节。
+- **目录**：`FILE_CREATE` 遇到已存在的目录报已存在，`FILE_OVERWRITE` 遇到目录被拒绝。删除目录要求它为空（`STATUS_DIRECTORY_NOT_EMPTY`），不递归删除；目录里存在尚未回写的文件时同样视为非空。改名时目的地已存在：未要求覆盖则报 `STATUS_OBJECT_NAME_COLLISION`，要求覆盖时只替换文件，目的地是目录则拒绝（`STATUS_ACCESS_DENIED`）。带“关闭时删除”打开的文件在最后一个句柄关闭时删除，关闭时不上传它的暂存内容。
+- **删除与改名**：都经 `VfsService` 的 `delete` 与 `rename`，第 12 节的先后顺序（先停止回写、等在途上传、失败恢复、改名后暂存跟随）由 VFS 保证，被删、被替换的文件不会“复活”。
+- **时间与属性**：修改时间来自驱动，只读；对创建时间、访问时间、修改时间与文件属性的设置被接受但不落盘（对象存储没有对应语义）。驱动没有报告修改时间的文件，四个时间都是零。
+- **文件标识**：`file_index` 由 VFS 路径散列得到，同一路径在所有句柄与目录列表里一致，改名后随之改变。网盘没有硬链接，标识与路径一一对应。
+- **命名流与扩展属性**：声明为不支持。macOS 的 Finder 因此把扩展属性写进同目录的 `._*` 文件，由下一条处理。
+- **OS 噪音**：`.DS_Store` 与 `._*` 路径（第 4 节）不出现在目录列表里；对它们的创建、写入、读取（空）、删除与改名（无论作为源还是目的地）一律接受，任何情况下都不触达 `VfsService` 与云端。
+- **只读**：`--smb-read-only`（或 `X_DISK_SMB_READ_ONLY`）时共享以只读开放，写类请求在协议层返回 `STATUS_ACCESS_DENIED`。网盘本身不可写时，以写方式打开它下面的路径直接返回 `STATUS_ACCESS_DENIED`，不会等到内容写完才失败。
+- **字节范围锁、租约与变更通知**：字节范围锁与目录变更通知由 `smb-server` 在进程内存里维护，只约束经 SMB 进来的请求，与 WebDAV 的锁、FUSE 挂载互不感知，重启即清空。租约默认关闭：持有租约的客户端在文件经别的入口或网盘本身改动之后，仍会读缓存里的旧内容，而这些改动不会打断租约；关闭后客户端只在自己打开文件期间缓存，看到的与其他入口一致（第 8 节）。`--smb-leases`（或 `X_DISK_SMB_LEASES`）打开租约，读取更快，代价就是这一条。不提供服务端复制（`COPYCHUNK`），服务器改为读取再写入。
+- **停止**：服务端进程消失时，已挂载的客户端会卡住，直到服务端回到同一个地址（恢复后自动重连，原挂载可继续使用）；因此要先卸载再停止守护进程。守护进程收到停止信号时先让 SMB 的在途请求结束（最多等 2 秒）、把暂存的内容回写（最多再等 2 秒），然后退出。

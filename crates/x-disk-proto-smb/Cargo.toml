@@ -1,0 +1,30 @@
+[package]
+name = "x-disk-proto-smb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SMB 2/3 gateway exposing the x-disk-core VFS namespace as a network share"
+
+[features]
+default = []
+# Announce the server on the local network, for the Finder and the file managers to find.
+discovery = ["smb-server/discovery"]
+
+[dependencies]
+x-disk-spec.workspace = true
+x-disk-core.workspace = true
+x-disk-cache.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+smb-server.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# A directory of the machine stands in for a drive in the tests.
+x-disk-drivers.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
