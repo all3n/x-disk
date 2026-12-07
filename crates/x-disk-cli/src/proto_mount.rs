@@ -16,6 +16,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 use x_disk_cache::{Staging, StagingConfig};
 use x_disk_core::{GatewayAuth, VfsPath, VfsService};
+use x_disk_proto_nfs::{NfsGateway, NfsOptions, NfsServing};
 use x_disk_proto_smb::{Serving, SmbAccount, SmbGateway, SmbOptions};
 use x_disk_proto_webdav::{webdav_router, WebDavConfig};
 
@@ -33,6 +34,9 @@ const SMB_USER: &str = "x-disk";
 /// The share the SMB client mounts: the namespace root.
 const SMB_SHARE: &str = "x-disk";
 
+/// The name the NFS client mounts: the namespace root.
+const NFS_EXPORT: &str = "x-disk";
+
 impl fmt::Display for Via {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -40,6 +44,7 @@ impl fmt::Display for Via {
             Via::Fuse => "fuse",
             Via::Webdav => "webdav",
             Via::Smb => "smb",
+            Via::Nfs => "nfs",
         })
     }
 }
@@ -82,6 +87,7 @@ async fn mounted(args: &MountArgs, via: Via) -> Result<(), String> {
                 .serve_smb(Arc::clone(&vfs), &secret, args.read_only)
                 .await?
         }
+        Via::Nfs => gateways.serve_nfs(Arc::clone(&vfs), args.read_only).await?,
         Via::Fuse | Via::Auto => unreachable!("a protocol was chosen to mount through"),
     };
     let before = device_of(&args.target).await;
@@ -144,7 +150,9 @@ async fn mounted(_args: &MountArgs, via: Via) -> Result<(), String> {
 #[derive(Default)]
 struct Gateways {
     webdav: Option<tokio::task::JoinHandle<()>>,
-    smb: Option<(Serving, Arc<Staging>)>,
+    smb: Option<Serving>,
+    nfs: Option<NfsServing>,
+    staging: Option<Arc<Staging>>,
 }
 
 impl Gateways {
@@ -188,13 +196,7 @@ impl Gateways {
         secret: &str,
         read_only: bool,
     ) -> Result<SocketAddr, String> {
-        let staging = Staging::open(
-            Arc::clone(&vfs),
-            std::env::temp_dir().join("x-disk-staging"),
-            StagingConfig::default(),
-        )
-        .await
-        .map_err(|err| format!("cannot open the staging of the SMB client: {err}"))?;
+        let staging = self.staging(&vfs).await?;
         let account = SmbAccount::new(SMB_USER, secret);
         let options = SmbOptions {
             share: SMB_SHARE.to_owned(),
@@ -202,7 +204,7 @@ impl Gateways {
             ..SmbOptions::default()
         };
         let gateway = SmbGateway::bind(
-            Arc::clone(&vfs),
+            vfs,
             Arc::clone(&staging),
             (std::net::Ipv4Addr::LOCALHOST, 0).into(),
             &account,
@@ -210,18 +212,65 @@ impl Gateways {
         )
         .await?;
         let address = gateway.address();
-        self.smb = Some((gateway.serve(), staging));
+        self.smb = Some(gateway.serve());
         Ok(address)
     }
 
-    /// Stops the gateways. What the SMB client staged goes up first, so that nothing is lost.
+    /// Serves `vfs` over NFSv3 on the loopback address. There is no credential to hand the
+    /// client: NFSv3 has none here, which is why the gateway listens on the loopback alone
+    /// (section 16).
+    async fn serve_nfs(
+        &mut self,
+        vfs: Arc<VfsService>,
+        read_only: bool,
+    ) -> Result<SocketAddr, String> {
+        let staging = self.staging(&vfs).await?;
+        let gateway = NfsGateway::bind(
+            vfs,
+            staging,
+            (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            &NfsOptions {
+                export: NFS_EXPORT.to_owned(),
+                read_only,
+            },
+        )
+        .await
+        .map_err(|err| format!("cannot bind the NFS gateway: {err}"))?;
+        let address = gateway.address();
+        self.nfs = Some(gateway.serve());
+        Ok(address)
+    }
+
+    /// The staging table the writing gateways share, opened once for the mount.
+    async fn staging(&mut self, vfs: &Arc<VfsService>) -> Result<Arc<Staging>, String> {
+        if let Some(staging) = &self.staging {
+            return Ok(Arc::clone(staging));
+        }
+        let staging = Staging::open(
+            Arc::clone(vfs),
+            std::env::temp_dir().join("x-disk-staging"),
+            StagingConfig::default(),
+        )
+        .await
+        .map_err(|err| format!("cannot open the staging of the client: {err}"))?;
+        self.staging = Some(Arc::clone(&staging));
+        Ok(staging)
+    }
+
+    /// Stops the gateways. What the clients staged goes up first, so that nothing is lost.
     async fn stop(self) {
         if let Some(webdav) = self.webdav {
             webdav.abort();
         }
-        if let Some((serving, staging)) = self.smb {
+        if let Some(nfs) = self.nfs {
+            nfs.stop();
+            let _ = tokio::time::timeout(super::STOP_GRACE, nfs.finished()).await;
+        }
+        if let Some(serving) = self.smb {
             serving.stop();
             let _ = tokio::time::timeout(super::STOP_GRACE, serving.finished()).await;
+        }
+        if let Some(staging) = self.staging {
             let _ = tokio::time::timeout(super::STOP_GRACE, staging.settle(&VfsPath::root())).await;
         }
     }
@@ -251,6 +300,18 @@ async fn tell_to_mount(
             if read_only {
                 command.args(["-o", "ro"]);
             }
+            command.arg(address_of(via, address, secret));
+        }
+        // The NFS client takes both ports of the gateway in its options: NFS speaks MOUNT
+        // and NFS from one port here, and it takes no credential (section 16).
+        Via::Nfs => {
+            command.arg("-o");
+            command.arg(format!(
+                "port={},mountport={},nolocks{}",
+                address.port(),
+                address.port(),
+                if read_only { ",rdonly" } else { "" }
+            ));
             command.arg(address_of(via, address, secret));
         }
         Via::Fuse | Via::Auto => {
@@ -299,6 +360,9 @@ fn refused(via: Via, secret: &str, err: &[u8], out: &[u8], status: ExitStatus) -
             format!("{said}. It needs a host name in the address, and a gateway that answers")
         }
         Via::Smb => format!("{said}. The account and the share are made up for this mount"),
+        Via::Nfs => {
+            format!("{said}. The mount takes `nolocks`, and the gateway is on the loopback")
+        }
         Via::Fuse | Via::Auto => said,
     }
 }
@@ -311,6 +375,7 @@ fn address_of(via: Via, address: SocketAddr, secret: &str) -> String {
             "//{SMB_USER}:{secret}@localhost:{}/{SMB_SHARE}",
             address.port()
         ),
+        Via::Nfs => format!("127.0.0.1:/{}", NFS_EXPORT),
         Via::Fuse | Via::Auto => String::new(),
     }
 }
@@ -320,6 +385,7 @@ fn mount_program(via: Via) -> &'static str {
     match via {
         Via::Webdav => "/sbin/mount_webdav",
         Via::Smb => "/sbin/mount_smbfs",
+        Via::Nfs => "/sbin/mount_nfs",
         Via::Fuse | Via::Auto => "/sbin/mount",
     }
 }
@@ -378,9 +444,11 @@ mod tests {
             address_of(Via::Smb, address, "s3cret"),
             "//x-disk:s3cret@localhost:43210/x-disk"
         );
+        // The NFS client takes no credential: the gateway is on the loopback alone.
+        assert_eq!(address_of(Via::Nfs, address, "s3cret"), "127.0.0.1:/x-disk");
         assert_eq!(
-            [Via::Auto, Via::Fuse, Via::Webdav, Via::Smb].map(|via| via.to_string()),
-            ["auto", "fuse", "webdav", "smb"]
+            [Via::Auto, Via::Fuse, Via::Webdav, Via::Smb, Via::Nfs].map(|via| via.to_string()),
+            ["auto", "fuse", "webdav", "smb", "nfs"]
         );
     }
 

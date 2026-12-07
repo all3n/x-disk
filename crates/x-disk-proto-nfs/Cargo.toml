@@ -1,0 +1,26 @@
+[package]
+name = "x-disk-proto-nfs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "NFSv3 gateway exposing the x-disk-core VFS namespace over nfsserve"
+
+[dependencies]
+x-disk-spec.workspace = true
+x-disk-core.workspace = true
+x-disk-cache.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+nfsserve.workspace = true
+tokio.workspace = true
+libc.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# A directory of the machine stands in for a drive in the tests.
+x-disk-drivers.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

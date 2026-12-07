@@ -11,6 +11,11 @@
 set -u
 
 BIN=${1:-./target/debug/x-disk}
+# The script changes its directory; the binary has to be named from here on.
+case "$BIN" in
+    /*) ;;
+    *) BIN="$(pwd -P)/$BIN" ;;
+esac
 WORK=$(mktemp -d /tmp/x-disk-proto-smoke.XXXXXX) || exit 2
 # The mount table and `umount` name the directory by its real path.
 WORK=$(cd "$WORK" && pwd -P)
@@ -163,6 +168,14 @@ no_password_in_the_table() {
     ! mount | grep " on $MNT " | grep -qE ":[0-9a-f]{16,}@"
 }
 
+# The NFS mount table line names the export; there is no credential to hide (section 16).
+no_password_in_the_table() { :; }
+
+# The NFS gateway takes no credential at all; the mount says so itself.
+reachable_without_a_credential() {
+    mount | grep " on $MNT " | grep -q "127.0.0.1:/x-disk on "
+}
+
 # `what_is_left_visible <label> <webdav|smb>`: what the mount leaves where other processes can
 # read it, as section 14 says: no log names the credential, and the SMB mount table holds no
 # password. The WebDAV route's address is the credential, and any process can use it.
@@ -173,6 +186,9 @@ what_is_left_visible() {
             check "$1: the mount table holds no password" 'no_password_in_the_table'
             ;;
         webdav) reached_by_the_table ;;
+        nfs)
+            check "$1: the mount needs no credential" 'reachable_without_a_credential'
+            ;;
     esac
 }
 
@@ -212,7 +228,7 @@ reads_and_writes() {
     exit 2
 }
 
-for VIA in webdav smb; do
+for VIA in webdav smb nfs; do
     echo "through --via $VIA:"
     mounted --via "$VIA"
     reads_and_writes "--via $VIA"

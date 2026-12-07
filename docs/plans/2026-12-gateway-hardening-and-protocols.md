@@ -385,21 +385,16 @@ FUSE 迁移到该组件，M7 的修复与测试一并迁移。WebDAV 的 `PUT` �
 - 更新一个被挂载引用的密钥后，不重新保存挂载、不重启，新凭据即生效。
 - 驱动凭据失效时，控制面与 `/dav` 不再返回 401。
 
-### M12 NFSv3 网关
+### M12 NFSv3 网关（已完成）
 
 **前置决策 D2（范围）。** NFS 不在 AGENTS.md 第 2 节的拓扑里，加入它属于范围变更，需要同步修改拓扑说明。
 
-范围：新 crate `x-disk-proto-nfs`，基于 `nfsserve` 0.11（Rust 1.87 可编译），实现 `NFSFileSystem`，建在 M9 的暂存层之上；文件号在进程内存里维护，导出名、监听端口可配；全部文件归守护进程的用户所有。
+**已完成。** 新 crate `x-disk-proto-nfs`（`nfsserve` 0.11），实现 `NFSFileSystem`，建在 M9 的暂存层之上；文件号在进程内存里维护（根为 1，改名跟随，重启失效报 `NFS3ERR_STALE`），导出名可配（默认 `x-disk`），全部文件归守护进程的用户所有。`x-disk mount --via nfs` 由 macOS 自带的 `mount_nfs` 免 sudo 挂载（`-o port=PORT,mountport=PORT,nolocks`，MOUNT 与 NFS 由同一端口应答）；`auto` 的回退仍是 SMB（NFS 无锁无鉴权，排在它后面）。`x-disk serve` 不提供 NFS 共享：无鉴权协议不进局域网。
 
-实测得到的实现约束：
-
-- NFSv3 没有 `close`，只能靠空闲回写。
-- nfsserve 没有网络锁管理协议，也没有 `COMMIT`；请求格式错误时会断开整个 TCP 连接。
-- macOS 客户端默认把一次写入拆成 32 KiB 的 `WRITE`，暂存层要扛得住高频小块写。
-
-测试：协议级探针脚本（MOUNT、GETATTR、READDIR、LOOKUP、READ、WRITE）；macOS 上用 `mount_nfs` 做挂载冒烟。
-
-契约与文档：`vfs-semantics.md` 新增第 15 节“NFS 网关语义”；AGENTS.md 拓扑加入该 crate。
+- 与原型的出入：写入暂存不再用原型自带的 `Staged`，直接用 M9 的暂存表——空闲上传器是暂存表自带的，NFS 没有 `close` 恰好对上它的空闲回写；删除与改名由 VFS 按第 12 节协调（先停回写、失败恢复、暂存跟随、改名前先上传），后端比原型薄了一半。
+- 验证：`vfs-semantics.md` 第 16 节（原计划写第 15 节，该节已给凭据生命周期）；crate 单元测试 8 个（错误映射、文件号跟随、分页列表、创建即存在、截断、改名带内容、只读、网关起停）；`scripts/nfs-probe.py` 协议级探针（NULL/MNT/GETATTR/ACCESS/READDIR/LOOKUP 两级/READ 整段与中段/WRITE/FSINFO，WRITE 后从网盘侧确认空闲回写落地）加 `scripts/nfs-probe.sh` 包装；挂载冒烟 `proto-mount-smoke.sh` 扩到三条路线共 84 项全过（含 `--read-only`：客户端与网关两侧都拒绝写）。
+- 实测约束确认：macOS 把一次写入拆成小块 `WRITE`，空闲约 2 秒后落盘；`nolocks` 必须带（无 NLM）；MNT 的导出名带斜杠（`/x-disk`）。
+- 没有做的：Linux 的 `mount.nfs` 与 Windows 客户端未验证（同 M13 的边界）；nfsserve 对格式错误请求断开整条连接的行为未改（契约里如实记下）。
 
 ### M14 CI 与依赖收尾（已完成）
 

@@ -1,6 +1,6 @@
 # x-disk 项目工程指南与协作规范
 
-> **当前仓库状态**：Phase 1 核心骨架与 `web/` 前端控制台 MVP 已初始化并验证，已落地 `specs/` 契约目录、9 个工作区 Crate（`x-disk-spec`、`x-disk-core`、`x-disk-drivers`、`x-disk-cache`、`x-disk-proto-webdav`、`x-disk-proto-fuse`、`x-disk-proto-smb`、`x-disk-api`、`x-disk-cli`）及 React + Ant Design + AntV (G2/S2) 前端控制台 `web/`（由 `x-disk serve` 自动托管 `web/dist`）；`x-disk mount <TARGET>` 经 unifuse 把网盘挂到本地目录（语义见 `specs/contracts/vfs-semantics.md` 第 11 节），没有内核驱动的 macOS 上默认的 `--via auto` 改走协议挂载（`--via webdav` / `--via smb`，语义见第 14 节）；`x-disk serve --smb-bind [ADDR]` 把同一命名空间以 SMB 2/3 共享给系统自带的客户端，默认关闭（语义见第 13 节）；网盘凭据有统一的生命周期管理（自动续期与轮换写回、凭据状态与事件、更新密钥后自动重建引用它的挂载，语义见第 15 节）；构建需要 Rust 1.95；Phase 3–4 模块（`x-disk-proto-dlna`、`x-disk-plugin-host`）尚待后续阶段落地，请勿假设未创建模块已存在。
+> **当前仓库状态**：Phase 1 核心骨架与 `web/` 前端控制台 MVP 已初始化并验证，已落地 `specs/` 契约目录、10 个工作区 Crate（`x-disk-spec`、`x-disk-core`、`x-disk-drivers`、`x-disk-cache`、`x-disk-proto-webdav`、`x-disk-proto-fuse`、`x-disk-proto-smb`、`x-disk-proto-nfs`、`x-disk-api`、`x-disk-cli`）及 React + Ant Design + AntV (G2/S2) 前端控制台 `web/`（由 `x-disk serve` 自动托管 `web/dist`）；`x-disk mount <TARGET>` 经 unifuse 把网盘挂到本地目录（语义见 `specs/contracts/vfs-semantics.md` 第 11 节），没有内核驱动的 macOS 上默认的 `--via auto` 改走协议挂载（`--via webdav` / `--via smb` / `--via nfs`，语义见第 14 节）；`x-disk serve --smb-bind [ADDR]` 把同一命名空间以 SMB 2/3 共享给系统自带的客户端，默认关闭（语义见第 13 节）；网盘凭据有统一的生命周期管理（自动续期与轮换写回、凭据状态与事件、更新密钥后自动重建引用它的挂载，语义见第 15 节）；构建需要 Rust 1.95；Phase 3–4 模块（`x-disk-proto-dlna`、`x-disk-plugin-host`）尚待后续阶段落地，请勿假设未创建模块已存在。
 
 ## 1. 项目概述
 
@@ -31,6 +31,7 @@ x-disk/
 │   ├── x-disk-proto-fuse/        # 跨平台 FUSE 网关 (unifuse: rfuse3 + winfsp)
 │   ├── x-disk-proto-webdav/      # WebDAV 网关 (dav-server，挂载至 Axum)
 │   ├── x-disk-proto-smb/         # 纯 Rust SMB 2/3 网关 (smb-server + mDNS，实现 ShareBackend)
+│   ├── x-disk-proto-nfs/         # 纯 Rust NFSv3 网关 (nfsserve，实现 NFSFileSystem，建在写入暂存层之上)
 │   ├── x-disk-proto-dlna/        # 纯 Rust DLNA / UPnP-AV 媒体服务 (dlna-rs: SSDP + ContentDirectory XML + HTTP Range)
 │   ├── x-disk-api/               # Axum + Utoipa 控制面 API、WebSocket/SSE 实时指标流、rust-embed 静态资源嵌入
 │   └── x-disk-cli/               # Clap CLI (mount / serve / driver / spec) 与守护进程装配入口

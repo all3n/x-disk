@@ -17,6 +17,7 @@
 - `crates/x-disk-cache`：分块预读缓存——插在 VFS 与云盘驱动之间的 `StorageDriver` 装饰器，磁盘 LRU 块存储（`redb` 索引 + CRC 校验）加顺序读预读，`serve --cache-dir <DIR>` 开启
 - `crates/x-disk-proto-fuse`：跨平台 FUSE 网关（`unifuse`：Linux / macOS 走 rfuse3，Windows 走 WinFsp），`x-disk mount <DIR>` 把网盘挂到本地目录；写入先落本地暂存再整体上传，Finder 的 `.DS_Store` / `._*` 不出本机；没有内核驱动时可用 `--via webdav` / `--via smb` 改由系统自带的客户端挂载（macOS 上默认的 `--via auto` 会自动回退）
 - `crates/x-disk-proto-smb`：SMB 2/3 网关（`smb-server`），`x-disk serve --smb-bind [ADDR]` 把同一命名空间共享给系统自带的文件共享客户端（macOS 的 Finder 与 `mount_smbfs`、Windows 的资源管理器、Linux 的 `mount.cifs`）；默认关闭，不需要内核驱动
+- `crates/x-disk-proto-nfs`：NFSv3 网关（`nfsserve`），`x-disk mount --via nfs` 由系统自带的 `mount_nfs` 免 sudo 挂载；无鉴权，网关只监听回环地址，写入经与 SMB 共用的暂存层空闲回写
 - `crates/x-disk-cli`：`x-disk` 服务端守护进程与 HTTP 客户端 CLI（`serve` / `health` / `secret` / `mounts` / `spec export` / `driver list`）
 
 ## 快速开始（Server + CLI 连接模式）
@@ -47,9 +48,10 @@ cargo run -p x-disk-cli -- serve --no-db --cache-dir ./x-disk-cache --cache-size
 cargo run -p x-disk-cli -- mount /mnt/x-disk --no-db --cache-dir ./x-disk-cache
 
 # 没有内核驱动的机器（或驱动加载不了）：--via auto 是默认值，FUSE 环境不满足时改走协议挂载，并在日志里说明缺什么
-# 目前只有 macOS 会回退（走 SMB）；--via webdav / --via smb 可以直接指定路线。协议网关在 x-disk mount 进程里只监听
-# 回环地址，由系统自带的客户端挂上，不需要 sudo。凭据是每次运行随机生成的口令，进程退出即作废；WebDAV 路线下
-# 本机任何进程都能凭挂载表里的地址访问网盘，介意就用 --via smb。卸载目录或 Ctrl-C 都会让 x-disk mount 退出
+# 目前只有 macOS 会回退（走 SMB）；--via webdav / --via smb / --via nfs 可以直接指定路线。协议网关在 x-disk mount 进程里只监听
+# 回环地址，由系统自带的客户端挂上，不需要 sudo。SMB 与 WebDAV 的凭据是每次运行随机生成的口令，进程退出即作废；WebDAV 路线下
+# 本机任何进程都能凭挂载表里的地址访问网盘，介意就用 --via smb。NFSv3 无鉴权，本机任何进程都能连上网关（回环是唯一边界）。
+# 卸载目录或 Ctrl-C 都会让 x-disk mount 退出
 cargo run -p x-disk-cli -- mount /mnt/x-disk --no-db --via smb
 
 # 同时以 SMB 共享出去，不需要内核驱动：给出地址即开启（HOST:PORT，或只写端口即监听 127.0.0.1）

@@ -9,6 +9,7 @@ members = [
     "crates/x-disk-cache",
     "crates/x-disk-proto-fuse",
     "crates/x-disk-proto-smb",
+    "crates/x-disk-proto-nfs",
     "crates/x-disk-cli",
 ]
 
@@ -27,6 +28,7 @@ x-disk-api = { path = "crates/x-disk-api" }
 x-disk-cache = { path = "crates/x-disk-cache" }
 x-disk-proto-fuse = { path = "crates/x-disk-proto-fuse" }
 x-disk-proto-smb = { path = "crates/x-disk-proto-smb" }
+x-disk-proto-nfs = { path = "crates/x-disk-proto-nfs" }
 
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
@@ -41,6 +43,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 async-trait = "0.1"
+libc = "0.2"
 bytes = "1"
 futures = "0.3"
 moka = { version = "0.12", features = ["future"] }
@@ -57,6 +60,7 @@ crc32fast = "1"
 percent-encoding = "2"
 unifuse = "0.3"
 smb-server = { version = "0.12", default-features = false }
+nfsserve = "0.11"
 uuid = { version = "1", features = ["v4"] }
 sysinfo = { version = "0.36", default-features = false, features = ["system"] }
 mime_guess = "2"

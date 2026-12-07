@@ -227,6 +227,8 @@ enum Via {
     Webdav,
     /// The SMB gateway in this process, mounted by the system's own client. Needs no driver.
     Smb,
+    /// The NFSv3 gateway in this process, mounted by the system's own client. Needs no driver.
+    Nfs,
 }
 
 #[derive(Args)]
@@ -234,9 +236,10 @@ struct MountArgs {
     /// Existing directory to mount the drives on (e.g. /mnt/x-disk).
     target: PathBuf,
 
-    /// How the drives reach the directory. `fuse` needs the kernel driver; `webdav` and `smb`
-    /// run the gateway in this process and let the system's own client mount it, which needs
-    /// no driver; `auto` uses FUSE when the machine can and a protocol otherwise, saying why.
+    /// How the drives reach the directory. `fuse` needs the kernel driver; `webdav`, `smb`
+    /// and `nfs` run the gateway in this process and let the system's own client mount it,
+    /// which needs no driver; `auto` uses FUSE when the machine can and a protocol otherwise,
+    /// saying why.
     #[arg(long, value_enum, default_value_t = Via::Auto)]
     via: Via,
 

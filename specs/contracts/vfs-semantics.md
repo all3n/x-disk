@@ -229,15 +229,16 @@
 
 ## 14. 协议挂载语义 (Protocol Mount)
 
-`x-disk mount <目录> --via auto|fuse|webdav|smb` 让没有内核驱动（macFUSE、WinFsp、FUSE 3），或驱动加载不了的机器也能把网盘挂到本地目录：协议网关在 `x-disk mount` 这个进程里启动，只监听回环地址，由系统自带的网络文件系统客户端挂上，随挂载结束而停止。它与 `x-disk serve` 的局域网共享（第 13 节）无关，也不需要那边的任何配置。
+`x-disk mount <目录> --via auto|fuse|webdav|smb|nfs` 让没有内核驱动（macFUSE、WinFsp、FUSE 3），或驱动加载不了的机器也能把网盘挂到本地目录：协议网关在 `x-disk mount` 这个进程里启动，只监听回环地址，由系统自带的网络文件系统客户端挂上，随挂载结束而停止。它与 `x-disk serve` 的局域网共享（第 13 节）无关，也不需要那边的任何配置。
 
-- **路线选择**：`fuse` 只走 FUSE（第 11 节），环境不满足时照旧给出检测提示并以失败退出；`webdav`、`smb` 只走对应的协议，不看 FUSE 环境；`auto`（默认）先做 FUSE 环境检测，满足就走 FUSE，不满足时改走协议并在日志里说明原因。`auto` 改走协议时：macOS 用 SMB（系统客户端能带上凭据，网关也支持字节范围锁）；Linux 与 Windows 的协议挂载尚未支持，这两个平台上 `auto` 等于 `fuse`。
-- **平台**：macOS 自带 `mount_webdav` 与 `mount_smbfs`，都不需要 sudo。Windows（`net use`）与 Linux 的挂载命令尚未验证，这两个平台上 `--via webdav`、`--via smb` 直接说明“尚不支持”并退出。
+- **路线选择**：`fuse` 只走 FUSE（第 11 节），环境不满足时照旧给出检测提示并以失败退出；`webdav`、`smb`、`nfs` 只走对应的协议，不看 FUSE 环境；`auto`（默认）先做 FUSE 环境检测，满足就走 FUSE，不满足时改走协议并在日志里说明原因。`auto` 改走协议时：macOS 用 SMB（系统客户端能带上凭据，网关也支持字节范围锁；NFS 没有锁与鉴权，排在它后面）；Linux 与 Windows 的协议挂载尚未支持，这两个平台上 `auto` 等于 `fuse`。
+- **平台**：macOS 自带 `mount_webdav`、`mount_smbfs` 与 `mount_nfs`，都不需要 sudo。Windows（`net use`）与 Linux 的挂载命令尚未验证，这些平台上 `--via webdav`、`--via smb`、`--via nfs` 直接说明“尚不支持”并退出。
 - **挂载点**：已存在的空目录，与 FUSE 相同。只对挂载者可见；`--allow-other` 只对 `fuse` 有意义，与其他路线一起给出时被拒绝。
 - **凭据**：协议网关以 `x-disk mount` 每次运行时随机生成的口令为凭据。它只在这个进程存活期间有效，进程退出即作废；日志里不出现它，也不使用 API 令牌（`X_DISK_API_TOKEN`）或任何云盘凭据。它经系统挂载命令的参数交给客户端，所以挂载命令运行的那一小段时间里，本机的进程列表看得到它。两条协议用它的方式不同：
   - SMB：网关以它为账号 `x-disk` 的密码，`mount_smbfs` 从地址里取得。挂载表里只有账号、地址与共享名，没有密码；本机其他进程要访问网关仍需出示它。
+  - NFS：NFSv3 在这里没有鉴权（第 16 节），网关不给也不需要凭据；`mount_nfs` 以 `port` 与 `mountport` 指到网关的同一个回环端口，并以 `nolocks` 挂载（网关不实现 NLM）。挂载期间本机任何进程都能连上这个端口读写网盘——回环地址是唯一的边界。
   - WebDAV：macOS 的 `mount_webdav` 不接受地址里的用户名与密码，只从钥匙串或交互提问取凭据，所以网关不设在固定的 `/dav` 下，也不设鉴权，只在一个随机的路径下提供（`/dav-<口令>`），这个进程里没有别的入口。路径就是凭据，而挂载表里登记着这个地址：实测 macOS 登记时少了末尾两个字符，补上它最多 256 次尝试。也就是说挂载期间本机任何进程都能访问网盘——这是 macOS 这个客户端的限制，介意的话用 `--via smb`。
-- **文件语义**：走哪条协议就是哪条协议的语义，回写时机、锁、时间与属性都以该协议为准。经 WebDAV 写入是写透的（第 2、12 节），经 SMB 写入先暂存，`flush`、关闭或空闲 2 秒时回写（第 13 节）。`.DS_Store` 与 `._*` 不会落到网盘上。
+- **文件语义**：走哪条协议就是哪条协议的语义，回写时机、锁、时间与属性都以该协议为准。经 WebDAV 写入是写透的（第 2、12 节），经 SMB 与 NFS 写入先暂存，`flush`、关闭或空闲 2 秒时回写（第 13、16 节）。`.DS_Store` 与 `._*` 不会落到网盘上。
 - **只读**：`--read-only` 时两条路线都以只读方式挂进系统，SMB 网关同时以只读开放；写入在客户端就被拒绝。
 - **结束**：Ctrl-C 或 SIGTERM 时先卸载再停止协议网关——网关先于挂载消失会让挂载卡死。刚挂上就卸载可能暂时报“忙”，会重试，仍不行则强制卸载；实在卸不掉时网关继续运行并说明原因，等挂载被卸掉（例如手工 `umount -f`）再退出。目录被别的途径卸载（例如手工 `umount`）时，`x-disk mount` 察觉后自行退出。
 
@@ -273,3 +274,18 @@
   令牌驱动在续期成功、被拒、失败时更新状态；夸克在每次探测与每次被拒的请求后更新。
 - **事件**：指标流（`GET /api/v1/metrics/stream`）除了每 5 秒一个 `metrics` 事件，还发 `credential` 事件，内容是 `CredentialEvent { mount_path, credential }`。连接建立时先给每个挂载各发一个（没有凭据可说的挂载 `credential` 为空），再发第一个 `metrics`；之后每 5 秒看一次，状态变了的挂载各发一个，卸载了的挂载发一个 `credential` 为空的。事件总在那一次的 `metrics` 之前。
 - **重新授权**：状态为 `expired` 时，控制台给出“重新授权”入口，走现有的挂载编辑流程（`PUT /api/v1/mounts`），保存后挂载以新凭据重建，驱动被替换，状态从头开始。控制台接着按状态的变化说明结果：网盘接受了新凭据，或者仍然拒绝它（附网盘的话）。
+
+## 16. NFS 网关语义 (NFS Gateway)
+
+`x-disk-proto-nfs` 把 `VfsService` 命名空间以 NFSv3 over TCP 共享出去（`nfsserve`，实现它的 `NFSFileSystem`，MOUNT 协议由同一进程同一端口应答）。它只用于协议挂载（第 14 节的 `--via nfs`）：NFSv3 在这里没有任何鉴权（`AUTH_SYS`），文件一律归运行守护进程的用户所有，凡能连上端口的本机进程都能读写，因此网关只监听回环地址；`x-disk serve` 不提供 NFS 共享。它是 VFS 之上的薄翻译层：除下列明确列出的本地行为外，每个操作都落到 `VfsService`。
+
+- **导出与文件号**：整个命名空间是一个导出（默认名 `x-disk`），导出根对应 VFS 根 `/`。文件号是进程内存里发的编号（根固定为 1），路径与号一一对应，改名后号跟随路径；网关重启后旧号全部失效，客户端对它们得到 `NFS3ERR_STALE`，要重新挂载。
+- **错误映射**：`NotFound → NFS3ERR_NOENT`、`AlreadyExists → NFS3ERR_EXIST`、`IsADirectory → NFS3ERR_ISDIR`、`NotADirectory → NFS3ERR_NOTDIR`、`PermissionDenied → NFS3ERR_PERM`、`InvalidPath → NFS3ERR_ACCES`、`InvalidRange → NFS3ERR_INVAL`、`Unsupported → NFS3ERR_NOTSUPP`；其余一律 `NFS3ERR_IO`，原因写入日志。`nfsserve` 对格式错误的请求会断开整条 TCP 连接而不是只拒绝那一个请求。
+- **读取**：一律经 `VfsService::read_range`（代理流；启用分块预读缓存时先命中缓存），不使用直链。客户端读自己正在写的文件读到的是暂存的内容（第 12 节），写回前读回刚写的内容因此成立。
+- **写入暂存**：用第 12 节的暂存表，与进程里其他网关共用一份。写入落在该路径的暂存副本上，写入留下的空洞读回为零。NFSv3 没有 `close`，`nfsserve` 也不实现 `COMMIT`：回写完全靠暂存表的空闲上传器（文件空闲 2 秒时整体上传，失败的按空闲间隔重试）；macOS 客户端把一次写入拆成 32 KiB 的 `WRITE`，暂存层按第 12 节扛住高频小块写。
+- **创建与截断**：创建文件立即在网盘上写入空对象，名字马上对其他网关可见（第 12 节）；截断（`SETATTR` 的 size）作用于该路径的暂存副本。`CREATE` 已存在时报 `NFS3ERR_EXIST`，`CREATE_EXCLUSIVE` 同样。
+- **删除与改名**：都经 `VfsService` 的 `delete` 与 `rename`，第 12 节的先后顺序由 VFS 保证。改名前先把该路径的暂存内容上传——NFS 没有 close，客户端可能刚写完就要改名或移动，网盘上必须先有内容；改名后文件号跟随新路径，被替换的目的地旧号失效。
+- **锁与属性**：不实现网络锁协议（NLM/NLMv4），客户端以 `nolocks`/`locallocks` 挂载；语义上 NFS 挂载的并发写靠各网关共用的暂存表与空闲回写收敛，不是靠锁。修改时间来自驱动，只读；`SETATTR` 的其余字段被接受但不落盘。`uid`/`gid` 是运行守护进程的用户的，`mode` 固定（目录 `0777`、文件 `0666`），网盘没有属主与位语义。
+- **OS 噪音**：`.DS_Store` 与 `._*` 路径（第 4 节）不出现在目录列表里，也不触达 `VfsService` 与云端。
+- **符号链接**：不支持（`NFS3ERR_NOTSUPP`）；网盘命名空间里没有符号链接。
+- **停止**：与 SMB 相同（第 13 节）——先卸载再停止；协议挂载的网关随挂载结束而停止（第 14 节）。
