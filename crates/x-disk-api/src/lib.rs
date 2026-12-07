@@ -26,8 +26,8 @@ use utoipa::openapi::security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, Secur
 use utoipa::OpenApi;
 use x_disk_core::auth::{www_authenticate, Unauthenticated};
 use x_disk_core::{
-    AuthStatus, CacheMode, DriverFactory, GatewayAuth, SecretStore, VfsPath, VfsService,
-    SESSION_COOKIE_NAME,
+    AuthStatus, CacheMode, DriverFactory, GatewayAuth, SecretStore, StoredCredentials, VfsPath,
+    VfsService, SESSION_COOKIE_NAME,
 };
 use x_disk_spec::{
     parse_google_oauth_json, ApiError, AuthLoginRequest, AuthStatusResponse, BaiduDriverConfig,
@@ -844,6 +844,12 @@ async fn create_mount(
             Err(err) => return api_error_response(&err),
         };
 
+    StoredCredentials::attach(
+        driver.as_ref(),
+        mount_path.as_str(),
+        state.secret_store.as_ref(),
+    );
+
     let info = MountInfo {
         mount_path: mount_path.as_str().to_string(),
         driver_kind: driver.driver_kind(),
@@ -973,6 +979,12 @@ async fn update_mount(
             Ok(d) => d,
             Err(err) => return api_error_response(&err),
         };
+
+    StoredCredentials::attach(
+        driver.as_ref(),
+        mount_path.as_str(),
+        state.secret_store.as_ref(),
+    );
 
     let info = MountInfo {
         mount_path: mount_path.as_str().to_string(),

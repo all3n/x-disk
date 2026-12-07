@@ -164,6 +164,8 @@ impl VfsService {
         if guard.contains_key(&key) {
             return Err(VfsError::AlreadyExists(key));
         }
+        // What the driver does in the background, it begins here.
+        driver.start();
         guard.insert(key, MountEntry { driver, proxy_id });
         drop(guard);
 
@@ -182,6 +184,8 @@ impl VfsService {
             .mounts
             .write()
             .map_err(|_| VfsError::Internal("mount table lock poisoned".to_string()))?;
+        // The driver that was there is dropped with the insert; the new one begins here.
+        driver.start();
         guard.insert(
             mount_path.as_str().to_string(),
             MountEntry { driver, proxy_id },

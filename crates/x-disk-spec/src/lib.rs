@@ -20,7 +20,7 @@ pub use driver::{
     parse_google_oauth_json, BaiduDriverConfig, DatabaseKind, DriverConfig, DriverCredentialImport,
     DriverKind, DriverOAuthFlow, DriverSchemaDescriptor, DriverSetupGuide, GDriveDriverConfig,
     LocalDriverConfig, MemoryDriverConfig, ParsedGoogleOAuth, QuarkDriverConfig, S3DriverConfig,
-    SecretString,
+    SecretString, SECRET_REF_PREFIX,
 };
 pub use error::{ApiError, VfsError, VfsResult};
 pub use proxy::{ProxyListResponse, ProxyProfile, ProxyProtocol, ProxySummary, PutProxyRequest};

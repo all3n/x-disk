@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -170,16 +170,62 @@ pub struct QuarkDriver {
     /// Folders whose children were listed lately, so a name missing from `entry_cache` below
     /// them is known to be absent.
     listed_dirs: Cache<String, ()>,
-    cookie_alive: Arc<AtomicBool>,
-    heartbeat_handle: Option<JoinHandle<()>>,
+    /// What the drive said of the Cookie when it could tell, and whether it ever could.
+    cookie_state: Arc<Cookie>,
+    /// How often the Cookie is probed once the driver is started.
+    heartbeat_every: Duration,
+    /// The task probing the Cookie, from the moment the driver is started.
+    heartbeat: StdMutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for QuarkDriver {
     fn drop(&mut self) {
-        if let Some(handle) = self.heartbeat_handle.take() {
-            handle.abort();
+        // The probe holds what it needs of its own, so it is stopped here or it would outlive
+        // the mount.
+        if let Some(task) = self
+            .heartbeat
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
         }
     }
+}
+
+/// What the driver knows of its Cookie, shared with the task that probes it.
+struct Cookie {
+    /// Set once the drive was asked and answered in a way that tells.
+    checked: AtomicBool,
+    /// Whether the drive took the Cookie the last time it could tell.
+    alive: AtomicBool,
+}
+
+impl Cookie {
+    fn alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    fn took(&self) {
+        self.alive.store(true, Ordering::SeqCst);
+        self.checked.store(true, Ordering::SeqCst);
+    }
+
+    fn refused(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.checked.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What one probe of the Cookie needs, so that the task of a started driver can carry it.
+struct Probe {
+    driver_id: String,
+    api_base: String,
+    cookie: SecretString,
+    referer: String,
+    user_agent: String,
+    http: Client,
+    cookie_state: Arc<Cookie>,
 }
 
 impl QuarkDriver {
@@ -244,43 +290,10 @@ impl QuarkDriver {
             .to_string();
 
         let http = build_http_client(proxy)?;
-        let cookie_alive = Arc::new(AtomicBool::new(true));
-
-        let hb_secs = cfg
-            .heartbeat_interval_secs
-            .unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_SECS);
-        let heartbeat_handle = if hb_secs > 0 {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let hb_id = driver_id.clone();
-                let hb_base = api_base.clone();
-                let hb_cookie = cfg.cookie.clone();
-                let hb_referer = referer.clone();
-                let hb_ua = user_agent.clone();
-                let hb_http = http.clone();
-                let hb_alive = Arc::clone(&cookie_alive);
-                Some(handle.spawn(async move {
-                    let mut ticker = tokio::time::interval(Duration::from_secs(hb_secs));
-                    ticker.tick().await;
-                    loop {
-                        ticker.tick().await;
-                        let _ = run_heartbeat_probe(
-                            &hb_id,
-                            &hb_http,
-                            &hb_base,
-                            &hb_cookie,
-                            &hb_referer,
-                            &hb_ua,
-                            &hb_alive,
-                        )
-                        .await;
-                    }
-                }))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let heartbeat_every = Duration::from_secs(
+            cfg.heartbeat_interval_secs
+                .unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_SECS),
+        );
 
         Ok(Self {
             id: driver_id,
@@ -298,29 +311,37 @@ impl QuarkDriver {
                 .max_capacity(20_000)
                 .time_to_live(ENTRY_CACHE_TTL)
                 .build(),
-            cookie_alive,
-            heartbeat_handle,
+            cookie_state: Arc::new(Cookie {
+                checked: AtomicBool::new(false),
+                alive: AtomicBool::new(true),
+            }),
+            heartbeat_every,
+            heartbeat: StdMutex::new(None),
         })
     }
 
     /// Returns `true` if the most recent API/heartbeat check confirmed the Cookie is still valid.
     pub fn is_cookie_alive(&self) -> bool {
-        self.cookie_alive.load(Ordering::SeqCst)
+        self.cookie_state.alive()
     }
 
     /// Runs an immediate Cookie keepalive probe against Quark Drive, emitting a warning log
     /// and returning [`VfsError::CredentialExpired`] if the Cookie has expired.
     pub async fn check_heartbeat(&self) -> VfsResult<()> {
-        run_heartbeat_probe(
-            &self.id,
-            &self.http,
-            &self.api_base,
-            &self.cookie,
-            &self.referer,
-            &self.user_agent,
-            &self.cookie_alive,
-        )
-        .await
+        self.probe().run().await
+    }
+
+    /// What one probe of the Cookie needs here.
+    fn probe(&self) -> Probe {
+        Probe {
+            driver_id: self.id.clone(),
+            api_base: self.api_base.clone(),
+            cookie: self.cookie.clone(),
+            referer: self.referer.clone(),
+            user_agent: self.user_agent.clone(),
+            http: self.http.clone(),
+            cookie_state: Arc::clone(&self.cookie_state),
+        }
     }
 
     fn apply_quark_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -771,7 +792,7 @@ impl QuarkDriver {
     }
 
     fn mark_expired(&self) {
-        self.cookie_alive.store(false, Ordering::SeqCst);
+        self.cookie_state.refused();
         warn!(
             driver_id = %self.id,
             event = "quark_cookie_expired",
@@ -1170,54 +1191,80 @@ impl StorageDriver for QuarkDriver {
         Ok(())
     }
 
+    fn start(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut heartbeat = self
+            .heartbeat
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if heartbeat.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let probe = self.probe();
+        let every = self.heartbeat_every;
+        *heartbeat = Some(runtime.spawn(async move {
+            // Asked at once, so that a Cookie that died while nothing ran is known of from the
+            // start rather than one interval later.
+            let _ = probe.run().await;
+            if every.is_zero() {
+                return;
+            }
+            let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            loop {
+                ticker.tick().await;
+                let _ = probe.run().await;
+            }
+        }));
+    }
+
     async fn invalidate_cache(&self) {
         self.entry_cache.invalidate_all();
         self.listed_dirs.invalidate_all();
     }
 }
 
-async fn run_heartbeat_probe(
-    driver_id: &str,
-    http: &Client,
-    api_base: &str,
-    cookie: &SecretString,
-    referer: &str,
-    user_agent: &str,
-    cookie_alive: &AtomicBool,
-) -> VfsResult<()> {
-    let url = format!("{api_base}/1/clouddrive/member");
-    let resp = http
-        .get(&url)
-        .query(&[("pr", "ucpro"), ("fr", "pc")])
-        .header(COOKIE, cookie.expose_secret())
-        .header(REFERER, referer)
-        .header(ORIGIN, "https://pan.quark.cn")
-        .header(USER_AGENT, user_agent)
-        .send()
-        .await
-        .map_err(|e| request_failed("quark heartbeat failed", e))?;
+impl Probe {
+    /// Asks the drive who is talking to it: the one call that says whether the Cookie is
+    /// still taken.
+    async fn run(&self) -> VfsResult<()> {
+        let url = format!("{}/1/clouddrive/member", self.api_base);
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[("pr", "ucpro"), ("fr", "pc")])
+            .header(COOKIE, self.cookie.expose_secret())
+            .header(REFERER, &self.referer)
+            .header(ORIGIN, "https://pan.quark.cn")
+            .header(USER_AGENT, &self.user_agent)
+            .send()
+            .await
+            .map_err(|e| request_failed("quark heartbeat failed", e))?;
 
-    let status = resp.status();
-    if status.as_u16() == 401 || status.as_u16() == 403 {
-        cookie_alive.store(false, Ordering::SeqCst);
-        warn!(
-            driver_id = %driver_id,
-            event = "quark_cookie_expired",
-            "Quark cookie expired; update secret and remount"
-        );
-        return Err(VfsError::CredentialExpired(
-            "quark cookie expired".to_string(),
-        ));
-    }
-    if !status.is_success() {
-        return Err(VfsError::Backend(format!(
-            "quark heartbeat returned HTTP {status}"
-        )));
-    }
+        let status = resp.status();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            self.cookie_state.refused();
+            warn!(
+                driver_id = %self.driver_id,
+                event = "quark_cookie_expired",
+                "Quark cookie expired; update secret and remount"
+            );
+            return Err(VfsError::CredentialExpired(
+                "quark cookie expired".to_string(),
+            ));
+        }
+        if !status.is_success() {
+            // What was answered tells nothing of the Cookie: it is thought of as it was.
+            return Err(VfsError::Backend(format!(
+                "quark heartbeat returned HTTP {status}"
+            )));
+        }
 
-    cookie_alive.store(true, Ordering::SeqCst);
-    debug!(driver_id = %driver_id, "quark cookie heartbeat ok");
-    Ok(())
+        self.cookie_state.took();
+        debug!(driver_id = %self.driver_id, "quark cookie heartbeat ok");
+        Ok(())
+    }
 }
 
 fn check_quark_status(code: i64, status: i64, msg: Option<&str>) -> VfsResult<()> {
@@ -1273,7 +1320,7 @@ fn entry_to_meta(path: &VfsPath, entry: &QuarkEntry) -> EntryMeta {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use axum::extract::{Query, State};
     use axum::http::{HeaderMap, StatusCode};
@@ -1282,6 +1329,106 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
+
+    /// A Quark that counts how often it is asked about the Cookie, and answers as `dead` says.
+    async fn quark(dead: Arc<AtomicBool>) -> (String, Arc<AtomicUsize>) {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/1/clouddrive/member",
+                get(
+                    |State((probes, dead)): State<(Arc<AtomicUsize>, Arc<AtomicBool>)>| async move {
+                        probes.fetch_add(1, Ordering::SeqCst);
+                        if dead.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({ "status": 401 })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "status": 200, "code": 0 })),
+                        )
+                    },
+                ),
+            )
+            .with_state((Arc::clone(&probes), dead));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock quark");
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, probes)
+    }
+
+    fn cookie_config(heartbeat_interval_secs: Option<u64>) -> QuarkDriverConfig {
+        QuarkDriverConfig {
+            cookie: SecretString::new("__puus=kept-out-of-the-log"),
+            root_fid: None,
+            referer: None,
+            user_agent: None,
+            heartbeat_interval_secs,
+        }
+    }
+
+    async fn probes_reach(probes: &AtomicUsize, n: usize) -> bool {
+        for _ in 0..160 {
+            if probes.load(Ordering::SeqCst) >= n {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_started_driver_asks_about_its_cookie_at_once_and_then_every_interval() {
+        let (base, probes) = quark(Arc::new(AtomicBool::new(false))).await;
+        let driver =
+            QuarkDriver::with_api_base("quark-started", &cookie_config(Some(1)), base).unwrap();
+
+        // Built is not started: nothing is asked.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+
+        // Started: at once, so that a Cookie that died meanwhile is known of, then every
+        // interval.
+        driver.start();
+        assert!(
+            probes_reach(&probes, 3).await,
+            "asked at once and every interval"
+        );
+        assert!(driver.is_cookie_alive());
+
+        // Started again: one task still, not two.
+        driver.start();
+        let before = probes.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let again = probes.load(Ordering::SeqCst) - before;
+        assert!(again <= 2, "{again} probes in one interval: started twice");
+
+        // An interval of zero turns the periodic probe off; the one at the start is all.
+        let (base, probes) = quark(Arc::new(AtomicBool::new(false))).await;
+        let driver =
+            QuarkDriver::with_api_base("quark-once", &cookie_config(Some(0)), base).unwrap();
+        driver.start();
+        assert!(probes_reach(&probes, 1).await);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cookie_that_died_while_nothing_ran_is_known_of_as_soon_as_the_driver_starts() {
+        let (base, probes) = quark(Arc::new(AtomicBool::new(true))).await;
+        let driver =
+            QuarkDriver::with_api_base("quark-dead", &cookie_config(Some(60)), base).unwrap();
+
+        driver.start();
+        assert!(probes_reach(&probes, 1).await);
+        assert!(!driver.is_cookie_alive());
+    }
 
     #[derive(Clone)]
     struct MockQuarkState {

@@ -11,7 +11,7 @@ use crate::error::{VfsError, VfsResult};
 use crate::vfs::DriverCapabilities;
 
 const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
-const SECRET_REF_PREFIX: &str = "secret://";
+pub const SECRET_REF_PREFIX: &str = "secret://";
 
 /// Wrapper for sensitive credentials (tokens, keys, cookies) that never leaks raw values
 /// through `Debug` formatting or `Serialize` output.

@@ -25,7 +25,7 @@ use x_disk_cache::{
 };
 use x_disk_core::{
     derive_master_key, BlockCacheObserver, DriverFactory, GatewayAuth, SecretStore, SqlSecretStore,
-    VfsPath, VfsService,
+    StoredCredentials, VfsPath, VfsService,
 };
 use x_disk_drivers::{
     builtin_driver_schema_descriptors, create_local_driver, create_memory_driver,
@@ -693,6 +693,8 @@ async fn assemble(source: &SourceArgs) -> Result<Assembled, String> {
             let driver = driver_factory
                 .build_with_proxy(&pm.driver_id, &resolved_cfg, resolved_proxy.as_ref())
                 .map_err(|e| e.to_string())?;
+            // What its drive rotates is kept in the store the mount came from.
+            StoredCredentials::attach(driver.as_ref(), &pm.mount_path, Some(&store_arc));
             vfs.mount_with_proxy(mount_path.clone(), driver, pm.proxy_id.clone())
                 .map_err(|e| e.to_string())?;
             info!(

@@ -32,6 +32,7 @@ hex.workspace = true
 
 [dev-dependencies]
 x-disk-core = { path = "../x-disk-core", features = ["conformance"] }
+tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 axum.workspace = true
 http.workspace = true

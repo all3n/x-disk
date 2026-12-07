@@ -5,7 +5,7 @@ use bytes::{Bytes, BytesMut};
 use futures::{stream::BoxStream, StreamExt};
 use x_disk_spec::{
     BlockCacheStats, DriverCapabilities, DriverConfig, DriverKind, EntryMeta, ProxyProfile,
-    ReadRange, VfsError, VfsResult,
+    ReadRange, SecretString, VfsError, VfsResult,
 };
 
 use crate::path::VfsPath;
@@ -85,6 +85,21 @@ pub trait StorageDriver: Send + Sync {
     /// Drops any internal metadata / identity caches so subsequent operations revalidate against
     /// the backend. Invoked by the VFS forced-refresh path; stateless drivers may keep the default.
     async fn invalidate_cache(&self) {}
+
+    /// Begins what the driver does in the background. The VFS calls it when the driver is
+    /// mounted, and nothing calls it for a driver that is only built; what it began ends with
+    /// the driver (`vfs-semantics.md`, section 15).
+    fn start(&self) {}
+
+    /// Names where the driver hands a credential its drive replaced in place of one it was
+    /// built with, for the process to keep. Called before [`start`](Self::start).
+    fn set_credential_sink(&self, _sink: Arc<dyn CredentialSink>) {}
+}
+
+/// Where a driver hands a credential its drive replaced in place of one it was built with.
+pub trait CredentialSink: Send + Sync {
+    /// The drive replaced the credential of the mount's configuration field `field` by `value`.
+    fn rotated(&self, field: &str, value: SecretString);
 }
 
 /// Abstract factory invoked by the control plane (`x-disk-api`) to instantiate
