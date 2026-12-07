@@ -2495,7 +2495,7 @@ mod tests {
             &app,
             "MOVE",
             "/dav/demo/a.txt",
-            &[to_b.clone()],
+            std::slice::from_ref(&to_b),
             Body::empty(),
         )
         .await;
@@ -2575,7 +2575,7 @@ mod tests {
             &app,
             "COPY",
             "/dav/demo/c.txt",
-            &[to_b.clone()],
+            std::slice::from_ref(&to_b),
             Body::empty(),
         )
         .await;

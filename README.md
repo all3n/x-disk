@@ -85,6 +85,8 @@ cargo run -p x-disk-cli -- spec export --out-dir specs
 
 仓库根目录提供了统一项目管理脚本 [manager](./manager)（以及对应的 [Makefile](./Makefile) 快捷入口），可自动读取根目录 `.env`（可从 [.env.example](./.env.example) 复制）：
 
+构建需要 Rust 1.95 或更新版本。仓库根目录的 `rust-toolchain.toml` 固定为 1.95.0：rustup 在仓库目录内自动选用它，缺失时自动安装，机器上的默认工具链不受影响。
+
 ```bash
 cp .env.example .env
 

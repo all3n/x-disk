@@ -1,0 +1,5 @@
+# The toolchain the workspace is built and checked with: the one `rust-version` in Cargo.toml
+# names, so that what is built here is what the gate in CI proves. rustup installs it when it
+# is missing; the default toolchain of the machine is left alone.
+[toolchain]
+channel = "1.95.0"

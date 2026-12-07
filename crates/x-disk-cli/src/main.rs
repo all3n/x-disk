@@ -816,7 +816,7 @@ fn format_size(bytes: u64) -> String {
         ("KiB", 1 << 10),
     ];
     for (unit, scale) in BINARY {
-        if bytes >= scale && bytes % scale == 0 {
+        if bytes >= scale && bytes.is_multiple_of(scale) {
             return format!("{}{unit}", bytes / scale);
         }
     }
