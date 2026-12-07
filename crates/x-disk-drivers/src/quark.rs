@@ -21,7 +21,7 @@ use x_disk_spec::{
 #[cfg(test)]
 mod conformance;
 
-use crate::proxy::build_http_client;
+use crate::proxy::{build_http_client, request_failed};
 use crate::spool::{spool_body, StagingFile};
 
 const DEFAULT_QUARK_API_BASE: &str = "https://drive-pc.quark.cn";
@@ -348,7 +348,7 @@ impl QuarkDriver {
                 ])
                 .send()
                 .await
-                .map_err(|e| VfsError::Backend(format!("quark list failed: {e}")))?;
+                .map_err(|e| request_failed("quark list failed", e))?;
 
             let status = resp.status();
             if status.as_u16() == 401 || status.as_u16() == 403 {
@@ -366,7 +366,7 @@ impl QuarkDriver {
             let parsed: QuarkSortResp = resp
                 .json()
                 .await
-                .map_err(|e| VfsError::Backend(format!("quark list JSON invalid: {e}")))?;
+                .map_err(|e| request_failed("quark list JSON invalid", e))?;
             if let Err(err) =
                 check_quark_status(parsed.code, parsed.status, parsed.message.as_deref())
             {
@@ -487,11 +487,11 @@ impl QuarkDriver {
             }))
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark upload pre failed: {e}")))?;
+            .map_err(|e| request_failed("quark upload pre failed", e))?;
         let pre_parsed: QuarkGenericResp = pre_resp
             .json()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark upload pre JSON invalid: {e}")))?;
+            .map_err(|e| request_failed("quark upload pre JSON invalid", e))?;
         check_quark_status(
             pre_parsed.code,
             pre_parsed.status,
@@ -532,7 +532,7 @@ impl QuarkDriver {
         let put_resp = request
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark upload PUT failed: {e}")))?;
+            .map_err(|e| request_failed("quark upload PUT failed", e))?;
         if !put_resp.status().is_success() {
             return Err(VfsError::Backend(format!(
                 "quark upload PUT returned HTTP {}",
@@ -557,7 +557,7 @@ impl QuarkDriver {
             }))
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark upload finish failed: {e}")))?;
+            .map_err(|e| request_failed("quark upload finish failed", e))?;
         if !fin_resp.status().is_success() {
             return Err(VfsError::Backend(format!(
                 "quark upload finish returned HTTP {}",
@@ -637,7 +637,7 @@ impl QuarkDriver {
         let parsed: QuarkGenericResp = resp
             .json()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark rename JSON invalid: {e}")))?;
+            .map_err(|e| request_failed("quark rename JSON invalid", e))?;
         self.note_expiry(check_quark_status(
             parsed.code,
             parsed.status,
@@ -660,7 +660,7 @@ impl QuarkDriver {
         let parsed: QuarkGenericResp = resp
             .json()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark {kind} JSON invalid: {e}")))?;
+            .map_err(|e| request_failed(format!("quark {kind} JSON invalid"), e))?;
         self.note_expiry(check_quark_status(
             parsed.code,
             parsed.status,
@@ -691,7 +691,7 @@ impl QuarkDriver {
             let parsed: QuarkTaskResp = resp
                 .json()
                 .await
-                .map_err(|e| VfsError::Backend(format!("quark task JSON invalid: {e}")))?;
+                .map_err(|e| request_failed("quark task JSON invalid", e))?;
             self.note_expiry(check_quark_status(
                 parsed.code,
                 parsed.status,
@@ -729,7 +729,7 @@ impl QuarkDriver {
         let resp = request
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark {what} failed: {e}")))?;
+            .map_err(|e| request_failed(format!("quark {what} failed"), e))?;
         let status = resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
             self.mark_expired();
@@ -859,7 +859,7 @@ impl StorageDriver for QuarkDriver {
             .json(&serde_json::json!({ "fids": [entry.fid] }))
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark download URL request failed: {e}")))?;
+            .map_err(|e| request_failed("quark download URL request failed", e))?;
 
         let status = dl_resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
@@ -877,7 +877,7 @@ impl StorageDriver for QuarkDriver {
         let parsed: QuarkDownloadResp = dl_resp
             .json()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark download JSON invalid: {e}")))?;
+            .map_err(|e| request_failed("quark download JSON invalid", e))?;
         if let Err(err) = check_quark_status(parsed.code, parsed.status, parsed.message.as_deref())
         {
             if matches!(err, VfsError::AuthExpired(_)) {
@@ -900,7 +900,7 @@ impl StorageDriver for QuarkDriver {
             .header(RANGE, range_hdr)
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark stream download failed: {e}")))?;
+            .map_err(|e| request_failed("quark stream download failed", e))?;
 
         let stream_status = stream_resp.status();
         if stream_status.as_u16() == 401 || stream_status.as_u16() == 403 {
@@ -923,7 +923,7 @@ impl StorageDriver for QuarkDriver {
         let bytes = stream_resp
             .bytes()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark stream body failed: {e}")))?;
+            .map_err(|e| request_failed("quark stream body failed", e))?;
         let expected_len = (end - range.offset) as usize;
         if stream_status == reqwest::StatusCode::OK && bytes.len() > expected_len {
             let s = range.offset as usize;
@@ -1106,12 +1106,12 @@ impl StorageDriver for QuarkDriver {
             }))
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark mkdir failed: {e}")))?;
+            .map_err(|e| request_failed("quark mkdir failed", e))?;
 
         let parsed: QuarkGenericResp = resp
             .json()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark mkdir JSON invalid: {e}")))?;
+            .map_err(|e| request_failed("quark mkdir JSON invalid", e))?;
         check_quark_status(parsed.code, parsed.status, parsed.message.as_deref())?;
 
         let fid = parsed
@@ -1147,7 +1147,7 @@ impl StorageDriver for QuarkDriver {
             }))
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("quark delete failed: {e}")))?;
+            .map_err(|e| request_failed("quark delete failed", e))?;
 
         let status = resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
@@ -1193,7 +1193,7 @@ async fn run_heartbeat_probe(
         .header(USER_AGENT, user_agent)
         .send()
         .await
-        .map_err(|e| VfsError::Backend(format!("quark heartbeat failed: {e}")))?;
+        .map_err(|e| request_failed("quark heartbeat failed", e))?;
 
     let status = resp.status();
     if status.as_u16() == 401 || status.as_u16() == 403 {
@@ -1532,5 +1532,110 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), entries.len(), "entries must be unique");
         assert_eq!(*seen_pages.lock().await, vec!["1", "2", "3"]);
+    }
+
+    #[tokio::test]
+    async fn quark_failures_never_carry_credentials() {
+        use crate::test_support::{refused_address, serve};
+
+        const SECRET: &str = "SENTINEL-7f3a";
+
+        // The listing answers; every other call is hung up on, so that it fails on the way
+        // out.
+        let base = serve(Arc::new(|request: &str| {
+            if !request.starts_with("GET /1/clouddrive/file/sort") {
+                return None;
+            }
+            Some(
+                serde_json::json!({
+                    "status": 200,
+                    "code": 0,
+                    "data": {
+                        "list": [{
+                            "fid": "fid-file",
+                            "file_name": "clip.bin",
+                            "size": 10,
+                            "dir": false,
+                            "updated_at": 1700000000000_i64
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+        }))
+        .await;
+
+        let cfg = QuarkDriverConfig {
+            cookie: SecretString::new(format!("__pus={SECRET}")),
+            root_fid: Some("0".to_string()),
+            referer: None,
+            user_agent: None,
+            heartbeat_interval_secs: Some(0),
+        };
+        let root = VfsPath::parse("/").unwrap();
+        let file = VfsPath::parse("/clip.bin").unwrap();
+
+        let hung_up = QuarkDriver::with_api_base("quark-hung-up", &cfg, &base).unwrap();
+        let mut failures = vec![
+            hung_up
+                .read_range(
+                    &file,
+                    ReadRange {
+                        offset: 0,
+                        length: Some(10),
+                    },
+                )
+                .await
+                .map(|_| ()),
+            hung_up
+                .write(&file, Bytes::from_static(b"0123456789"))
+                .await
+                .map(|_| ()),
+            hung_up
+                .mkdir(&VfsPath::parse("/dir").unwrap())
+                .await
+                .map(|_| ()),
+            hung_up.delete(&file).await,
+            hung_up
+                .rename(&file, &VfsPath::parse("/renamed.bin").unwrap())
+                .await
+                .map(|_| ()),
+            hung_up
+                .copy(&file, &VfsPath::parse("/copied.bin").unwrap())
+                .await
+                .map(|_| ()),
+        ];
+
+        // Nothing answers.
+        let offline =
+            QuarkDriver::with_api_base("quark-offline", &cfg, refused_address().await).unwrap();
+        failures.push(offline.check_heartbeat().await);
+        failures.push(offline.list(&root).await.map(|_| ()));
+        failures.push(offline.delete(&file).await);
+
+        let mut texts = Vec::new();
+        for failure in failures {
+            let error = failure.expect_err("a call against this Quark must fail");
+            let text = error.to_string();
+            eprintln!("{text}");
+            assert!(!text.contains(SECRET), "{text}");
+            assert!(!text.contains("127.0.0.1"), "{text}");
+            texts.push(text);
+        }
+        for expected in [
+            "quark heartbeat failed",
+            "quark list failed",
+            "quark download URL request failed",
+            "quark upload pre failed",
+            "quark mkdir failed",
+            "quark delete failed",
+            "quark rename failed",
+            "quark copy failed",
+        ] {
+            assert!(
+                texts.iter().any(|text| text.contains(expected)),
+                "no failure from {expected}"
+            );
+        }
     }
 }

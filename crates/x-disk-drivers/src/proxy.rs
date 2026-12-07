@@ -1,3 +1,5 @@
+use std::fmt;
+
 use reqwest::{Client, NoProxy, Proxy};
 use x_disk_spec::{ProxyProfile, VfsError, VfsResult};
 
@@ -40,6 +42,28 @@ pub fn build_http_client(proxy: Option<&ProxyProfile>) -> VfsResult<Client> {
         .map_err(|err| VfsError::Internal(format!("failed to build proxied HTTP client: {err}")))
 }
 
+/// Says a request failed without saying where it was sent. The request library's own text
+/// names the address, and with most clouds that address carries the credential.
+pub(crate) fn request_failed(what: impl fmt::Display, err: reqwest::Error) -> VfsError {
+    VfsError::Backend(format!("{what}: {}", request_failure(err)))
+}
+
+/// The request library's account of a failed request and of each error behind it, without the
+/// address of the request.
+pub(crate) fn request_failure(err: reqwest::Error) -> String {
+    let err = err.without_url();
+    let mut text = String::new();
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(current) = cause {
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        text.push_str(&current.to_string());
+        cause = current.source();
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -70,6 +94,95 @@ mod tests {
             };
             let client = build_http_client(Some(&profile));
             assert!(client.is_ok(), "failed for protocol {protocol:?}");
+        }
+    }
+
+    /// A port nobody listens on: a request to it is refused before it leaves the machine.
+    async fn refused_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn request_failure_names_the_causes_but_not_the_address() {
+        const SECRET: &str = "SENTINEL-SECRET-7f3a";
+        let port = refused_port().await;
+        let client = Client::new();
+
+        // Answers `/plain` with a body that is not JSON and `/short` with less body than it
+        // announces.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let body = match buf.starts_with(b"GET /short") {
+                        true => &b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nnot json"[..],
+                        false => &b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot json"[..],
+                    };
+                    let _ = socket.write_all(body).await;
+                });
+            }
+        });
+
+        let mut failures = vec![
+            (
+                "connection refused",
+                client
+                    .get(format!(
+                        "http://127.0.0.1:{port}/rest/2.0/xpan/file?access_token=SENTINEL-TOKEN&client_secret={SECRET}"
+                    ))
+                    .send()
+                    .await
+                    .unwrap_err(),
+            ),
+            (
+                "credential in the userinfo",
+                client
+                    .get(format!("http://user:{SECRET}@127.0.0.1:{port}/"))
+                    .send()
+                    .await
+                    .unwrap_err(),
+            ),
+            (
+                "address cannot be parsed",
+                client
+                    .get(format!("http://user:{SECRET}@not a host/"))
+                    .send()
+                    .await
+                    .unwrap_err(),
+            ),
+        ];
+        let response = client.get(format!("{server}/plain")).send().await.unwrap();
+        failures.push((
+            "body is not JSON",
+            response.json::<serde_json::Value>().await.unwrap_err(),
+        ));
+        let response = client.get(format!("{server}/short")).send().await.unwrap();
+        failures.push(("body ends early", response.bytes().await.unwrap_err()));
+
+        let (what, err) = failures.remove(0);
+        let VfsError::Backend(text) = request_failed("baidu list failed", err) else {
+            panic!("{what} is not a backend error");
+        };
+        assert!(
+            text.starts_with("baidu list failed: error sending request: "),
+            "{what}: {text}"
+        );
+        assert!(
+            text.ends_with("Connection refused (os error 61)"),
+            "{what}: {text}"
+        );
+
+        assert_eq!(failures.len(), 4);
+        for (what, err) in failures {
+            let text = request_failure(err);
+            eprintln!("{what}: {text}");
+            assert!(!text.contains("SENTINEL"), "{what}: {text}");
+            assert!(!text.contains("127.0.0.1"), "{what}: {text}");
+            assert!(text.contains(": "), "{what} lost its causes: {text}");
         }
     }
 

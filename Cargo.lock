@@ -3722,6 +3722,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-subscriber",
  "utoipa",
  "x-disk-core",
  "x-disk-spec",
@@ -3847,6 +3848,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "x-disk-core",
  "x-disk-spec",
 ]

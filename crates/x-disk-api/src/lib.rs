@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -455,9 +456,7 @@ async fn exchange_google_oauth_code(
     {
         Ok(r) => r,
         Err(err) => {
-            return api_error_response(&VfsError::Backend(format!(
-                "请求 Google OAuth Token 接口失败: {err}"
-            )))
+            return api_error_response(&request_failed("请求 Google OAuth Token 接口失败", err))
         }
     };
 
@@ -465,10 +464,13 @@ async fn exchange_google_oauth_code(
     let payload: serde_json::Value = match resp.json().await {
         Ok(v) => v,
         Err(err) => {
-            return api_error_response(&VfsError::Backend(format!(
-                "解析 Google OAuth Token 响应失败 (HTTP {}): {err}",
-                status.as_u16()
-            )))
+            return api_error_response(&request_failed(
+                format!(
+                    "解析 Google OAuth Token 响应失败 (HTTP {})",
+                    status.as_u16()
+                ),
+                err,
+            ))
         }
     };
 
@@ -593,9 +595,7 @@ async fn exchange_baidu_oauth_code(
     {
         Ok(r) => r,
         Err(err) => {
-            return api_error_response(&VfsError::Backend(format!(
-                "请求百度 OAuth Token 接口失败: {err}"
-            )))
+            return api_error_response(&request_failed("请求百度 OAuth Token 接口失败", err))
         }
     };
 
@@ -603,10 +603,10 @@ async fn exchange_baidu_oauth_code(
     let payload: serde_json::Value = match resp.json().await {
         Ok(v) => v,
         Err(err) => {
-            return api_error_response(&VfsError::Backend(format!(
-                "解析百度 OAuth Token 响应失败 (HTTP {}): {err}",
-                status.as_u16()
-            )))
+            return api_error_response(&request_failed(
+                format!("解析百度 OAuth Token 响应失败 (HTTP {})", status.as_u16()),
+                err,
+            ))
         }
     };
 
@@ -1477,6 +1477,28 @@ pub async fn resolve_proxy_profile(
         .map(Some)
 }
 
+/// Says a request failed without saying where it was sent: the request library's own text
+/// names the address, and a Baidu token exchange puts the credential in it.
+fn request_failed(what: impl fmt::Display, err: reqwest::Error) -> VfsError {
+    VfsError::Backend(format!("{what}: {}", request_failure(err)))
+}
+
+/// The request library's account of a failed request and of each error behind it, without the
+/// address of the request.
+fn request_failure(err: reqwest::Error) -> String {
+    let err = err.without_url();
+    let mut text = String::new();
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(current) = cause {
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        text.push_str(&current.to_string());
+        cause = current.source();
+    }
+    text
+}
+
 fn build_api_http_client(
     proxy: Option<&ProxyProfile>,
     timeout: Duration,
@@ -2267,6 +2289,179 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(err_res.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    /// The log of this test binary, from the moment a test starts listening to it. A listener
+    /// for one thread alone loses what it is told while other threads log without one.
+    static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    /// Feeds the log of this test binary.
+    struct Log;
+
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            LOG.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
+        type Writer = Log;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            Log
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_are_logged_without_their_credentials() {
+        use base64::Engine as _;
+
+        const SECRET: &str = "SENTINEL-7f3a";
+        // The log listens for the rest of this test binary, spans included.
+        let _ = tracing_subscriber::fmt()
+            .with_writer(Log)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .with_ansi(false)
+            .try_init();
+        let heard_from = LOG.lock().unwrap().len();
+
+        let app = api_router(ApiState {
+            vfs: Arc::new(VfsService::new()),
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: None,
+            secret_store: None,
+            api_token: Some(SecretString::new(format!("{SECRET}-TOKEN"))),
+        });
+
+        // Every way there is to present the credential, and a wrong one.
+        let bearer = format!("Bearer {SECRET}-TOKEN");
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("user:{SECRET}-TOKEN"))
+        );
+        let cookie = format!("x_disk_session={SECRET}-COOKIE");
+        let wrong = format!("Bearer {SECRET}-WRONG");
+        let requests = [
+            ("GET", "/api/v1/health", bearer.as_str(), None),
+            ("GET", "/api/v1/fs/list?path=/", basic.as_str(), None),
+            (
+                "GET",
+                "/api/v1/mounts",
+                cookie.as_str(),
+                Some(cookie.clone()),
+            ),
+            ("GET", "/api/v1/mounts", wrong.as_str(), None),
+        ];
+        for (method, uri, authorization, cookie_header) in requests {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, authorization);
+            if let Some(cookie) = cookie_header {
+                request = request.header(header::COOKIE, cookie);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            eprintln!("{method} {uri} -> {}", response.status());
+        }
+        // The credential in a body, which the log never sees either.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "token": format!("{SECRET}-WRONG") }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let text = String::from_utf8_lossy(&LOG.lock().unwrap()[heard_from..]).into_owned();
+        assert!(
+            text.contains("/api/v1/health") && text.contains("control_plane_request"),
+            "nothing was captured: {text}"
+        );
+        assert!(!text.contains(SECRET), "{text}");
+    }
+
+    #[tokio::test]
+    async fn token_exchange_failures_do_not_carry_credentials() {
+        const SECRET: &str = "SENTINEL-7f3a";
+
+        // A port nothing listens on: the exchange fails on the way out.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let app = api_router(ApiState {
+            vfs: Arc::new(VfsService::new()),
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: None,
+            secret_store: None,
+            api_token: Some(SecretString::new("test-token")),
+        });
+
+        // Baidu takes the credential in the address, Google in the body.
+        let exchanges = [
+            (
+                "/api/v1/drivers/baidu/exchange-code",
+                serde_json::json!({
+                    "app_key": format!("{SECRET}-APP"),
+                    "secret_key": format!("{SECRET}-SECRET"),
+                    "code": format!("{SECRET}-CODE"),
+                    "token_uri": format!("http://{addr}/oauth/2.0/token")
+                }),
+            ),
+            (
+                "/api/v1/drivers/g_drive/exchange-code",
+                serde_json::json!({
+                    "client_id": format!("{SECRET}-CLIENT"),
+                    "client_secret": format!("{SECRET}-SECRET"),
+                    "code": format!("{SECRET}-CODE"),
+                    "token_uri": format!("http://{addr}/token")
+                }),
+            ),
+        ];
+        for (path, body) in exchanges {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header(header::AUTHORIZATION, "Bearer test-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let error: ApiError = serde_json::from_slice(&bytes).unwrap();
+            eprintln!("{path}: {}", error.message);
+            assert_eq!(error.code, "VFS_BACKEND_ERROR");
+            assert!(!error.message.contains(SECRET), "{path}: {}", error.message);
+            assert!(
+                !error.message.contains(&addr.to_string()),
+                "{path}: {}",
+                error.message
+            );
+        }
     }
 
     #[tokio::test]

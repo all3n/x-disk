@@ -15,6 +15,8 @@ pub mod registry;
 #[cfg(feature = "s3")]
 pub mod s3;
 mod spool;
+#[cfg(test)]
+mod test_support;
 
 #[cfg(feature = "baidu")]
 pub use baidu::{

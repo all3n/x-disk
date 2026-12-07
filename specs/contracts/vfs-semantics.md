@@ -26,6 +26,8 @@
 | `Backend` | `VFS_BACKEND_ERROR` | `502` | 上游网络或云盘接口异常 |
 | `Internal` | `VFS_INTERNAL_ERROR` | `500` | 内部状态或序列化错误 |
 
+**错误文本约束**：错误文本会进入 `ApiError.message` 与日志，不得携带任何凭据。请求库的错误文本会原样附带请求地址，而百度等网盘把 `access_token`、`client_secret`、`refresh_token` 放在查询串里。因此驱动与控制面向外发起的请求失败时，错误文本只保留调用名与失败原因链，**不得携带请求地址**。
+
 ## 3. 幂等性与读写边界
 
 - **`stat("/")`**：任何合规驱动必须支持对自身根路径 `/` 返回 `EntryKind::Directory` 元数据。
@@ -125,6 +127,15 @@
 - **比对方式**：Token 与会话 Cookie 的比较必须使用不因长度差异而短路的常数时间实现。
 - **不受影响**：驱动直链（`302` 到预签名 URL）由后端存储自行鉴权；CORS 预检请求不要求凭据。
 - **合规要求**：新增控制面接口默认受保护；只有 OpenAPI 契约中以 `security(())` 显式标注的接口才是公开接口，且必须有测试覆盖该约束。
+
+**浏览器同源隔离（Browser Same-Origin Isolation）**：控制台与 `/dav` 同源，控制台令牌存放于 `sessionStorage`，会话 Cookie 由浏览器自动携带。网盘里的文件内容由 `/dav` 在控制台的源下提供，不得在该源下作为页面执行：
+
+- `/dav` 的 `GET` / `HEAD` 文件响应一律携带 `X-Content-Type-Options: nosniff`，浏览器只按响应声明的 `Content-Type` 解释内容。
+- 声明类型会被浏览器当作页面执行、或可以转化为页面的文件（`text/html`、`application/xhtml+xml`、`image/svg+xml` 以及一切 `xml` 结尾的类型），**按响应的 `Content-Type` 判定、与文件名无关**，一律改为下载：`Content-Disposition: attachment` 并附 `Content-Security-Policy: sandbox`。
+- 图片、音视频、PDF 等其余类型保持内联，控制台的预览不受影响；`?download=1` 的行为不变（任何类型都强制下载）。
+- 走 `302` 直链的读取由后端存储所在的源提供内容，不在控制台的源内。
+- 控制台自身的静态响应携带 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: frame-ancestors 'none'` 与 `Referrer-Policy: no-referrer`，不得被任何页面嵌入。
+- 日志只记录请求方法与路径，不记录 `Authorization` 与 `Cookie` 请求头的值。
 
 ## 10. 分块预读缓存 (Block Read-Ahead Cache)
 

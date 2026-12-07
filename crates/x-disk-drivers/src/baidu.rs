@@ -20,7 +20,7 @@ use x_disk_spec::{
 #[cfg(test)]
 mod conformance;
 
-use crate::proxy::build_http_client;
+use crate::proxy::{build_http_client, request_failed};
 use crate::spool::{spool_body, StagingFile};
 
 const DEFAULT_BAIDU_OAUTH_ENDPOINT: &str = "https://openapi.baidu.com/oauth/2.0/token";
@@ -209,13 +209,13 @@ impl BaiduTokenManager {
             ])
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu oauth request failed: {e}")))?;
+            .map_err(|e| request_failed("baidu oauth request failed", e))?;
 
         let status = resp.status();
         let body = resp
             .text()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu oauth body read failed: {e}")))?;
+            .map_err(|e| request_failed("baidu oauth body read failed", e))?;
 
         let err_parsed = serde_json::from_str::<BaiduOAuthError>(&body).ok();
         let err_code = err_parsed.as_ref().and_then(|e| e.error.as_deref());
@@ -406,7 +406,7 @@ impl BaiduDriver {
                 ])
                 .send()
                 .await
-                .map_err(|e| VfsError::Backend(format!("baidu list failed: {e}")))?;
+                .map_err(|e| request_failed("baidu list failed", e))?;
 
             let status = resp.status();
             if status.as_u16() == 401 {
@@ -422,7 +422,7 @@ impl BaiduDriver {
             let parsed: BaiduListResp = resp
                 .json()
                 .await
-                .map_err(|e| VfsError::Backend(format!("baidu list JSON invalid: {e}")))?;
+                .map_err(|e| request_failed("baidu list JSON invalid", e))?;
             map_baidu_errno(parsed.errno, path.as_str())?;
 
             let page_len = parsed.list.len();
@@ -504,7 +504,7 @@ impl BaiduDriver {
             ])
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu filemetas failed: {e}")))?;
+            .map_err(|e| request_failed("baidu filemetas failed", e))?;
 
         let status = resp.status();
         if status.as_u16() == 401 {
@@ -522,7 +522,7 @@ impl BaiduDriver {
         let parsed: BaiduFileMetasResp = resp
             .json()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu filemetas JSON invalid: {e}")))?;
+            .map_err(|e| request_failed("baidu filemetas JSON invalid", e))?;
         map_baidu_errno(parsed.errno, "filemetas")?;
 
         let raw_dlink = parsed
@@ -550,7 +550,7 @@ impl BaiduDriver {
             .header(RANGE, range_hdr)
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu range read failed: {e}")))?;
+            .map_err(|e| request_failed("baidu range read failed", e))?;
 
         let status = resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
@@ -572,7 +572,7 @@ impl BaiduDriver {
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu chunk body failed: {e}")))?;
+            .map_err(|e| request_failed("baidu chunk body failed", e))?;
         let expected_len = (end_inclusive - start + 1) as usize;
         if status == reqwest::StatusCode::OK && bytes.len() > expected_len {
             let s = start as usize;
@@ -777,12 +777,12 @@ impl StorageDriver for BaiduDriver {
             .form(&[("path", remote.as_str()), ("isdir", "1"), ("rtype", "0")])
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu mkdir failed: {e}")))?;
+            .map_err(|e| request_failed("baidu mkdir failed", e))?;
 
         let parsed: BaiduErrnoResp = resp
             .json()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu mkdir JSON invalid: {e}")))?;
+            .map_err(|e| request_failed("baidu mkdir JSON invalid", e))?;
         map_baidu_errno(parsed.errno, path.as_str())?;
 
         let entry = BaiduEntry {
@@ -822,12 +822,12 @@ impl StorageDriver for BaiduDriver {
             .form(&[("async", "0"), ("filelist", filelist.as_str())])
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu delete failed: {e}")))?;
+            .map_err(|e| request_failed("baidu delete failed", e))?;
 
         let parsed: BaiduErrnoResp = resp
             .json()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu delete JSON invalid: {e}")))?;
+            .map_err(|e| request_failed("baidu delete JSON invalid", e))?;
         map_baidu_errno(parsed.errno, path.as_str())?;
 
         if entry.is_dir {
@@ -899,11 +899,11 @@ impl BaiduDriver {
             ])
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu precreate failed: {e}")))?;
+            .map_err(|e| request_failed("baidu precreate failed", e))?;
         let pre_parsed: BaiduErrnoResp = pre_resp
             .json()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu precreate JSON invalid: {e}")))?;
+            .map_err(|e| request_failed("baidu precreate JSON invalid", e))?;
         map_baidu_errno(pre_parsed.errno, path.as_str())?;
         let uploadid = pre_parsed
             .uploadid
@@ -933,7 +933,7 @@ impl BaiduDriver {
                 .body(multipart_body(&block))
                 .send()
                 .await
-                .map_err(|e| VfsError::Backend(format!("baidu upload failed: {e}")))?;
+                .map_err(|e| request_failed("baidu upload failed", e))?;
             if !up_resp.status().is_success() {
                 return Err(VfsError::Backend(format!(
                     "baidu superfile2 returned HTTP {}",
@@ -958,11 +958,11 @@ impl BaiduDriver {
             ])
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu create failed: {e}")))?;
+            .map_err(|e| request_failed("baidu create failed", e))?;
         let created: BaiduErrnoResp = create_resp
             .json()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu create JSON invalid: {e}")))?;
+            .map_err(|e| request_failed("baidu create JSON invalid", e))?;
         map_baidu_errno(created.errno, path.as_str())?;
 
         let entry = BaiduEntry {
@@ -1008,7 +1008,7 @@ impl BaiduDriver {
             .form(&[("filelist", filelist.as_str())])
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu {opera} failed: {e}")))?;
+            .map_err(|e| request_failed(format!("baidu {opera} failed"), e))?;
 
         let status = resp.status();
         if status.as_u16() == 401 {
@@ -1020,7 +1020,7 @@ impl BaiduDriver {
         let parsed: BaiduFilemanagerResp = resp
             .json()
             .await
-            .map_err(|e| VfsError::Backend(format!("baidu {opera} JSON invalid: {e}")))?;
+            .map_err(|e| request_failed(format!("baidu {opera} JSON invalid"), e))?;
         map_baidu_errno(parsed.errno, to.as_str())?;
         for info in &parsed.info {
             // A failed entry hides behind the request-wide `errno` being zero.
@@ -1509,5 +1509,137 @@ mod tests {
         let requests = seen.lock().await.clone();
         assert_eq!(requests.len(), 2, "one request per page, nothing else");
         assert!(requests.iter().all(|(dir, _)| dir == "/apps/x-disk/big"));
+    }
+
+    #[tokio::test]
+    async fn baidu_failures_never_carry_credentials() {
+        use crate::test_support::{refused_address, serve};
+
+        const SECRET: &str = "SENTINEL-7f3a";
+
+        // The token endpoint, the listing and the first step of an upload answer. Every other
+        // call is hung up on, so that it fails on the way out, with the credential in its
+        // address.
+        let base = serve(Arc::new(|request: &str| {
+            let body = if request.starts_with("GET /oauth/token") {
+                serde_json::json!({
+                    "access_token": format!("{SECRET}-ACCESS"),
+                    "expires_in": 3600
+                })
+            } else if request.starts_with("GET /rest/2.0/xpan/file?")
+                && request.contains("method=list")
+            {
+                serde_json::json!({
+                    "errno": 0,
+                    "list": [{
+                        "fs_id": 42,
+                        "server_filename": "demo.bin",
+                        "size": 10,
+                        "isdir": 0,
+                        "server_mtime": 1700000000,
+                        "md5": "abc"
+                    }]
+                })
+            } else if request.starts_with("POST /rest/2.0/xpan/file?")
+                && request.contains("method=precreate")
+            {
+                serde_json::json!({ "errno": 0, "uploadid": "up-1" })
+            } else {
+                return None;
+            };
+            Some(body.to_string())
+        }))
+        .await;
+
+        // Every credential is a sentinel, so that one is recognized wherever it shows up.
+        let cfg = BaiduDriverConfig {
+            app_key: format!("{SECRET}-APP"),
+            secret_key: SecretString::new(format!("{SECRET}-SECRET")),
+            refresh_token: SecretString::new(format!("{SECRET}-REFRESH")),
+            root_path: None,
+            user_agent: None,
+            chunk_size_bytes: None,
+            concurrency: None,
+        };
+        let root = VfsPath::parse("/").unwrap();
+        let file = VfsPath::parse("/demo.bin").unwrap();
+
+        let hung_up = BaiduDriver::with_endpoints(
+            "baidu-hung-up",
+            &cfg,
+            format!("{base}/oauth/token"),
+            &base,
+            &base,
+        )
+        .unwrap();
+        let mut failures = vec![
+            hung_up
+                .read_range(
+                    &file,
+                    ReadRange {
+                        offset: 0,
+                        length: Some(10),
+                    },
+                )
+                .await
+                .map(|_| ()),
+            hung_up
+                .write(&file, Bytes::from_static(b"0123456789"))
+                .await
+                .map(|_| ()),
+            hung_up
+                .mkdir(&VfsPath::parse("/dir").unwrap())
+                .await
+                .map(|_| ()),
+            hung_up.delete(&file).await,
+            hung_up
+                .rename(&file, &VfsPath::parse("/renamed.bin").unwrap())
+                .await
+                .map(|_| ()),
+            hung_up
+                .copy(&file, &VfsPath::parse("/copied.bin").unwrap())
+                .await
+                .map(|_| ()),
+        ];
+
+        // Nothing answers, then only the token endpoint does.
+        let dead = refused_address().await;
+        let offline =
+            BaiduDriver::with_endpoints("baidu-offline", &cfg, &dead, &dead, &dead).unwrap();
+        failures.push(offline.list(&root).await.map(|_| ()));
+        let half_online = BaiduDriver::with_endpoints(
+            "baidu-half-online",
+            &cfg,
+            format!("{base}/oauth/token"),
+            &dead,
+            &dead,
+        )
+        .unwrap();
+        failures.push(half_online.list(&root).await.map(|_| ()));
+
+        let mut texts = Vec::new();
+        for failure in failures {
+            let error = failure.expect_err("a call against this Baidu must fail");
+            let text = error.to_string();
+            eprintln!("{text}");
+            assert!(!text.contains(SECRET), "{text}");
+            assert!(!text.contains("127.0.0.1"), "{text}");
+            texts.push(text);
+        }
+        for expected in [
+            "baidu oauth request failed",
+            "baidu list failed",
+            "baidu filemetas failed",
+            "baidu upload failed",
+            "baidu mkdir failed",
+            "baidu delete failed",
+            "baidu move failed",
+            "baidu copy failed",
+        ] {
+            assert!(
+                texts.iter().any(|text| text.contains(expected)),
+                "no failure from {expected}"
+            );
+        }
     }
 }

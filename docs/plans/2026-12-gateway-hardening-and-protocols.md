@@ -1,6 +1,6 @@
 # 里程碑 7–16：网关加固与多协议支持
 
-> 状态：进行中，已完成 M7。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
+> 状态：进行中，已完成 M7、M8。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
 > 文中的行号以该提交为准；实现时以函数名为准。
 
 ## 1. 背景
@@ -73,37 +73,44 @@
 - 三条竞争各有一条确定性测试：flush 对 unlink、release 对 unlink、flush 对 rename 覆盖，断言结束后对象不存在。
 - 现有文件系统测试全部通过。
 
-### M8 凭据与同源安全
+### M8 凭据与同源安全（已完成）
 
-**请求错误带出 URL。** 百度驱动的令牌刷新用 GET，`client_secret` 与 `refresh_token` 放在查询串里（`crates/x-disk-drivers/src/baidu.rs:201-212`）；网盘接口的 `access_token` 也在 URL 里（`baidu.rs:399-409`、`499-507`）。请求失败时直接把请求库的错误格式化进返回值（`baidu.rs` 约 24 处、`quark.rs` 约 19 处、`gdrive.rs` 约 11 处），而 reqwest 的错误文本包含完整 URL。全仓库没有调用 `without_url()`。这违反 AGENTS.md 的凭据红线。
+**请求错误带出 URL。** 百度驱动的令牌刷新用 GET，`client_secret` 与 `refresh_token` 放在查询串里（`crates/x-disk-drivers/src/baidu.rs`，`BaiduTokenManager::force_refresh`）；网盘接口的 `access_token` 也在 URL 里。请求失败时直接把请求库的错误格式化进返回值，而 reqwest 的错误文本包含完整 URL。这违反 AGENTS.md 的凭据红线。
 
-方案：
+做法：
 
-- `x-disk-spec` 提供统一的请求错误转换：去掉 URL，只留错误类别与上下文。所有驱动与 API 改用它。
-- 百度令牌刷新改为 POST 表单，与 Google 分支一致（`crates/x-disk-api/src/lib.rs:444-452`）。GET 加查询串在 `all3n/diskfly` 里是生产可用的；POST 是否被百度接受、要不要带 `openapi=xpansdk` 参数（diskfly 带，x-disk 不带），两份代码都没验证过。切换之前用真实应用各验证一次，再用 `vfs-conformance` 的 mock 固化。
-- `access_token` 是百度接口规定的位置，无法挪走，靠去掉 URL 兜底。
-
-刷新与重试本身的问题（失败后不重试、轮换的令牌不落库、没有退避重试）放在 M16。
-
-**`exchange-code` 把密钥放在查询串里。** `exchange_baidu_oauth_code` 用 GET 加查询参数发送 `client_secret` 与授权码，失败时把含 URL 的错误返回给调用方（`crates/x-disk-api/src/lib.rs:582-599`）。改 POST 表单；OpenAPI 的请求与响应类型不变，导出后 `specs/` 无差异。
-
-**`/dav` 在控制台的源下内联渲染可执行内容。** `detect_content_type()`（`crates/x-disk-proto-webdav/src/lib.rs:444` 起）把 `.html`、`.svg` 等按原类型内联返回，没有 CSP、`nosniff` 或沙箱头。控制台与 `/dav` 同源，令牌存放在 `sessionStorage`（`web/src/api/client.ts:37`），另有会话 Cookie。网盘里任何一个 HTML 或 SVG 文件被浏览器打开，其中的脚本就在控制台的源下运行，等同于交出控制面。
-
-方案：
-
-- 对可执行的内容类型（HTML、SVG、XML、XHTML）默认返回 `Content-Disposition: attachment`、`X-Content-Type-Options: nosniff` 和 `Content-Security-Policy: sandbox`。
-- 图片、音视频、PDF 保持内联，控制台的预览链接（`web/src/api/client.ts:263`）不受影响；`?download=1` 行为不变。
-- 控制台自身的响应（`crates/x-disk-cli/src/main.rs:799-848`）补上 `nosniff`、`frame-ancestors 'none'` 与 referrer-policy。
-
-契约：`vfs-semantics.md` 第 9 节增补“浏览器同源隔离”。
-
-**日志脱敏加回归测试。** 现在 TraceLayer 只记录方法与路径（`crates/x-disk-api/src/lib.rs:170-186`），符合红线。补一条测试锁住它：带 `Authorization` 与 `Cookie` 的请求，日志输出不含二者的值。
+- 转换函数 `request_failed` / `request_failure` 放在 `x-disk-drivers`（`proxy.rs`）、`x-disk-api`、`x-disk-cli` 三处，都是私有的，内容一致：去掉请求地址，保留调用名和失败原因链（连接被拒、DNS、TLS 等）。原计划放在 `x-disk-spec`，但 `x-disk-spec` 与 `x-disk-core` 都不依赖 HTTP 客户端，为一个函数引入 reqwest 不合适；API 与驱动之间又不能互相依赖，所以各放一份，每份都有测试锁住。
+- 改动范围：驱动 41 处（百度 19、夸克 18、Google 4）、API 两个换令牌接口 4 处、CLI 连接控制面 4 处。
+- 实测发现（reqwest 0.12.28）：只有 `.send()` 失败的错误带 URL，`.json()`、`.bytes()`、`.text()` 的错误本来不带。真正的泄漏点全部在 `.send()`。
+- 百度换令牌保持 GET。百度官方文档（<https://openauth.baidu.com/doc/doc.html> 与网盘开放平台的授权码模式文档）只给出 GET 加查询串的写法，没有说明是否接受 POST 表单；POST 是否可用需要用真实应用验证一次，在此之前不切，`exchange_baidu_oauth_code` 同理。靠去掉 URL 兜底：`access_token` 在 URL 里是百度接口规定的位置，无法挪走。
+- 没有处理的：OpenDAL 的错误文本自带请求 URL（`context: { url: … }` 与 `source: … for url (…)`）。x-disk 里只有 S3 与 Google Drive 走 OpenDAL，这两者的 URL 不含凭据（签名与令牌都在请求头），所以这次不动；以后接入把凭据放在 URL 里的 OpenDAL 后端之前要先处理。
 
 验收：
 
-- `vfs-conformance` 用哨兵值充当凭据，遍历各条错误路径，断言错误文本不含哨兵子串。
-- 每种内容类型都有响应头单测；控制台预览手动检查一遍。
-- 带鉴权头的请求，日志断言通过。
+- `x-disk-drivers` 新增线级测试服务器 `test_support`：该成功的请求正常应答，其余请求直接挂断，让每个调用都在发送阶段失败。`baidu_failures_never_carry_credentials` 走完 8 条路径（换令牌、列表、filemetas、分片上传、建目录、删除、移动、复制），夸克 9 条，Google 6 条，断言错误文本既不含哨兵凭据也不含请求地址。把 `request_failure` 改回原样后，百度与夸克的测试立即失败。
+- API：`token_exchange_failures_do_not_carry_credentials`；CLI：`a_failed_server_request_is_reported_without_its_address`。
+
+刷新与重试本身的问题（失败后不重试、轮换的令牌不落库、没有退避重试）放在 M16。
+
+**`/dav` 在控制台的源下内联渲染可执行内容。** `detect_content_type()`（`crates/x-disk-proto-webdav/src/lib.rs`）把 `.html`、`.svg` 等按原类型内联返回，没有 CSP、`nosniff` 或沙箱头。控制台与 `/dav` 同源，令牌存放在 `sessionStorage`（`web/src/api/client.ts`），另有会话 Cookie。网盘里任何一个 HTML 或 SVG 文件被浏览器打开，其中的脚本就在控制台的源下运行，等同于交出控制面。
+
+做法：
+
+- `describe_file` 负责文件响应的头。所有文件响应带 `X-Content-Type-Options: nosniff`，浏览器只按响应声明的类型解释内容。
+- 按响应的 `Content-Type` 判定是否会作为页面执行，驱动声明的类型优先、与文件名无关：`text/html`、`application/xhtml+xml`、`image/svg+xml` 以及一切以 `xml` 结尾的类型，改为 `Content-Disposition: attachment` 并附 `Content-Security-Policy: sandbox`。
+- 图片、音视频、PDF、文本保持内联，`?download=1` 行为不变，`302` 直链不受影响。
+- 控制台自身的静态响应补上 `nosniff`、`Content-Security-Policy: frame-ancestors 'none'` 与 `Referrer-Policy: no-referrer`。只加在控制台的响应上，没有做成全局：控制台用 `<iframe>` 预览 PDF，全局的 `frame-ancestors 'none'` 会把它挡掉。
+- 控制台里渲染网盘内容的地方（Markdown 预览、HTML 预览）已经过 DOMPurify，没有改动。
+
+验收：`what_opens_as_a_page_is_handed_over_as_a_download` 覆盖 13 种文件各自的 GET、HEAD、Range 响应，包括“名字叫 `.pdf` 但类型是 `text/html`”和反过来的情况；`console_answers_cannot_be_framed_or_mistyped` 覆盖控制台的响应头。
+
+**日志脱敏加回归测试。** TraceLayer 只记录方法与路径，WebDAV 的 span 也只有方法与路径，符合红线。控制面与 WebDAV 各补一条 `requests_are_logged_without_their_credentials`：带 `Authorization`（Bearer、Basic）与 `Cookie` 的请求走一遍，把日志连同 span 字段收进缓冲区，断言不含凭据值。临时往日志里加一行打印请求头，两条测试都会失败。
+
+写测试时踩到的坑：tracing 对“某个日志点要不要记录”的判断是按进程缓存的。只给当前线程装订阅器时，其他测试线程同时在打日志会把缓存改回“不记录”，捕获为空，且时过时不过。改成给整个测试二进制装一次全局订阅器（`try_init`）之后稳定。
+
+契约：`vfs-semantics.md` 第 2 节增补“错误文本约束”，第 9 节增补“浏览器同源隔离”。
+
+顺带发现、另行处理：夸克驱动的 `delete` 只看 HTTP 状态码、不读响应体，而夸克拒绝删除时返回的是 200 加非零 `code`，被拒绝的删除会被当成成功。
 
 ### M10 WebDAV Class 2
 

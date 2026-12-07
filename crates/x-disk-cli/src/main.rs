@@ -843,6 +843,11 @@ async fn serve_web_static(State(root): State<Arc<PathBuf>>, uri: Uri) -> Respons
         .status(AxumStatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, cache_control)
+        // The console holds the API token: nothing may put it in a frame, and its files are
+        // what their type says they are.
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'")
+        .header(header::REFERRER_POLICY, "no-referrer")
         .body(Body::from(bytes))
         .unwrap_or_else(|_| AxumStatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -863,6 +868,22 @@ fn build_request(
     }
 }
 
+/// The HTTP library's account of a failed request and of each error behind it, without the
+/// address of the request, which names the server the way the user wrote it.
+fn request_failure(err: reqwest::Error) -> String {
+    let err = err.without_url();
+    let mut text = String::new();
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(current) = cause {
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        text.push_str(&current.to_string());
+        cause = current.source();
+    }
+    text
+}
+
 async fn send_json<T: serde::de::DeserializeOwned>(
     req: RequestBuilder,
     expected: &[StatusCode],
@@ -870,12 +891,12 @@ async fn send_json<T: serde::de::DeserializeOwned>(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("failed to connect to x-disk server: {e}"))?;
+        .map_err(|e| format!("failed to connect to x-disk server: {}", request_failure(e)))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("failed to read server response: {e}"))?;
+        .map_err(|e| format!("failed to read server response: {}", request_failure(e)))?;
     if !expected.contains(&status) {
         return Err(format_server_error(status, &body));
     }
@@ -886,12 +907,12 @@ async fn send_empty(req: RequestBuilder, expected: &[StatusCode]) -> Result<(), 
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("failed to connect to x-disk server: {e}"))?;
+        .map_err(|e| format!("failed to connect to x-disk server: {}", request_failure(e)))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("failed to read server response: {e}"))?;
+        .map_err(|e| format!("failed to read server response: {}", request_failure(e)))?;
     if !expected.contains(&status) {
         return Err(format_server_error(status, &body));
     }
@@ -1496,6 +1517,64 @@ mod tests {
             .into_iter()
             .collect();
         console_predicate().should_compress(&response(status, &headers, Bytes::from_static(LARGE)))
+    }
+
+    #[tokio::test]
+    async fn console_answers_cannot_be_framed_or_mistyped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><title>x-disk</title>",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("assets")).unwrap();
+        std::fs::write(dir.path().join("assets/app.js"), "console.log(1)").unwrap();
+        // The handler only serves what it finds under the root it was given.
+        let root = Arc::new(std::fs::canonicalize(dir.path()).unwrap());
+
+        for (asked, mime) in [("/", "text/html"), ("/assets/app.js", "text/javascript")] {
+            let response = serve_web_static(State(Arc::clone(&root)), asked.parse().unwrap()).await;
+            assert_eq!(response.status(), AxumStatusCode::OK, "{asked}");
+            let headers = response.headers();
+            assert_eq!(headers[header::CONTENT_TYPE], mime, "{asked}");
+            assert_eq!(
+                headers[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff",
+                "{asked}"
+            );
+            assert_eq!(
+                headers[header::CONTENT_SECURITY_POLICY],
+                "frame-ancestors 'none'",
+                "{asked}"
+            );
+            assert_eq!(headers[header::REFERRER_POLICY], "no-referrer", "{asked}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_server_request_is_reported_without_its_address() {
+        // A port nothing listens on.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = ClientOpts {
+            server: format!("http://user:SENTINEL@{addr}"),
+            token: Some("SENTINEL".to_string()),
+        };
+        let request = build_request(
+            &Client::new(),
+            &client,
+            Method::GET,
+            "/api/v1/health?key=SENTINEL",
+        );
+        let error = send_empty(request, &[StatusCode::OK]).await.unwrap_err();
+        assert!(
+            error.starts_with("failed to connect to x-disk server: "),
+            "{error}"
+        );
+        assert!(!error.contains("SENTINEL"), "{error}");
+        assert!(!error.contains(&addr.to_string()), "{error}");
     }
 
     #[test]

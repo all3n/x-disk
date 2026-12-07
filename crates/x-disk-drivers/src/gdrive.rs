@@ -22,7 +22,7 @@ use x_disk_spec::{
 };
 
 use crate::opendal_adapter::{map_opendal_err, OpenDalDriver};
-use crate::proxy::build_http_client;
+use crate::proxy::{build_http_client, request_failed};
 use crate::spool::{spool_body, StagingFile};
 
 const DEFAULT_GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
@@ -140,13 +140,13 @@ impl OAuthTokenManager {
             ])
             .send()
             .await
-            .map_err(|e| VfsError::Backend(format!("oauth token request failed: {e}")))?;
+            .map_err(|e| request_failed("oauth token request failed", e))?;
 
         let status = resp.status();
         let body = resp
             .text()
             .await
-            .map_err(|e| VfsError::Backend(format!("oauth token body read failed: {e}")))?;
+            .map_err(|e| request_failed("oauth token body read failed", e))?;
 
         if !status.is_success() {
             let parsed = serde_json::from_str::<OAuthErrorResponse>(&body).ok();
@@ -543,7 +543,7 @@ impl GDriveDriver {
             let resp = request
                 .send()
                 .await
-                .map_err(|e| VfsError::Backend(format!("google drive request failed: {e}")))?;
+                .map_err(|e| request_failed("google drive request failed", e))?;
             if refreshed || !matches!(resp.status().as_u16(), 401 | 403) {
                 return Ok(resp);
             }
@@ -562,7 +562,7 @@ impl GDriveDriver {
         }
         resp.bytes()
             .await
-            .map_err(|e| VfsError::Backend(format!("google drive response body failed: {e}")))
+            .map_err(|e| request_failed("google drive response body failed", e))
     }
 
     /// Decodes the `File` resource a successful create, upload or rewrite answers with.
@@ -3482,5 +3482,96 @@ mod tests {
                 .unwrap(),
             Bytes::from_static(b"leaf")
         );
+    }
+
+    #[tokio::test]
+    async fn gdrive_failures_never_carry_credentials() {
+        use crate::test_support::{refused_address, serve};
+
+        const SECRET: &str = "SENTINEL-7f3a";
+
+        // The token endpoint answers; every other call is hung up on.
+        let base = serve(Arc::new(|request: &str| {
+            if !request.starts_with("POST /token") {
+                return None;
+            }
+            Some(
+                serde_json::json!({
+                    "access_token": format!("{SECRET}-ACCESS"),
+                    "expires_in": 3600
+                })
+                .to_string(),
+            )
+        }))
+        .await;
+
+        // Every credential is a sentinel, so that one is recognized wherever it shows up.
+        let cfg = GDriveDriverConfig {
+            client_id: format!("{SECRET}-CLIENT"),
+            client_secret: SecretString::new(format!("{SECRET}-SECRET")),
+            refresh_token: SecretString::new(format!("{SECRET}-REFRESH")),
+            root_folder_id: None,
+        };
+        let offline = OAuthTokenManager::with_endpoint(&cfg, refused_address().await);
+        let mut failures = vec![offline.access_token().await.map(|_| ())];
+
+        let dead = refused_address().await;
+        let http = reqwest::Client::new();
+        let half_online = GDriveDriver::with_components(
+            "gdrive-half-online",
+            &cfg,
+            format!("{base}/token"),
+            dead,
+            http.clone(),
+            HttpClient::with(MockGoogleFetcher {
+                inner: http,
+                base: base.clone(),
+            }),
+        )
+        .unwrap();
+        let root = VfsPath::parse("/").unwrap();
+        let file = VfsPath::parse("/clip.bin").unwrap();
+        let mut more = vec![
+            half_online.list(&root).await.map(|_| ()),
+            half_online.stat(&file).await.map(|_| ()),
+            half_online
+                .read_range(
+                    &file,
+                    ReadRange {
+                        offset: 0,
+                        length: Some(10),
+                    },
+                )
+                .await
+                .map(|_| ()),
+            half_online
+                .write(&file, Bytes::from_static(b"0123456789"))
+                .await
+                .map(|_| ()),
+            half_online
+                .mkdir(&VfsPath::parse("/dir").unwrap())
+                .await
+                .map(|_| ()),
+        ];
+        failures.append(&mut more);
+
+        let mut texts = Vec::new();
+        for failure in failures {
+            let error = failure.expect_err("a call against this Drive must fail");
+            let text = error.to_string();
+            eprintln!("{text}");
+            assert!(!text.contains(SECRET), "{text}");
+            // OpenDAL describes its own failures itself; the native calls do not name addresses.
+            if text.contains("google drive request failed") {
+                assert!(!text.contains("127.0.0.1"), "{text}");
+            }
+            texts.push(text);
+        }
+        for expected in ["oauth token request failed", "google drive request failed"] {
+            assert!(
+                texts.iter().any(|text| text.contains(expected)),
+                "no failure from {expected}"
+            );
+        }
     }
 }

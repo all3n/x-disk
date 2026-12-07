@@ -206,8 +206,6 @@ async fn handle_get_or_head(
 
     let total = meta.size;
     let content_type = detect_content_type(&meta);
-    let etag_header = meta.etag.as_ref().map(|e| format!("\"{e}\""));
-    let content_disposition = force_download.then(|| build_attachment_disposition(&meta.name));
 
     if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         let Some((start, end)) = parse_byte_range(range_hdr, total) else {
@@ -220,42 +218,77 @@ async fn handle_get_or_head(
         let length = end - start + 1;
         let body = response_body(state, vfs_path, head_only, start, length);
 
-        let mut builder = Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_TYPE, &content_type)
-            .header(
-                header::CONTENT_RANGE,
-                format!("bytes {start}-{end}/{total}"),
-            )
-            .header(header::CONTENT_LENGTH, length.to_string());
-        if let Some(etag) = &etag_header {
-            builder = builder.header(header::ETAG, etag);
-        }
-        if let Some(disp) = &content_disposition {
-            builder = builder.header(header::CONTENT_DISPOSITION, disp);
-        }
-        return builder
-            .body(body)
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return describe_file(
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total}"),
+                )
+                .header(header::CONTENT_LENGTH, length.to_string()),
+            &meta,
+            &content_type,
+            force_download,
+        )
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
     let body = response_body(state, vfs_path, head_only, 0, total);
 
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
+    describe_file(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, total.to_string()),
+        &meta,
+        &content_type,
+        force_download,
+    )
+    .body(body)
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Names the file in the answer and says how a browser may take it. `/dav` sits in the
+/// console's own origin with the console's token at hand, so a file that would open as a page,
+/// and so run whatever is in it, is handed over as a download instead.
+fn describe_file(
+    builder: http::response::Builder,
+    meta: &EntryMeta,
+    content_type: &str,
+    force_download: bool,
+) -> http::response::Builder {
+    let builder = builder
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_TYPE, &content_type)
-        .header(header::CONTENT_LENGTH, total.to_string());
-    if let Some(etag) = &etag_header {
-        builder = builder.header(header::ETAG, etag);
+        .header(header::CONTENT_TYPE, content_type)
+        // The browser goes by the type named here and does not guess another one.
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    let builder = match &meta.etag {
+        Some(etag) => builder.header(header::ETAG, format!("\"{etag}\"")),
+        None => builder,
+    };
+    if force_download || opens_as_a_page(content_type) {
+        builder
+            .header(
+                header::CONTENT_DISPOSITION,
+                build_attachment_disposition(&meta.name),
+            )
+            // For whatever still opens one of these, a page without origin, scripts or forms.
+            .header(header::CONTENT_SECURITY_POLICY, "sandbox")
+    } else {
+        builder
     }
-    if let Some(disp) = &content_disposition {
-        builder = builder.header(header::CONTENT_DISPOSITION, disp);
-    }
-    builder
-        .body(body)
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Whether a browser runs what is in a file when it opens the file as a page: pages, and
+/// every kind of XML, which can carry a page or turn into one.
+fn opens_as_a_page(content_type: &str) -> bool {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(essence.as_str(), "text/html" | "application/xhtml+xml") || essence.ends_with("xml")
 }
 
 /// The bytes `[offset, offset + length)` of `path` as a response body, or none for `HEAD`.
@@ -633,6 +666,8 @@ mod tests {
         reads: StdMutex<Vec<(u64, Option<u64>)>>,
         /// The chunk sizes of every streamed upload, in order, with the size hint it carried.
         uploads: StdMutex<(Vec<usize>, Vec<Option<u64>>)>,
+        /// The types the driver states for a file, whatever its name says.
+        mimes: RwLock<BTreeMap<String, String>>,
     }
 
     impl MockDriver {
@@ -644,7 +679,16 @@ mod tests {
                 direct_url,
                 reads: StdMutex::new(Vec::new()),
                 uploads: StdMutex::new((Vec::new(), Vec::new())),
+                mimes: RwLock::new(BTreeMap::new()),
             }
+        }
+
+        /// Lets the driver state the type of a file, whatever its name says.
+        async fn state_mime(&self, path: &str, mime: &str) {
+            self.mimes
+                .write()
+                .await
+                .insert(path.to_string(), mime.to_string());
         }
 
         /// `(offset, length)` of every ranged read so far.
@@ -698,7 +742,7 @@ mod tests {
                     kind: EntryKind::File,
                     size: data.len() as u64,
                     etag: Some(format!("etag-{}", data.len())),
-                    mime_type: None,
+                    mime_type: self.mimes.read().await.get(path.as_str()).cloned(),
                     modified_at_ms: None,
                 },
             })
@@ -729,7 +773,7 @@ mod tests {
                             kind: EntryKind::File,
                             size: data.len() as u64,
                             etag: Some(format!("etag-{}", data.len())),
-                            mime_type: None,
+                            mime_type: self.mimes.read().await.get(k).cloned(),
                             modified_at_ms: None,
                         },
                     });
@@ -1130,6 +1174,109 @@ mod tests {
         assert_eq!(body.as_ref(), b"mp4");
     }
 
+    /// The log of this test binary, from the moment a test starts listening to it. A listener
+    /// for one thread alone loses what it is told while other threads log without one.
+    static LOG: StdMutex<Vec<u8>> = StdMutex::new(Vec::new());
+
+    /// Feeds the log of this test binary.
+    struct Log;
+
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            LOG.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
+        type Writer = Log;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            Log
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_are_logged_without_their_credentials() {
+        use base64::Engine as _;
+
+        const SECRET: &str = "SENTINEL-7f3a";
+        // The log listens for the rest of this test binary, spans included.
+        let _ = tracing_subscriber::fmt()
+            .with_writer(Log)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .with_ansi(false)
+            .try_init();
+        let heard_from = LOG.lock().unwrap().len();
+
+        let driver = Arc::new(MockDriver::new(Some(
+            "https://storage.invalid/hello.html".to_string(),
+        )));
+        driver
+            .write(
+                &VfsPath::parse("/hello.html").unwrap(),
+                Bytes::from_static(b"<p>hello</p>"),
+            )
+            .await
+            .unwrap();
+        let vfs = Arc::new(VfsService::new());
+        vfs.mount(VfsPath::parse("/demo").unwrap(), driver).unwrap();
+        let app = Router::new().nest_service(
+            "/dav",
+            webdav_router(
+                vfs,
+                WebDavConfig {
+                    mount_prefix: "/dav".to_string(),
+                    allow_direct_link: true,
+                    auth: GatewayAuth::new(Some(x_disk_spec::SecretString::new(format!(
+                        "{SECRET}-TOKEN"
+                    )))),
+                },
+            ),
+        );
+
+        // Every way there is to present the credential, and a wrong one.
+        let bearer = format!("Bearer {SECRET}-TOKEN");
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("user:{SECRET}-TOKEN"))
+        );
+        let cookie = format!("x_disk_session={SECRET}-COOKIE");
+        let wrong = format!("Bearer {SECRET}-WRONG");
+        for (method, uri, authorization) in [
+            ("GET", "/dav/demo/hello.html", bearer.as_str()),
+            ("GET", "/dav/demo/hello.html?download=1", basic.as_str()),
+            ("PROPFIND", "/dav/demo/", cookie.as_str()),
+            ("PUT", "/dav/demo/hello.html", wrong.as_str()),
+        ] {
+            let response = send(
+                &app,
+                method,
+                uri,
+                &[
+                    ("authorization", authorization.to_string()),
+                    ("cookie", cookie.clone()),
+                ],
+                Body::empty(),
+            )
+            .await;
+            eprintln!("{method} {uri} -> {}", response.status());
+        }
+
+        let text = String::from_utf8_lossy(&LOG.lock().unwrap()[heard_from..]).into_owned();
+        assert!(
+            text.contains("returning 302 direct link redirect"),
+            "nothing was captured: {text}"
+        );
+        assert!(text.contains("handle_webdav"), "{text}");
+        assert!(!text.contains(SECRET), "{text}");
+    }
+
     #[tokio::test]
     async fn webdav_suffix_range_and_download_disposition() {
         let vfs = Arc::new(VfsService::new());
@@ -1200,6 +1347,118 @@ mod tests {
             .unwrap();
         assert!(disp.starts_with("attachment;"));
         assert!(disp.contains("filename*=UTF-8''%E6%B5%8B%E8%AF%95%E6%96%87%E6%A1%A3.pdf"));
+    }
+
+    #[tokio::test]
+    async fn what_opens_as_a_page_is_handed_over_as_a_download() {
+        // `(name, the type the driver states, whether a browser opens it as a page)`
+        let files = [
+            ("page.html", None, true),
+            ("page.htm", None, true),
+            ("vector.svg", None, true),
+            ("feed.xml", None, true),
+            ("page.xhtml", None, true),
+            ("doc.pdf", None, false),
+            ("photo.png", None, false),
+            ("clip.mp4", None, false),
+            ("note.txt", None, false),
+            ("data.json", None, false),
+            // The type stated wins, whichever way it cuts.
+            ("report.pdf", Some("text/html"), true),
+            ("trap.html", Some("image/png"), false),
+            ("trap.svg", Some("image/png"), false),
+        ];
+        let driver = Arc::new(MockDriver::new(None));
+        for (name, stated, _) in files {
+            let path = format!("/site/{name}");
+            driver
+                .write(
+                    &VfsPath::parse(&path).unwrap(),
+                    Bytes::from_static(b"<script>take the token</script>"),
+                )
+                .await
+                .unwrap();
+            if let Some(stated) = stated {
+                driver.state_mime(&path, stated).await;
+            }
+        }
+        let app = dav_app(Arc::clone(&driver));
+
+        for (name, stated, opens_as_a_page) in files {
+            let expected_type = stated.unwrap_or_else(|| {
+                mime_guess::from_path(name)
+                    .first_raw()
+                    .unwrap_or("text/html")
+            });
+            for (method, range) in [("HEAD", None), ("GET", None), ("GET", Some("bytes=0-5"))] {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(format!("/dav/demo/site/{name}"));
+                if let Some(range) = range {
+                    request = request.header(header::RANGE, range);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let headers = response.headers().clone();
+                let expected = if range.is_some() {
+                    StatusCode::PARTIAL_CONTENT
+                } else {
+                    StatusCode::OK
+                };
+                assert_eq!(response.status(), expected, "{name} {range:?}");
+                assert_eq!(headers[header::CONTENT_TYPE], expected_type, "{name}");
+                assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{name}");
+                assert_eq!(headers[header::ACCEPT_RANGES], "bytes", "{name} {range:?}");
+                if opens_as_a_page {
+                    let disposition = headers[header::CONTENT_DISPOSITION]
+                        .to_str()
+                        .unwrap()
+                        .to_string();
+                    assert!(
+                        disposition.starts_with("attachment;"),
+                        "{name}: {disposition}"
+                    );
+                    assert!(
+                        disposition.contains(&format!("filename=\"{name}\"")),
+                        "{disposition}"
+                    );
+                    assert_eq!(
+                        headers[header::CONTENT_SECURITY_POLICY],
+                        "sandbox",
+                        "{name}"
+                    );
+                } else {
+                    assert!(!headers.contains_key(header::CONTENT_DISPOSITION), "{name}");
+                    assert!(
+                        !headers.contains_key(header::CONTENT_SECURITY_POLICY),
+                        "{name}"
+                    );
+                }
+            }
+        }
+
+        // Asking for a download still gives one, whatever the type.
+        for name in ["doc.pdf", "page.html"] {
+            let response = send(
+                &app,
+                "GET",
+                &format!("/dav/demo/site/{name}?download=1"),
+                &[],
+                Body::empty(),
+            )
+            .await;
+            let disposition = response.headers()[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert!(
+                disposition.starts_with("attachment;"),
+                "{name}: {disposition}"
+            );
+        }
     }
 
     #[tokio::test]
