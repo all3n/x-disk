@@ -260,6 +260,7 @@ impl Kept {
             Ok(granted) => granted,
             Err(VfsError::CredentialExpired(why)) => {
                 warn!(
+                    provider = self.provider.name,
                     error = %why,
                     "the drive would not renew the access token; the mount has to be authorized again"
                 );
