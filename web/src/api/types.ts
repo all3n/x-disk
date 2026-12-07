@@ -24,6 +24,8 @@ export interface JsonSchemaProperty {
   default?: unknown;
   description?: string;
   $ref?: string;
+  /** The gateway exports a field that is a named type as a reference inside `allOf`. */
+  allOf?: JsonSchemaProperty[];
 }
 
 export interface JsonSchemaObject {

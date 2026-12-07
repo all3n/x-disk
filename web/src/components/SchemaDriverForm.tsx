@@ -19,21 +19,27 @@ interface SchemaDriverFormProps {
   driverKey?: string;
 }
 
+const DEFINITIONS = "#/definitions/";
+
+/** Whether `prop` is a credential: written as a password, and kept by the gateway. */
 function isSecretField(prop: JsonSchemaProperty, schema: JsonSchemaObject): boolean {
   if (prop.format === "password") {
     return true;
   }
-  if (prop.$ref === "#/definitions/SecretString") {
-    return true;
-  }
-  if (prop.$ref?.startsWith("#/definitions/")) {
-    const defName = prop.$ref.slice("#/definitions/".length);
-    const def = schema.definitions?.[defName];
-    if (def?.format === "password") {
+  // The gateway names the type of a credential field (`SecretString`) in a reference, which
+  // sits inside `allOf` once the field has a description of its own.
+  const references = [prop.$ref, ...(prop.allOf ?? []).map((part) => part.$ref)].filter(
+    (ref): ref is string => Boolean(ref)
+  );
+  return references.some((ref) => {
+    if (ref === `${DEFINITIONS}SecretString`) {
       return true;
     }
-  }
-  return false;
+    if (!ref.startsWith(DEFINITIONS)) {
+      return false;
+    }
+    return schema.definitions?.[ref.slice(DEFINITIONS.length)]?.format === "password";
+  });
 }
 
 function isBooleanField(prop: JsonSchemaProperty): boolean {
