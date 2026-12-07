@@ -102,6 +102,7 @@ impl StorageDriver for LocalDriver {
             supports_write: !self.readonly,
             supports_range_read: true,
             case_insensitive: cfg!(target_os = "windows") || cfg!(target_os = "macos"),
+            supports_set_mtime: true,
         }
     }
 
@@ -246,6 +247,31 @@ impl StorageDriver for LocalDriver {
         fs::create_dir(&target).await.map_err(map_io_err)?;
         let metadata = fs::metadata(&target).await.map_err(map_io_err)?;
         Ok(fs_meta_to_entry(path, &metadata))
+    }
+
+    async fn set_mtime(&self, path: &VfsPath, modified_at_ms: i64) -> VfsResult<()> {
+        if self.readonly {
+            return Err(VfsError::PermissionDenied(path.to_string()));
+        }
+        let real = self.resolve_existing(path)?;
+        let metadata = fs::metadata(&real).await.map_err(map_io_err)?;
+        if metadata.is_dir() {
+            // A directory's times are not what carries content; nothing keeps them.
+            return Err(VfsError::Unsupported(
+                "the local directory keeps modified times of files only".to_string(),
+            ));
+        }
+        let modified = UNIX_EPOCH
+            + std::time::Duration::from_millis(u64::try_from(modified_at_ms.max(0)).unwrap_or(0));
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&real)
+            .await
+            .map_err(map_io_err)?;
+        file.set_times(tokio::fs::FileTimes::new().set_modified(modified))
+            .await
+            .map_err(map_io_err)?;
+        Ok(())
     }
 
     async fn delete(&self, path: &VfsPath) -> VfsResult<()> {

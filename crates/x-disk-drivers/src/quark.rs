@@ -834,6 +834,7 @@ impl StorageDriver for QuarkDriver {
             supports_write: true,
             supports_range_read: true,
             case_insensitive: false,
+            supports_set_mtime: false,
         }
     }
 

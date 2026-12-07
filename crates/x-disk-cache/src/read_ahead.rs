@@ -722,6 +722,10 @@ impl StorageDriver for ReadAheadCache {
     async fn check_credentials(&self) -> VfsResult<()> {
         self.inner.check_credentials().await
     }
+
+    async fn set_mtime(&self, path: &VfsPath, modified_at_ms: i64) -> VfsResult<()> {
+        self.inner.set_mtime(path, modified_at_ms).await
+    }
 }
 
 #[cfg(test)]
@@ -1001,6 +1005,7 @@ mod tests {
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
+                supports_set_mtime: false,
             }
         }
 

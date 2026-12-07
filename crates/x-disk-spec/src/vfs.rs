@@ -67,4 +67,8 @@ pub struct DriverCapabilities {
     pub supports_write: bool,
     pub supports_range_read: bool,
     pub case_insensitive: bool,
+    /// The drive keeps the modified time a caller set (section 4): `set_mtime` lands on it,
+    /// and what is read back says so.
+    #[serde(default)]
+    pub supports_set_mtime: bool,
 }

@@ -1,6 +1,6 @@
 # 里程碑 7–16：网关加固与多协议支持
 
-> 状态：进行中，已完成 M7、M8、M10、M9、M11、M13、M16。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
+> 状态：全部完成。已完成 M7、M8、M10、M9、M11、M13、M16、M14、M12、M15。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
 > 文中的行号以该提交为准；实现时以函数名为准。
 
 ## 1. 背景
@@ -414,16 +414,15 @@ FUSE 迁移到该组件，M7 的修复与测试一并迁移。WebDAV 的 `PUT` �
 - 前端依赖 `xlsx`（npm 上的 0.18.5）有两条高危告警：原型污染与正则拒绝服务。处理方式见决策 D5。
 - README 更新挂载说明；AGENTS.md 的仓库状态段随各里程碑更新。
 
-### M15 保留修改时间（可选）
+### M15 保留修改时间（可选，已完成）
 
 **动机。** 三条路线都不保留修改时间。rsync 这类工具默认靠修改时间加大小判断是否要传，修改时间丢失意味着每次都全量重传；Finder 与资源管理器的按时间排序也不正常。
 
-范围：
+**已完成。** `DriverCapabilities` 增加 `supports_set_mtime`，`StorageDriver::set_mtime` 是可选实现；目前声明该能力的只有本地目录驱动（文件，目录的时间不保留）。四个网关都接到 VFS 的转发上：WebDAV 新实现 `PROPPATCH` 的 `getlastmodified`（RFC 1123 与 RFC 3339 都收），SMB 的 `set_times` 取最后写入时间，NFS 的 `SETATTR` 取 `SET_TO_CLIENT_TIME`，FUSE 的 `setattr` 取 `mtime`。驱动没有该能力时，网关照旧接受请求但不落盘（第 11、13、16 节的措辞已改），客户端无感。
 
-- `StorageDriver` 增加设置修改时间的可选能力，由 `DriverCapabilities` 声明；`vfs-conformance` 加用例。
-- WebDAV 实现 `PROPPATCH` 的 `getlastmodified`；SMB 的 `set_times`、NFS 的 SETATTR、FUSE 的 `setattr` 落到该能力上。
-- 契约第 11 节“对 atime、mtime、mode 的修改被接受但不落盘”相应修改。
-- macOS 的 WebDAV 客户端不发 `PROPPATCH`，这条路线仍然不保留，文档写明。
+- 验证：合规套件对声明能力的驱动检查“设置后读回一致”（本地目录驱动过套件）；WebDAV 真实监听测试里 `PROPPATCH` 一个 RFC 1123 时间，驱动文件上的 `mtime` 随之变化。FUSE 与 NFS 的接线由各自的 setattr 测试与挂载冒烟覆盖；SMB 的 `set_times` 在真实客户端场景由 Finder 写回时间触发（本机无 smbclient，协议级确认留给 CI）。
+- macOS 的 WebDAV 客户端不发 `PROPPATCH`，这条路线仍然不保留（契约第 14 节写明）。
+- 没有做的：S3/OpenDAL 与三个网盘驱动未实现该能力（对象存储与消费级网盘没有对应语义），`MemoryDriver` 也没有；需要时按 `supports_set_mtime` 补即可。
 
 ## 4. 需要决定的事项
 

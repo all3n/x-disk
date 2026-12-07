@@ -101,6 +101,17 @@ pub trait StorageDriver: Send + Sync {
         None
     }
 
+    /// Sets the modified time of `path`, for the callers that carry it with their content.
+    /// The gateways call it only when [`DriverCapabilities::supports_set_mtime`] says the
+    /// drive keeps one; what a caller is told when it does not is the gateway's own answer,
+    /// which is to accept the request and drop it (section 4).
+    async fn set_mtime(&self, path: &VfsPath, modified_at_ms: i64) -> VfsResult<()> {
+        let _ = (path, modified_at_ms);
+        Err(VfsError::Unsupported(
+            "the drive does not keep a modified time that is set".to_string(),
+        ))
+    }
+
     /// Asks the drive whether it takes the credentials the driver was built with. The control
     /// plane asks before it puts a freshly built driver in place of a running one
     /// (`vfs-semantics.md`, section 15): a drive that refuses them is `CredentialExpired`, and

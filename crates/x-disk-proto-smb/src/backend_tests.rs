@@ -645,10 +645,12 @@ async fn times_and_attributes_are_taken_and_dropped() {
         .await
         .expect("setting attributes is taken");
     let after = handle.stat().await.expect("stat again");
+    // The last write time is kept now: the drive declares the capability and takes it
+    // (section 13). Attributes are still accepted and dropped.
     assert_eq!(
         (after.last_write_time, after.read_only),
-        (before.last_write_time, before.read_only),
-        "and changes nothing"
+        (132_000_000_000_000_000, before.read_only),
+        "the time lands on the drive, the attributes do not"
     );
     handle.close().await.expect("close");
 }

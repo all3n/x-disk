@@ -270,9 +270,16 @@ impl NFSFileSystem for NfsOverVfs {
     }
 
     async fn setattr(&self, id: nfs::fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
-        // Times and modes have no counterpart on a drive; only a new size reaches the file.
+        let path = self.path_of(id)?;
+        // A modified time reaches the drive when it keeps one (section 4); what it cannot is
+        // accepted and dropped. Modes have no counterpart at all.
+        if let nfs::set_mtime::SET_TO_CLIENT_TIME(at) = setattr.mtime {
+            let ms = at.seconds as i64 * 1000 + (at.nseconds / 1_000_000) as i64;
+            let _ = self.0.vfs.set_mtime(&path, ms).await;
+        }
+        // A new size reaches the staged copy.
         if let nfs::set_size3::size(size) = setattr.size {
-            let staged = self.staged_of(&self.path_of(id)?).await?;
+            let staged = self.staged_of(&path).await?;
             staged.resize(size).await.map_err(map)?;
         }
         self.getattr(id).await

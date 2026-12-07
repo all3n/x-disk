@@ -605,16 +605,25 @@ impl UniFuseFilesystem for VfsFuse {
         path: &Path,
         size: Option<u64>,
         _atime: Option<SystemTime>,
-        _mtime: Option<SystemTime>,
+        mtime: Option<SystemTime>,
         _mode: Option<u32>,
     ) -> Result<FileAttr, FsError> {
         let path = locate(path)?;
         if path.is_os_metadata_noise() {
             return Ok(self.file_attr(0));
         }
+        // A modified time the caller carries reaches the drive when it keeps one (section 4);
+        // what it does not keep is accepted and dropped.
+        if let Some(at) = mtime {
+            let ms = at
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|passed| passed.as_millis() as i64)
+                .unwrap_or(0);
+            let _ = self.open.vfs.set_mtime(&path, ms).await;
+        }
         let Some(size) = size else {
-            // Times and mode bits have no counterpart on an object store: the file is reported
-            // as it is, and a missing one is still missing.
+            // Mode bits have no counterpart on a drive: the file is reported as it is, and a
+            // missing one is still missing.
             return self.attr(&path).await;
         };
         self.deny_changes()?;

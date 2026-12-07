@@ -106,6 +106,34 @@ async fn the_gateway_answers_a_client_that_is_not_its_own_test_stack() {
         "中文内容".as_bytes()
     );
 
+    // A modified time carried with the content reaches the drive (section 4).
+    let response = client
+        .request(
+            reqwest::Method::from_bytes(b"PROPPATCH").unwrap(),
+            format!("http://{address}/dav/site/hello.txt"),
+        )
+        .header("Content-Type", "application/xml")
+        .body(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+             <D:propertyupdate xmlns:D=\"DAV:\"><D:set><D:prop>\n\
+             <D:getlastmodified>Mon, 07 Dec 2026 08:49:37 GMT</D:getlastmodified>\n\
+             </D:prop></D:set></D:propertyupdate>",
+        )
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(response.status(), reqwest::StatusCode::MULTI_STATUS);
+    assert!(response.text().await.unwrap().contains("200 OK"));
+    // What the drive holds says the same.
+    let modified = std::fs::metadata(dir.path().join("site/hello.txt"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(modified, 1_796_633_377, "the set time is on the file");
+
     // Removed.
     let response = client
         .delete(format!("http://{address}/dav/site/written.txt"))

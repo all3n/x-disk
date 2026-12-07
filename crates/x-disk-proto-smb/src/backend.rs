@@ -460,8 +460,15 @@ impl Handle for File {
         info_of(&self.share.root_name, &path, found)
     }
 
-    // Times and attributes have no counterpart on a drive; saying yes keeps the client going.
-    async fn set_times(&self, _times: FileTimes) -> SmbResult<()> {
+    async fn set_times(&self, times: FileTimes) -> SmbResult<()> {
+        let path = self.opened.path();
+        // The last write time is what rsync and the sorts of files compare; it reaches the
+        // drive when it keeps one (section 4), and is accepted and dropped when it does not.
+        // SMB says when in FILETIME: 100 ns ticks since 1601.
+        if let Some(ticks) = times.last_write_time {
+            let ms = (ticks / 10_000) as i64 - 11_644_473_600_000;
+            let _ = self.share.vfs.set_mtime(&path, ms).await;
+        }
         Ok(())
     }
 

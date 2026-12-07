@@ -1012,6 +1012,11 @@ components:
           type: boolean
         supports_range_read:
           type: boolean
+        supports_set_mtime:
+          type: boolean
+          description: |-
+            The drive keeps the modified time a caller set (section 4): `set_mtime` lands on it,
+            and what is read back says so.
         supports_write:
           type: boolean
     DriverConfig:

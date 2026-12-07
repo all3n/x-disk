@@ -556,7 +556,8 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
-            },
+        supports_set_mtime: false,
+    },
             supports_proxy: false,
             setup_guide: Some(DriverSetupGuide {
                 summary: "零配置内存临时存储源，适合功能演示、WebDAV 联调与自动化测试。".to_string(),
@@ -581,7 +582,8 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: local_drive_ignores_case,
-            },
+        supports_set_mtime: false,
+    },
             supports_proxy: false,
             setup_guide: Some(DriverSetupGuide {
                 summary: "将宿主机本地目录映射进 x-disk 统一命名空间，支持 Range 随机读与目录锁边界防护。".to_string(),
@@ -607,7 +609,8 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
-            },
+        supports_set_mtime: false,
+    },
             supports_proxy: true,
             setup_guide: Some(DriverSetupGuide {
                 summary: "通过 Apache OpenDAL S3 驱动接入 Cloudflare R2、AWS S3 或本地 MinIO，支持 302 预签名直链。".to_string(),
@@ -634,7 +637,8 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
-            },
+        supports_set_mtime: false,
+    },
             supports_proxy: true,
             setup_guide: Some(DriverSetupGuide {
                 summary: "使用 OAuth 2.0 Refresh Token 自动轮换凭据接入 Google Drive，配合 moka 缓存降低 API 配额消耗。".to_string(),
@@ -675,7 +679,8 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
-            },
+        supports_set_mtime: false,
+    },
             supports_proxy: true,
             setup_guide: Some(DriverSetupGuide {
                 summary: "原生 Rust 百度网盘驱动：使用开放平台 OAuth2 Refresh Token，强制走 Proxy Stream 注入固定 User-Agent 并按 4–8 MB 并发 Range 分块拉取以缓解单连接限速。".to_string(),
@@ -720,7 +725,8 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
-            },
+        supports_set_mtime: false,
+    },
             supports_proxy: true,
             setup_guide: Some(DriverSetupGuide {
                 summary: "原生 Rust 夸克网盘驱动：支持定时 Cookie 心跳保活与失效告警，强制走 Proxy Stream 补齐 Referer / Cookie 头，适配视频拖动播放。".to_string(),

@@ -177,6 +177,7 @@ impl StorageDriver for Drive {
             supports_write: !self.read_only,
             supports_range_read: true,
             case_insensitive: false,
+            supports_set_mtime: false,
         }
     }
 

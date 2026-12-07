@@ -57,6 +57,7 @@ mod tests {
                 supports_write: false,
                 supports_range_read: true,
                 case_insensitive: false,
+                supports_set_mtime: false,
             }
         }
 

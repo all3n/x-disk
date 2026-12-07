@@ -12,7 +12,7 @@
 - `crates/x-disk-spec`：契约类型、统一错误枚举、脱敏凭据类型与 JSON Schema 导出
 - `crates/x-disk-core`：异步 `StorageDriver` Trait、`VfsService` 挂载路由与缓存、加密多数据库 `SqlSecretStore`（SQLite / PostgreSQL / MySQL）及 `vfs-conformance` 测试套件
 - `crates/x-disk-drivers`：内置 `MemoryDriver`、`LocalDriver`、Apache OpenDAL S3/Cloudflare R2 与 Google Drive（OAuth2 自动刷新）驱动
-- `crates/x-disk-proto-webdav`：纯 Rust 异步 WebDAV 网关（支持 UTF-8 路径编解码、`OPTIONS`、`PROPFIND`、`GET`/`HEAD` Range 与 `302` 直链、`PUT`、`MKCOL`、`DELETE`、`COPY`、`MOVE`）
+- `crates/x-disk-proto-webdav`：纯 Rust 异步 WebDAV 网关（支持 UTF-8 路径编解码、`OPTIONS`、`PROPFIND`、`GET`/`HEAD` Range 与 `302` 直链、`PUT`、`MKCOL`、`DELETE`、`COPY`、`MOVE`、`PROPPATCH` 的 `getlastmodified`）
 - `crates/x-disk-api`：Axum + Utoipa 控制面 API（含 `/api/v1/secrets` 加密凭据管理、`/api/v1/mounts` 动态持久化挂载、SSE 实时指标流与可选 Bearer 鉴权）
 - `crates/x-disk-cache`：分块预读缓存——插在 VFS 与云盘驱动之间的 `StorageDriver` 装饰器，磁盘 LRU 块存储（`redb` 索引 + CRC 校验）加顺序读预读，`serve --cache-dir <DIR>` 开启
 - `crates/x-disk-proto-fuse`：跨平台 FUSE 网关（`unifuse`：Linux / macOS 走 rfuse3，Windows 走 WinFsp），`x-disk mount <DIR>` 把网盘挂到本地目录；写入先落本地暂存再整体上传，Finder 的 `.DS_Store` / `._*` 不出本机；没有内核驱动时可用 `--via webdav` / `--via smb` 改由系统自带的客户端挂载（macOS 上默认的 `--via auto` 会自动回退）

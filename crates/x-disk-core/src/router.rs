@@ -653,6 +653,20 @@ impl VfsService {
         Ok(rewritten)
     }
 
+    /// Sets the modified time of `path`, for the drivers that keep one. A driver without the
+    /// capability has the request accepted and dropped (section 4); a file whose time was set
+    /// is asked again rather than answered from the cache.
+    pub async fn set_mtime(&self, path: &VfsPath, modified_at_ms: i64) -> VfsResult<()> {
+        ensure_not_os_noise(path)?;
+        let (_mount_prefix, rel_path, driver) = self.resolve_driver(path)?;
+        if !driver.capabilities().supports_set_mtime {
+            return Ok(());
+        }
+        driver.set_mtime(&rel_path, modified_at_ms).await?;
+        self.invalidate_entry(path).await;
+        Ok(())
+    }
+
     /// Deletes a file or directory at `path` and invalidates metadata caches. What a gateway
     /// staged there stops uploading first, and an upload in flight runs out before anything
     /// goes: a file that is deleted does not come back (`vfs-semantics.md`, section 12).
@@ -1286,6 +1300,7 @@ mod tests {
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
+                supports_set_mtime: false,
             }
         }
 

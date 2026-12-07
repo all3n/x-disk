@@ -190,11 +190,166 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
         "MOVE" => {
             handle_copy_or_move(&state, &vfs_path, headers, precondition.as_ref(), true).await
         }
+        "PROPPATCH" => handle_proppatch(&state, &vfs_path, body).await,
         "LOCK" => handle_lock(&state, &vfs_path, headers, precondition.as_ref(), body).await,
         "UNLOCK" => handle_unlock(&state, &vfs_path, headers),
         other if other == Method::POST.as_str() => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
+}
+
+/// A client that carries a modified time with its content (`PROPPATCH`, `getlastmodified`):
+/// the drive keeps it when it can (section 4), and is accepted and dropped when it cannot.
+/// macOS's WebDAV client never sends this, so on that route the time is not kept (section 14).
+async fn handle_proppatch(
+    state: &WebDavState,
+    vfs_path: &VfsPath,
+    body: axum::body::Body,
+) -> Response {
+    // The property update is one small XML document; what is looked for is the one value.
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let said = String::from_utf8_lossy(&bytes);
+    let Some(open_at) = said
+        .rfind("<D:getlastmodified>")
+        .or_else(|| said.rfind("<getlastmodified>"))
+    else {
+        // A property other than the modified time carries nothing this gateway keeps.
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
+    let rest = &said[open_at..];
+    let Some(close) = rest.find('>') else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let value_end = rest[close + 1..]
+        .find("</")
+        .map(|at| close + 1 + at)
+        .unwrap_or(rest.len());
+    let Some(modified_at_ms) = modified_at_ms_of(rest[close + 1..value_end].trim()) else {
+        return (StatusCode::BAD_REQUEST, "unreadable getlastmodified").into_response();
+    };
+    match state.vfs.set_mtime(vfs_path, modified_at_ms).await {
+        Ok(()) => {
+            let href = href_of(&state.config.mount_prefix, vfs_path.as_str(), false);
+            (
+                StatusCode::MULTI_STATUS,
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n                     <D:response>\n<D:href>{}</D:href>\n<D:propstat>\n<D:prop>\n                     <D:getlastmodified/>\n</D:prop>\n<D:status>HTTP/1.1 200 OK</D:status>\n                     </D:propstat>\n</D:response>\n</D:multistatus>\n",
+                    escape_xml(&href)
+                ),
+            )
+                .into_response()
+        }
+        Err(err) => vfs_error_response(&err),
+    }
+}
+
+/// What `getlastmodified` says as Unix milliseconds: HTTP dates are RFC 1123, clients in the
+/// wild also send RFC 3339.
+fn modified_at_ms_of(text: &str) -> Option<i64> {
+    const MONTHS: [(&str, u32); 12] = [
+        ("Jan", 1),
+        ("Feb", 2),
+        ("Mar", 3),
+        ("Apr", 4),
+        ("May", 5),
+        ("Jun", 6),
+        ("Jul", 7),
+        ("Aug", 8),
+        ("Sep", 9),
+        ("Oct", 10),
+        ("Nov", 11),
+        ("Dec", 12),
+    ];
+    let tokens: Vec<&str> = text
+        .split([' ', ',', 'T'])
+        .filter(|part| !part.is_empty())
+        .collect();
+
+    // RFC 1123: `Mon, 07 Dec 2026 12:00:00 GMT` - the weekday says nothing, and is not
+    // always there, so the month names where the date starts.
+    let month_at = tokens
+        .iter()
+        .position(|token| MONTHS.iter().any(|(name, _)| name == token));
+    if let Some(month_at) = month_at {
+        if month_at >= 1 && tokens.len() >= month_at + 3 {
+            let day = tokens[month_at - 1].parse::<i64>().ok()?;
+            let month = MONTHS.iter().find(|(name, _)| *name == tokens[month_at])?.1;
+            let year = tokens[month_at + 1].parse::<i64>().ok()?;
+            let clock: Vec<i64> = tokens[month_at + 2]
+                .split(':')
+                .filter_map(|part| part.parse().ok())
+                .collect();
+            if clock.len() != 3 {
+                return None;
+            }
+            let mut ms = days_from_civil(year, month, day) * 86_400_000
+                + clock[0] * 3_600_000
+                + clock[1] * 60_000
+                + clock[2] * 1000;
+            // A zone that is not UTC comes off the wall clock.
+            if let Some(zone) = tokens.get(month_at + 3) {
+                if *zone != "GMT" && *zone != "UTC" {
+                    let digits: String = zone.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if let Ok(offset) = digits.parse::<i64>() {
+                        ms -= offset.signum()
+                            * (offset.abs() / 100 * 3_600_000 + (offset.abs() % 100) * 60_000);
+                    }
+                }
+            }
+            return Some(ms);
+        }
+    }
+
+    // RFC 3339: `2026-12-07T12:00:00Z` or with `+hh:mm` behind it.
+    let (date_text, rest) = text.split_once(['T', ' '])?;
+    let date: Vec<i64> = date_text
+        .split('-')
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    if date.len() != 3 {
+        return None;
+    }
+    let (clock_text, zone) = match rest.rsplit_once(['+', '-']) {
+        Some((clock, zone)) => (clock, Some((rest.contains('+'), zone))),
+        None => (rest, None),
+    };
+    let clock: Vec<i64> = clock_text
+        .split(':')
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    if clock.len() != 3 {
+        return None;
+    }
+    let mut ms = days_from_civil(date[0], date[1] as u32, date[2]) * 86_400_000
+        + clock[0] * 3_600_000
+        + clock[1] * 60_000
+        + clock[2] * 1000;
+    if let Some((ahead, zone)) = zone {
+        let digits: String = zone.chars().filter(|c| c.is_ascii_digit()).collect();
+        if let Ok(offset) = digits.parse::<i64>() {
+            let offset = offset / 100 * 3_600_000 + (offset % 100) * 60_000;
+            ms += if ahead { -offset } else { offset };
+        }
+    }
+    Some(ms)
+}
+
+/// Days from 1970-01-01 to a date in the proleptic Gregorian calendar.
+fn days_from_civil(year: i64, month: u32, day: i64) -> i64 {
+    let month = month as i64;
+    let (year, month) = if month <= 2 {
+        (year - 1, month + 12)
+    } else {
+        (year, month)
+    };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month - 3) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// `401` with the challenge that makes WebDAV clients ask for credentials.
@@ -945,6 +1100,7 @@ mod tests {
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
+                supports_set_mtime: false,
             }
         }
 
