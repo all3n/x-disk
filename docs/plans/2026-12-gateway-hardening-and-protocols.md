@@ -1,6 +1,6 @@
 # 里程碑 7–16：网关加固与多协议支持
 
-> 状态：进行中，已完成 M7、M8、M10。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
+> 状态：进行中，已完成 M7、M8、M10、M9。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
 > 文中的行号以该提交为准；实现时以函数名为准。
 
 ## 1. 背景
@@ -140,13 +140,36 @@
 
 契约：`vfs-semantics.md` 第 2 节增补“WebDAV 类别与锁”，含 `412`、`422`、`423` 的触发场景。
 
-### M9 统一写入暂存层（进行中：前两步已提交，第三步待做）
+### M9 统一写入暂存层（已完成）
 
 分三步提交，每一步单独过门禁：
 
-1. **暂存文件原语 `StagingFile`**（已完成，`99c3fca`）：把 FUSE 网关 `spool.rs` 里的本地暂存文件原样上提到 `x-disk-cache::staging`，FUSE 改用它。纯搬移，FUSE 的 32 个测试原样通过，作为后续改动的安全网。
-2. **按路径共享的暂存表 `Staging`**（已完成，`3f6b0f0`）：契约先行的第 12 节随本步写入（把第 11 节的暂存规则上提为通用规则，写明各协议的回写时机、对所有入口可见、命名空间变更与在途回写的先后、并发打开、容量上限与遗留清扫）。`Staging` 按路径保存暂存副本：`open_write` 同一路径只有一份、所有持有者共用；空闲 2 s 自动回写；`settle`、`seal`（`Departing`：改动失败恢复、成功后 `keep_them_out`）、`relocate`；容量上限在动任何数据之前拒绝（`VFS_BACKEND_ERROR`，文本 `the local staging area is full`，常量 `NO_ROOM`）；打开时按文件名里的进程号清扫遗留文件（`kill(pid, 0)`，Windows 不清扫）。拉取长度只向网盘问一次（新增 `StagingFile::fetch_sized`，避免 `stat_with(Bypass)` 两次触发驱动的 `invalidate_cache`）。文件正在被删除期间以写方式打开它的调用方拿到一份新副本，不随旧文件作废，与 FUSE 的句柄行为一致。
-3. **暂存内容对所有入口可见（D4）**（待做）：`x-disk-core` 定义查询点，`VfsService` 的 `stat`、`list`、`read_range`、读路由与命名空间变更接入；FUSE 把自己的句柄暂存暴露出去；CLI 装配一张暂存表。
+1. **暂存文件原语 `StagingFile`**（`99c3fca`）：把 FUSE 网关 `spool.rs` 里的本地暂存文件原样上提到 `x-disk-cache::staging`，FUSE 改用它。纯搬移，FUSE 的 32 个测试原样通过，作为后续改动的安全网。
+2. **按路径共享的暂存表 `Staging`**（`3f6b0f0`）：契约先行的第 12 节随本步写入（把第 11 节的暂存规则上提为通用规则，写明各协议的回写时机、对所有入口可见、命名空间变更与在途回写的先后、并发打开、容量上限与遗留清扫）。`Staging` 按路径保存暂存副本：`open_write` 同一路径只有一份、所有持有者共用；空闲 2 s 自动回写；`settle`、`seal`（`Departing`：改动失败恢复、成功后 `keep_them_out`）、`relocate`；容量上限在动任何数据之前拒绝（`VFS_BACKEND_ERROR`，文本 `the local staging area is full`，常量 `NO_ROOM`）；打开时按文件名里的进程号清扫遗留文件（`kill(pid, 0)`，Windows 不清扫）。拉取长度只向网盘问一次（新增 `StagingFile::fetch_sized`，避免 `stat_with(Bypass)` 两次触发驱动的 `invalidate_cache`）。文件正在被删除期间以写方式打开它的调用方拿到一份新副本，不随旧文件作废，与 FUSE 的句柄行为一致。
+3. **暂存内容对所有入口可见（D4）**（本节所在的提交）：
+   - `x-disk-core` 定义 `StagedView`（`staged_size`、`staged_children`、`read_staged`、`settle`、`seal`、`relocate`）与 `Sealed`（`count`、`keep_out`）；`VfsService::show_staging_of` 以弱引用登记入口的视图，入口结束即自动消失。`stat` 与 `list` 每次调用在元数据缓存之上叠加暂存后的长度与尚未到达网盘的新文件，叠加结果不写进缓存；`read_range` 读暂存内容，越界按暂存后的长度判定；有暂存内容的路径读路由一律代理流。`write`、`write_stream`、`put` 的目的地与 `delete` 先 `seal`，成功后 `keep_out`，失败或调用被取消则恢复；`rename`、`copy` 的源先 `settle`，成功后 `relocate`。
+   - `Staging` 与 FUSE 的 `OpenFiles` 各实现 `StagedView`。`seal` 的返回值在任何等待之前构造，调用方在等待期间被取消时文件照常恢复。
+   - FUSE 的 `unlink`、`rmdir`、`rename`、`readdir`、`getattr` 不再自己安排先后，交给 VFS：“被删、被替换的文件不复活”从每个入口各写一遍变成只在 VFS 写一遍。挂载开始时清扫暂存目录里属于已结束进程的文件——unifuse 0.3 不调用 `destroy`，被强行结束的挂载自己清不了。
+
+与原方案的出入：
+
+- FUSE 保留按句柄暂存，没有迁移到按路径的暂存表。原方案写的是“FUSE 迁移到该组件”。FUSE 的句柄簿记（句柄在首次写入前不持有暂存内容、读的是最近一次改动的句柄所暂存的、创建后没有被 `open` 接手的句柄会被清扫）与按路径共享的表是两种模型，并在一起要重写 M7 刚修好、有 32 个测试护着的那部分。D4 要的是所有入口看到一致的数据，把视图加在 VFS 上就够了，FUSE 只把“文件现在是什么”报给 VFS。
+- 暂存表在进程里的装配挪到 M11：目前没有入口使用它。
+- 可见性的范围是同一进程。`x-disk mount` 现在是只带 FUSE 的独立进程，所以 FUSE 暂存的内容要等同一进程里出现第二个入口（M11 的 SMB 随 `serve` 运行，M13 的 `--via`）才谈得上被别的入口看到。本步对 FUSE 的实际效果是它对删除、改名、替换的处理与暂存表走同一段代码。
+
+实现中靠测试定下来的两处：
+
+- `Staging::seal` 起初先等锁、后记下停了哪些文件，等待期间调用方被取消时这些文件既不算被停也没有被明确放回；现在先记后等。
+- 暂存表上传自己暂存的文件起初会经过 `write` 的钩子，等于自己停自己；暂存内容自己的回写因此走不接钩子的 `write_back`。
+
+验收：
+
+- `x-disk-core` 34 个测试通过，新增 10 个，用一个只按规则办事的假入口覆盖：暂存内容对所有读者可见、只以暂存形式存在的文件可以删除、删除等待在途的上传、等待中被取消则恢复、网盘拒绝则恢复、改名先上传再带走、复制上传源并丢弃目的地的暂存、经 VFS 写入会丢弃入口暂存的内容而暂存内容自己的上传不会、入口消失后不再显示。
+- `x-disk-cache` 41 个，新增 5 个（`Staging` 经真实的 `VfsService`）：可见性、经 VFS 写入后暂存的旧内容不再出现、经 VFS 删除后作废、网盘拒绝删除后仍能上传、经 VFS 改名后跟随。
+- FUSE 36 个：原有 32 个不变，新增 4 个——挂载暂存的内容经 VFS 可见且读路由是代理流、经 VFS 写入后暂存的旧内容不会覆盖上去、经 VFS 删除后句柄无法让文件复活、经 VFS 改名先上传且句柄跟随。
+- 全工作区 226 个测试通过，`vfs-conformance` 7 项不变；`deps-check` 通过。
+
+契约：第 12 节写明暂存表与 FUSE 都把暂存的内容报给 VFS、由 VFS 统一处理，清扫的时刻补上“FUSE 挂载开始”；第 11 节“延迟创建”注明同一进程的其他入口同样看得到尚未上传的文件。
 
 以下为原始方案，保留备查。
 

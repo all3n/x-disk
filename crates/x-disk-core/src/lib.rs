@@ -4,6 +4,7 @@ pub mod auth;
 pub mod driver;
 pub mod path;
 pub mod router;
+pub mod staging;
 pub mod store;
 pub mod vault;
 
@@ -14,6 +15,7 @@ pub use auth::{AuthMethod, AuthStatus, GatewayAuth, SESSION_COOKIE_NAME, SESSION
 pub use driver::{BlockCacheObserver, ByteStream, DriverFactory, StorageDriver};
 pub use path::VfsPath;
 pub use router::{CacheMode, VfsService, GATEWAY_CHUNK};
+pub use staging::{Sealed, StagedView};
 pub use store::{detect_database_kind, PersistedMount, SecretStore, SqlSecretStore};
 pub use vault::{derive_master_key, CredentialVault};
 

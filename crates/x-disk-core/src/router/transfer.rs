@@ -23,9 +23,13 @@ enum StubContent {
 
 /// Files with content, whose "backend" can copy and rename when `backend_transfers` is set,
 /// and which records every ranged read it serves.
-struct ContentStubDriver {
+pub(super) struct ContentStubDriver {
     nodes: RwLock<BTreeMap<String, StubContent>>,
     backend_transfers: bool,
+    /// Whether changes are accepted at all.
+    writable: bool,
+    /// Whether every file also answers with a direct link.
+    direct_links: bool,
     reads: StdMutex<Vec<(u64, Option<u64>)>>,
     backend_copies: AtomicUsize,
     backend_renames: AtomicUsize,
@@ -33,9 +37,20 @@ struct ContentStubDriver {
 
 impl ContentStubDriver {
     fn new(backend_transfers: bool) -> Arc<Self> {
+        Self::configured(backend_transfers, true, false)
+    }
+
+    /// A drive that takes changes or not, and that hands out direct links or not.
+    pub(super) fn configured(
+        backend_transfers: bool,
+        writable: bool,
+        direct_links: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             nodes: RwLock::new(BTreeMap::from([("/".to_string(), StubContent::Dir)])),
             backend_transfers,
+            writable,
+            direct_links,
             reads: StdMutex::new(Vec::new()),
             backend_copies: AtomicUsize::new(0),
             backend_renames: AtomicUsize::new(0),
@@ -54,7 +69,7 @@ impl ContentStubDriver {
         )
     }
 
-    fn content_of(self: &Arc<Self>, path: &str) -> Option<Bytes> {
+    pub(super) fn content_of(self: &Arc<Self>, path: &str) -> Option<Bytes> {
         match self.nodes.try_read().ok()?.get(path)? {
             StubContent::Dir => None,
             StubContent::File(data) => Some(data.clone()),
@@ -102,11 +117,17 @@ impl StorageDriver for ContentStubDriver {
 
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
-            supports_direct_link: false,
-            supports_write: true,
+            supports_direct_link: self.direct_links,
+            supports_write: self.writable,
             supports_range_read: true,
             case_insensitive: false,
         }
+    }
+
+    async fn direct_link(&self, path: &VfsPath) -> VfsResult<Option<String>> {
+        Ok(self
+            .direct_links
+            .then(|| format!("https://cdn.example.com{path}")))
     }
 
     async fn stat(&self, path: &VfsPath) -> VfsResult<EntryMeta> {

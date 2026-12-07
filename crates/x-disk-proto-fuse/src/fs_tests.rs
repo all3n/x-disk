@@ -378,6 +378,7 @@ mod kernel {
     use unifuse::rfuse3_adapter::Rfuse3Adapter;
     use unifuse::{CompatSessionFs, MountContext, OpenFlags, SessionPathFs, ROOT_INODE};
     use x_disk_core::{VfsService, GATEWAY_CHUNK};
+    use x_disk_spec::ReadRoute;
 
     use super::*;
 
@@ -599,7 +600,12 @@ mod kernel {
         }
 
         fn open_handles(&self) -> usize {
-            lock(&self.fuse.handles).len()
+            lock(&self.fuse.open.handles).len()
+        }
+
+        /// The VFS behind the mount, the way the other gateways of the process reach it.
+        fn vfs(&self) -> Arc<VfsService> {
+            Arc::clone(&self.fuse.open.vfs)
         }
 
         fn staged_files(&self) -> Vec<String> {
@@ -1097,7 +1103,7 @@ mod kernel {
         assert_eq!(m.drive.content("/.DS_Store").unwrap(), b"finder state");
         assert_eq!(m.drive.content("/docs/._hello.txt").unwrap(), b"xattrs");
         // The answer the rename left ready for the platform goes with the next sweep.
-        m.fuse.sweep(Duration::ZERO);
+        m.fuse.open.sweep(Duration::ZERO);
         assert_eq!(m.open_handles(), 0);
         assert!(m.staged_files().is_empty());
     }
@@ -1179,9 +1185,9 @@ mod kernel {
             .expect("create");
         assert_eq!(m.open_handles(), 2);
         assert_eq!(m.staged_files().len(), 2);
-        m.fuse.sweep(UNSWEPT_CREATE);
+        m.fuse.open.sweep(UNSWEPT_CREATE);
         assert_eq!(m.open_handles(), 2, "nothing is a minute old yet");
-        m.fuse.sweep(Duration::ZERO);
+        m.fuse.open.sweep(Duration::ZERO);
         assert_eq!(m.open_handles(), 0);
         assert!(
             m.staged_files().is_empty(),
@@ -1416,5 +1422,161 @@ mod kernel {
             b"edited",
             "a handle the drive refused to orphan still uploads its edits"
         );
+    }
+
+    fn at(path: &str) -> VfsPath {
+        VfsPath::parse(path).expect("a VFS path")
+    }
+
+    /// What `vfs` gives for the whole of `path`.
+    async fn shown(vfs: &VfsService, path: &str) -> Bytes {
+        vfs.read_range(&at(path), ReadRange::full())
+            .await
+            .expect("read through the VFS")
+    }
+
+    /// The names and lengths `vfs` lists in `dir`, in order.
+    async fn listed(vfs: &VfsService, dir: &str) -> Vec<(String, u64)> {
+        let mut listed: Vec<(String, u64)> = vfs
+            .list(&at(dir))
+            .await
+            .expect("list through the VFS")
+            .into_iter()
+            .map(|meta| (meta.name, meta.size))
+            .collect();
+        listed.sort();
+        listed
+    }
+
+    #[tokio::test]
+    async fn what_the_mount_stages_is_what_every_gateway_sees() {
+        let m = mounted(drive(&[("/docs/a.txt", "old")]), false).await;
+        let vfs = m.vfs();
+        let a = m.open("drive/docs/a.txt", O_WRONLY).await.expect("open");
+        m.write(a, 0, b"edited").await.expect("write");
+        let fresh = m
+            .create("drive/fresh.txt", O_WRONLY | O_CREAT)
+            .await
+            .expect("create");
+        m.write(fresh, 0, b"new").await.expect("write");
+        // Not one of it reached the drive.
+        assert_eq!(m.drive.content("/docs/a.txt").unwrap(), b"old");
+        assert_eq!(m.drive.content("/fresh.txt"), None);
+
+        // Whoever asks the VFS, as the other gateways of the process do, finds what the mount
+        // staged: the length, the listing, the content.
+        let meta = vfs.stat(&at("/drive/docs/a.txt")).await.expect("stat");
+        assert_eq!((meta.kind, meta.size), (EntryKind::File, 6));
+        assert_eq!(
+            listed(&vfs, "/drive").await,
+            [("docs".to_owned(), 0), ("fresh.txt".to_owned(), 3)]
+        );
+        assert_eq!(shown(&vfs, "/drive/docs/a.txt").await, &b"edited"[..]);
+        assert_eq!(shown(&vfs, "/drive/fresh.txt").await, &b"new"[..]);
+        // A direct link would give what the drive holds: the read goes through the gateway.
+        assert_eq!(
+            vfs.resolve_read_route(&at("/drive/docs/a.txt"), true)
+                .await
+                .expect("the route"),
+            ReadRoute::ProxyStream
+        );
+
+        // Once the drive holds what was staged, that is what the VFS shows.
+        m.close(a).await;
+        m.close(fresh).await;
+        assert_eq!(m.drive.content("/docs/a.txt").unwrap(), b"edited");
+        assert_eq!(m.drive.content("/fresh.txt").unwrap(), b"new");
+        let meta = vfs.stat(&at("/drive/docs/a.txt")).await.expect("stat");
+        assert_eq!(meta.size, 6);
+        assert_eq!(shown(&vfs, "/drive/fresh.txt").await, &b"new"[..]);
+    }
+
+    #[tokio::test]
+    async fn a_write_through_the_vfs_replaces_what_the_mount_staged_for_good() {
+        let m = mounted(drive(&[("/a.txt", "old")]), false).await;
+        let vfs = m.vfs();
+        let fh = m.open("drive/a.txt", O_WRONLY).await.expect("open");
+        m.write(fh, 0, b"stale edit").await.expect("write");
+        assert_eq!(shown(&vfs, "/drive/a.txt").await, &b"stale edit"[..]);
+
+        // Another gateway replaces the file.
+        vfs.write(&at("/drive/a.txt"), Bytes::from_static(b"from the web"))
+            .await
+            .expect("write through the VFS");
+        assert_eq!(m.drive.content("/a.txt").unwrap(), b"from the web");
+        assert_eq!(shown(&vfs, "/drive/a.txt").await, &b"from the web"[..]);
+        assert_eq!(m.attr("drive/a.txt").await.size, 12);
+
+        // The handle still open on the old file uploads nothing over it whenever it closes.
+        m.close(fh).await;
+        assert_eq!(m.drive.content("/a.txt").unwrap(), b"from the web");
+        assert!(m.staged_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_delete_through_the_vfs_stops_the_mounts_edits_for_good() {
+        let m = mounted(drive(&[("/a.txt", "old")]), false).await;
+        let vfs = m.vfs();
+        let fh = m.open("drive/a.txt", O_WRONLY).await.expect("open");
+        m.write(fh, 0, b"edited").await.expect("write");
+        let fresh = m
+            .create("drive/fresh.txt", O_WRONLY | O_CREAT)
+            .await
+            .expect("create");
+        m.write(fresh, 0, b"half written").await.expect("write");
+
+        // Another gateway deletes both: one the drive holds, and one that is staged only.
+        vfs.delete(&at("/drive/a.txt")).await.expect("delete");
+        vfs.delete(&at("/drive/fresh.txt"))
+            .await
+            .expect("delete a file that is staged only");
+        assert_eq!(m.drive.content("/a.txt"), None);
+        assert_eq!(m.drive.content("/fresh.txt"), None);
+
+        // Whoever still holds the files finds them until they close, and nothing comes back.
+        assert_eq!(m.attr("drive/a.txt").await.size, 6);
+        assert_eq!(m.read(fh, 0, 100).await.expect("read"), b"edited");
+        m.close(fh).await;
+        m.close(fresh).await;
+        assert_eq!(
+            m.drive.content("/a.txt"),
+            None,
+            "the edit did not bring the file back"
+        );
+        assert_eq!(m.drive.content("/fresh.txt"), None);
+        m.missing("drive/a.txt").await;
+    }
+
+    #[tokio::test]
+    async fn a_rename_through_the_vfs_uploads_what_is_staged_and_the_handle_follows() {
+        let m = mounted(
+            drive(&[("/dir/x.txt", "old"), ("/dir/kept.txt", "kept")]),
+            false,
+        )
+        .await;
+        let vfs = m.vfs();
+        let fh = m.open("drive/dir/x.txt", O_WRONLY).await.expect("open");
+        m.write(fh, 0, b"saved").await.expect("write");
+
+        // Another gateway renames the file an application is editing.
+        vfs.rename(&at("/drive/dir/x.txt"), &at("/drive/y.txt"))
+            .await
+            .expect("rename through the VFS");
+        assert_eq!(
+            m.drive.content("/y.txt").unwrap(),
+            b"saved",
+            "what was staged went up first"
+        );
+        assert_eq!(m.drive.content("/dir/x.txt"), None);
+
+        // A platform that keeps asking under the old name finds the file where it is now.
+        assert_eq!(m.attr("drive/dir/x.txt").await.size, 5);
+        assert_eq!(m.attr("drive/y.txt").await.size, 5);
+
+        // The handle is at the new name: what is written through it lands there.
+        m.write(fh, 5, b"!").await.expect("write");
+        m.close(fh).await;
+        assert_eq!(m.drive.content("/y.txt").unwrap(), b"saved!");
+        assert_eq!(m.drive.content("/dir/x.txt"), None);
     }
 }

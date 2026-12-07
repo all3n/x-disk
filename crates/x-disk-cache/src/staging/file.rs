@@ -153,7 +153,9 @@ impl StagingFile {
         let file = tokio::fs::File::open(&self.on_disk)
             .await
             .map_err(staging)?;
-        vfs.write_stream(path, Box::pin(chunks(file, self.len)), Some(self.len))
+        // The upload of what the caller staged itself: what else is staged at `path` is left
+        // alone, instead of being dropped as a write through would drop it.
+        vfs.write_back(path, Box::pin(chunks(file, self.len)), Some(self.len))
             .await
     }
 }

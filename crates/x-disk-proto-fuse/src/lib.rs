@@ -4,7 +4,9 @@
 //! Reads take the proxy-stream route, so they go through the block cache when one is inserted;
 //! writes are staged in a local file and uploaded as a whole when the application flushes or
 //! closes the file; the metadata macOS Finder writes next to every file is answered here and
-//! never reaches a drive.
+//! never reaches a drive. What is staged is told to the VFS, so every gateway of the process
+//! sees a file as its last edit left it, and nothing that is deleted comes back
+//! (`vfs-semantics.md`, section 12).
 //!
 //! The kernel side is `unifuse`: rfuse3 on Linux and macOS, WinFsp on Windows. Without a working
 //! FUSE platform [`check_environment`] says what is missing, and the other gateways of x-disk
@@ -25,6 +27,7 @@ use std::{path::Path, sync::Arc};
 use std::time::Duration;
 
 use unifuse::{MountOptions as PlatformOptions, UniFuseHost};
+use x_disk_cache::sweep_leftovers;
 use x_disk_core::VfsService;
 
 /// The name the platform shows for the mount.
@@ -88,6 +91,9 @@ pub async fn mount(
     mounts: &MountOptions,
 ) -> Result<(), String> {
     check_mount_point(target)?;
+    // The mount never hears that it is over (`UniFuseFilesystem::destroy` is not called), so
+    // the staging files of mounts that ended are swept here, by the next one.
+    sweep_leftovers(&options.spool_dir).await;
     let fs = VfsFuse::new(vfs, options.clone());
     let platform = PlatformOptions {
         fs_name: FILESYSTEM_NAME.to_owned(),

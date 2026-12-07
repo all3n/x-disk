@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt},
@@ -31,7 +32,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tracing::{debug, warn};
-use x_disk_core::{CacheMode, VfsPath, VfsService};
+use x_disk_core::{CacheMode, Sealed, StagedView, VfsPath, VfsService};
 use x_disk_spec::{VfsError, VfsResult};
 
 /// How often the staged files are looked at for one that has been left alone long enough.
@@ -152,23 +153,23 @@ impl Staging {
     /// uploads one of them had in progress. What happens next is up to the caller: the
     /// [`Departing`] gives the files back when it is dropped, and drops them for good when
     /// [`keep_them_out`](Departing::keep_them_out) is called first.
-    pub async fn seal(self: &Arc<Self>, path: &VfsPath) -> Departing {
-        let sealed: Vec<(Arc<Staged>, bool)> = self
-            .within(path)
-            .into_iter()
-            .map(|staged| {
-                let orphaned = staged.orphaned.swap(true, Ordering::SeqCst);
-                (staged, orphaned)
-            })
-            .collect();
-        // The content stays locked for as long as an upload of it runs.
-        for (staged, _) in &sealed {
+    pub async fn seal(&self, path: &VfsPath) -> Departing {
+        let departing = Departing {
+            sealed: self
+                .within(path)
+                .into_iter()
+                .map(|staged| {
+                    let orphaned = staged.orphaned.swap(true, Ordering::SeqCst);
+                    (staged, orphaned)
+                })
+                .collect(),
+        };
+        // Made before anything is waited for, so that a caller cancelled meanwhile gives the
+        // files back. The content stays locked for as long as an upload of it runs.
+        for (staged, _) in &departing.sealed {
             let _content = staged.content.lock().await;
         }
-        Departing {
-            staging: Arc::clone(self),
-            sealed,
-        }
+        departing
     }
 
     /// Moves what is staged at `from` and below it to `to`, so that whatever is uploaded from
@@ -285,7 +286,10 @@ impl Staging {
                 );
             }
         }
-        lock(&self.files).retain(|_, staged| staged.is_dirty() || Arc::strong_count(staged) > 1);
+        // An orphan is never uploaded: once nobody holds it, it is forgotten.
+        lock(&self.files).retain(|_, staged| {
+            !staged.is_orphaned() && (staged.is_dirty() || Arc::strong_count(staged) > 1)
+        });
     }
 
     fn start_uploader(self: &Arc<Self>) {
@@ -316,7 +320,6 @@ impl Drop for Staging {
 /// before the namespace changes. Dropped as it is, it gives the files back what they were, so a
 /// change that was refused costs them nothing.
 pub struct Departing {
-    staging: Arc<Staging>,
     /// Each staged file with whether it was an orphan already.
     sealed: Vec<(Arc<Staged>, bool)>,
 }
@@ -332,15 +335,53 @@ impl Departing {
         self.sealed.is_empty()
     }
 
-    /// The files are gone for good: their staged content is dropped and never uploaded.
+    /// The files are gone for good: what was stopped stays orphaned, never uploaded, and is
+    /// forgotten by the table once nobody holds it.
     pub fn keep_them_out(mut self) {
-        lock(&self.staging.files).retain(|_, held| {
-            !self
-                .sealed
-                .iter()
-                .any(|(staged, _)| Arc::ptr_eq(held, staged))
-        });
         self.sealed.clear();
+    }
+}
+
+impl Sealed for Departing {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn keep_out(self: Box<Self>) {
+        (*self).keep_them_out();
+    }
+}
+
+/// What the table stages is what every gateway sees through the `VfsService` it was opened for.
+#[async_trait]
+impl StagedView for Staging {
+    fn staged_size(&self, path: &VfsPath) -> Option<u64> {
+        Staging::staged_size(self, path)
+    }
+
+    fn staged_children(&self, dir: &VfsPath) -> Vec<(String, u64)> {
+        Staging::staged_children(self, dir)
+    }
+
+    async fn read_staged(
+        &self,
+        path: &VfsPath,
+        offset: u64,
+        size: u64,
+    ) -> Option<VfsResult<Bytes>> {
+        Staging::read_staged(self, path, offset, size).await
+    }
+
+    async fn settle(&self, path: &VfsPath) -> VfsResult<()> {
+        Staging::settle(self, path).await
+    }
+
+    async fn seal(&self, path: &VfsPath) -> Box<dyn Sealed> {
+        Box::new(Staging::seal(self, path).await)
+    }
+
+    async fn relocate(&self, from: &VfsPath, to: &VfsPath) {
+        Staging::relocate(self, from, to).await;
     }
 }
 
@@ -595,7 +636,10 @@ impl Room {
 }
 
 /// Removes the staging files that processes which are gone left behind in `dir`.
-async fn sweep_leftovers(dir: &Path) {
+///
+/// Whoever opens a staging directory calls this: what a gateway that was killed or crashed had
+/// staged belongs to nobody any more, and the files keep the space they take.
+pub async fn sweep_leftovers(dir: &Path) {
     let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
         return;
     };
@@ -679,6 +723,7 @@ mod tests {
         /// Lets a test hold an upload for as long as it wants.
         gate: Mutex<Option<Arc<UploadGate>>>,
         refuses: AtomicBool,
+        refuses_deletes: AtomicBool,
         writes: AtomicUsize,
     }
 
@@ -839,7 +884,36 @@ mod tests {
             self.stat(path).await
         }
 
+        async fn rename(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
+            let inside = format!("{}/", from.as_str());
+            let moved: Vec<String> = lock(&self.files)
+                .keys()
+                .filter(|held| held.as_str() == from.as_str() || held.starts_with(&inside))
+                .cloned()
+                .collect();
+            if moved.is_empty() {
+                return Err(VfsError::NotFound(from.to_string()));
+            }
+            // The lock is let go of at the end of the block, before anything is awaited.
+            {
+                let mut renamed = lock(&self.files);
+                for before in &moved {
+                    let after = format!(
+                        "{}{}",
+                        to.as_str(),
+                        before.strip_prefix(from.as_str()).unwrap_or_default()
+                    );
+                    let content = renamed.remove(before).unwrap_or_default();
+                    renamed.insert(after, content);
+                }
+            }
+            self.stat(to).await
+        }
+
         async fn delete(&self, path: &VfsPath) -> VfsResult<()> {
+            if self.refuses_deletes.load(Ordering::SeqCst) {
+                return Err(VfsError::Backend("the drive refuses deletes".to_string()));
+            }
             let mut files = lock(&self.files);
             let raw = path.as_str();
             if files.remove(raw).is_some() {
@@ -866,12 +940,24 @@ mod tests {
             files: Mutex::new(BTreeMap::from([("/dir/".to_string(), Vec::new())])),
             gate: Mutex::new(None),
             refuses: AtomicBool::new(false),
+            refuses_deletes: AtomicBool::new(false),
             writes: AtomicUsize::new(0),
         });
         let vfs = Arc::new(VfsService::new());
         vfs.mount(VfsPath::parse("/drive").unwrap(), drive.clone())
             .unwrap();
         (vfs, drive)
+    }
+
+    /// A staging table whose content the `VfsService` shows to every gateway.
+    async fn shown_staging(
+        vfs: &Arc<VfsService>,
+        dir: &Path,
+        config: StagingConfig,
+    ) -> Arc<Staging> {
+        let staging = staging(vfs, dir, config).await;
+        vfs.show_staging_of(&staging);
+        staging
     }
 
     /// Settings under which nothing is uploaded unless a test asks for it.
@@ -1072,7 +1158,9 @@ mod tests {
         let writes = drive.writes.load(Ordering::SeqCst);
         assert!(!staged.upload(&vfs).await.unwrap());
         assert_eq!(drive.writes.load(Ordering::SeqCst), writes);
-        assert!(lock(&staging.files).is_empty());
+        // An orphan nobody holds is forgotten.
+        drop(staged);
+        until(LOOK_EVERY * 6, || lock(&staging.files).is_empty()).await;
     }
 
     #[tokio::test]
@@ -1260,6 +1348,155 @@ mod tests {
         // What lies outside the tree is left alone.
         assert!(held(&drive, "/dir/elsewhere").is_empty());
         assert_eq!(staging.staged_size(&path("/drive/dir/elsewhere")), Some(5));
+    }
+
+    #[tokio::test]
+    async fn what_the_table_stages_is_what_the_vfs_shows_every_gateway() {
+        let (vfs, drive) = drive();
+        let dir = tempfile::tempdir().unwrap();
+        let staging = shown_staging(&vfs, dir.path(), patient()).await;
+        let file = path("/drive/dir/new.txt");
+        let staged = staging.open_write(&file, true).await.unwrap();
+        staged.write_at(0, b"half written").await.unwrap();
+
+        // A file the drive does not hold yet is there for every gateway, as long as what is
+        // staged for it.
+        let meta = vfs.stat(&file).await.unwrap();
+        assert_eq!((meta.kind, meta.size), (EntryKind::File, 12));
+        let names: Vec<String> = vfs
+            .list(&path("/drive/dir"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|meta| meta.name)
+            .collect();
+        assert_eq!(names, ["new.txt"]);
+        assert_eq!(
+            vfs.read_range(&file, ReadRange::slice(5, 100))
+                .await
+                .unwrap(),
+            &b"written"[..]
+        );
+        assert_eq!(
+            vfs.read_range(&file, ReadRange::slice(12, 1)).await,
+            Err(VfsError::InvalidRange {
+                offset: 12,
+                size: 12
+            })
+        );
+
+        // Let go of: the drive holds it, nothing is staged there any longer, and it reads the
+        // same through the drive.
+        staging.close(staged).await.unwrap();
+        assert_eq!(held(&drive, "/dir/new.txt"), b"half written");
+        assert_eq!(staging.staged_size(&file), None);
+        assert_eq!(
+            vfs.read_range(&file, ReadRange::full()).await.unwrap(),
+            &b"half written"[..]
+        );
+        assert_eq!(vfs.stat(&file).await.unwrap().size, 12);
+    }
+
+    #[tokio::test]
+    async fn a_write_through_the_vfs_replaces_what_is_staged_and_it_does_not_come_back() {
+        let (vfs, drive) = drive();
+        let dir = tempfile::tempdir().unwrap();
+        let idle_after = Duration::from_millis(150);
+        let staging = shown_staging(
+            &vfs,
+            dir.path(),
+            StagingConfig {
+                idle_after,
+                ..StagingConfig::default()
+            },
+        )
+        .await;
+        let file = path("/drive/dir/a");
+        let staged = staging.open_write(&file, true).await.unwrap();
+        staged.write_at(0, b"stale edit").await.unwrap();
+
+        // Another gateway writes through: what was staged there is replaced for good.
+        vfs.write(&file, Bytes::from_static(b"put")).await.unwrap();
+        assert!(staged.is_orphaned());
+        assert_eq!(staging.staged_size(&file), None);
+        assert_eq!(
+            vfs.read_range(&file, ReadRange::full()).await.unwrap(),
+            &b"put"[..]
+        );
+        // Left alone for longer than it takes anything staged to go up: nothing does.
+        tokio::time::sleep(LOOK_EVERY * 4 + idle_after * 2).await;
+        assert_eq!(held(&drive, "/dir/a"), b"put");
+        assert_eq!(
+            drive.writes.load(Ordering::SeqCst),
+            1,
+            "only the write through reached the drive"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_through_the_vfs_stops_the_staged_copy_for_good() {
+        let (vfs, drive) = drive();
+        let dir = tempfile::tempdir().unwrap();
+        let staging = shown_staging(&vfs, dir.path(), patient()).await;
+        let file = path("/drive/dir/a");
+        let staged = staging.open_write(&file, true).await.unwrap();
+        staged.write_at(0, b"half written").await.unwrap();
+
+        // The drive never had the file; deleting it goes all the same.
+        vfs.delete(&file).await.unwrap();
+        assert!(staged.is_orphaned());
+        assert_eq!(staging.staged_size(&file), None);
+        assert!(matches!(vfs.stat(&file).await, Err(VfsError::NotFound(_))));
+        assert!(!staged.upload(&vfs).await.unwrap());
+        assert_eq!(drive.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_delete_the_drive_refuses_leaves_the_staged_copy_able_to_upload() {
+        let (vfs, drive) = drive();
+        let dir = tempfile::tempdir().unwrap();
+        let staging = shown_staging(&vfs, dir.path(), patient()).await;
+        let file = path("/drive/dir/a");
+        let staged = staging.open_write(&file, true).await.unwrap();
+        staged.write_at(0, b"kept").await.unwrap();
+
+        drive.refuses_deletes.store(true, Ordering::SeqCst);
+        assert!(vfs.delete(&file).await.is_err());
+        assert!(!staged.is_orphaned());
+        assert_eq!(staging.staged_size(&file), Some(4));
+        drive.refuses_deletes.store(false, Ordering::SeqCst);
+        staging.close(staged).await.unwrap();
+        assert_eq!(held(&drive, "/dir/a"), b"kept");
+    }
+
+    #[tokio::test]
+    async fn renaming_through_the_vfs_uploads_first_and_the_staged_copy_follows() {
+        let (vfs, drive) = drive();
+        let dir = tempfile::tempdir().unwrap();
+        let staging = shown_staging(&vfs, dir.path(), patient()).await;
+        let from = path("/drive/dir/a");
+        let to = path("/drive/dir/b");
+        let moved = staging.open_write(&from, true).await.unwrap();
+        moved.write_at(0, b"moved").await.unwrap();
+        let replaced = staging.open_write(&to, true).await.unwrap();
+        replaced.write_at(0, b"stale").await.unwrap();
+
+        vfs.rename(&from, &to).await.unwrap();
+        // The drive was given the edits before anything moved.
+        assert_eq!(held(&drive, "/dir/b"), b"moved");
+        assert!(held(&drive, "/dir/a").is_empty());
+        // What was staged for the file follows it; what was staged for the file it replaced
+        // is out for good.
+        assert_eq!(moved.path(), to);
+        assert_eq!(staging.staged_size(&to), Some(5));
+        assert!(replaced.is_orphaned());
+
+        // Writing goes on under the new name.
+        moved.write_at(5, b"!").await.unwrap();
+        staging.close(moved).await.unwrap();
+        assert_eq!(held(&drive, "/dir/b"), b"moved!");
+        assert!(held(&drive, "/dir/a").is_empty());
+        assert!(!replaced.upload(&vfs).await.unwrap());
     }
 
     #[test]

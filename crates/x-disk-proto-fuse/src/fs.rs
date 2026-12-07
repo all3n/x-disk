@@ -2,9 +2,11 @@
 //!
 //! Every operation lands on the [`VfsService`] except for what the mount answers on its own:
 //! files being edited are staged locally and uploaded as a whole, files are created on the drive
-//! only once there is content, a file that is deleted or replaced waits for the uploads in
-//! flight before it goes, and the metadata macOS Finder writes next to every file is
-//! swallowed here. `specs/contracts/vfs-semantics.md`, section 11, has the details.
+//! only once there is content, and the metadata macOS Finder writes next to every file is
+//! swallowed here. The mount tells the VFS what it stages, so every gateway sees a file as its
+//! last edit left it, and the VFS stops what is staged before the namespace changes under it:
+//! a file that is deleted or replaced does not come back. `specs/contracts/vfs-semantics.md`,
+//! sections 11 and 12, have the details.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -17,14 +19,15 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::Mutex as Staged;
 use tracing::{debug, warn};
 use unifuse::{
     DirEntry, FileAttr, FileHandle, FileType, FsError, OpenFlags, StatFs, UniFuseFilesystem,
 };
-use x_disk_core::{VfsPath, VfsService};
-use x_disk_spec::{EntryKind, EntryMeta, ReadRange, VfsError};
+use x_disk_core::{Sealed, StagedView, VfsPath, VfsService};
+use x_disk_spec::{EntryKind, EntryMeta, ReadRange, VfsError, VfsResult};
 
 use x_disk_cache::StagingFile;
 
@@ -75,11 +78,22 @@ const UNSWEPT_CREATE: Duration = Duration::from_secs(60);
 
 /// The VFS namespace as `unifuse` presents it to the kernel.
 pub struct VfsFuse {
-    vfs: Arc<VfsService>,
+    /// The open files. The VFS shows what they stage to every gateway.
+    open: Arc<OpenFiles>,
     options: FuseOptions,
+    next_handle: AtomicU64,
+}
+
+/// The open files of a mount, with the clock that tells which handle edited a file last.
+///
+/// The [`VfsService`] keeps a weak view of this: a file is, for every gateway of the process,
+/// what the handle that edited it last staged. Before the namespace changes under a file the
+/// VFS stops its handles and waits for what they had in progress (`vfs-semantics.md`,
+/// section 12).
+struct OpenFiles {
+    vfs: Arc<VfsService>,
     /// The open files, by handle.
     handles: Mutex<HashMap<u64, Arc<Handle>>>,
-    next_handle: AtomicU64,
     /// Counts edits, so that the handle that wrote a file last can be told from the others.
     edits: AtomicU64,
 }
@@ -154,17 +168,188 @@ impl Handle {
 }
 
 impl VfsFuse {
-    /// Wraps `vfs` for a mount with the given options.
+    /// Wraps `vfs` for a mount with the given options, and tells `vfs` what the mount stages.
     pub fn new(vfs: Arc<VfsService>, options: FuseOptions) -> Self {
-        Self {
-            vfs,
-            options,
+        let open = Arc::new(OpenFiles {
+            vfs: Arc::clone(&vfs),
             handles: Mutex::new(HashMap::new()),
-            next_handle: AtomicU64::new(0),
             edits: AtomicU64::new(0),
+        });
+        // For as long as the mount lives, what it stages is what every gateway sees.
+        vfs.show_staging_of(&open);
+        Self {
+            open,
+            options,
+            next_handle: AtomicU64::new(0),
         }
     }
 
+    fn register(&self, make: impl FnOnce(u64) -> Handle) -> FileHandle {
+        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        let mut made = make(id);
+        // A handle born with staged content edited its file.
+        if made.staged.get_mut().is_some() {
+            made.edited.store(self.open.tick(), Ordering::SeqCst);
+        }
+        lock(&self.open.handles).insert(id, Arc::new(made));
+        FileHandle(id)
+    }
+
+    /// Everything that would change the drive is refused on a read-only mount.
+    fn deny_changes(&self) -> Result<(), FsError> {
+        if self.options.read_only {
+            Err(FsError::ReadOnly)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A drive that cannot be changed at all says so here, before an application has written
+    /// a file it could never save.
+    async fn deny_changes_to(&self, path: &VfsPath) -> Result<(), FsError> {
+        match self.open.vfs.accepts_writes(path) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(FsError::PermissionDenied),
+            Err(err) => Err(translate(err, path)),
+        }
+    }
+
+    async fn stage(&self) -> Result<StagingFile, FsError> {
+        StagingFile::create(&self.options.spool_dir)
+            .await
+            .map_err(|err| FsError::Other(format!("cannot create a local staging file: {err}")))
+    }
+
+    /// Uploads what a handle staged, if anything.
+    async fn sync(&self, handle: &Handle) -> Result<(), FsError> {
+        self.open
+            .upload(handle)
+            .await
+            .map(|_| ())
+            .map_err(|err| translate(err, &handle.path()))
+    }
+
+    /// The children of a directory as the mount shows them, OS metadata noise left out. A
+    /// file created but not flushed yet is among them: the VFS shows what is staged.
+    async fn children(&self, path: &VfsPath) -> Result<Vec<EntryMeta>, FsError> {
+        let listed = self
+            .open
+            .vfs
+            .list(path)
+            .await
+            .map_err(|err| translate(err, path))?;
+        Ok(listed
+            .into_iter()
+            .filter(|meta| !is_noise(&meta.name))
+            .collect())
+    }
+
+    /// What the kernel is told about `path`.
+    async fn attr(&self, path: &VfsPath) -> Result<FileAttr, FsError> {
+        // Nothing is there under the name the kernel asked for. The platform adapters keep
+        // asking for the name a file had when it was opened, so a renamed file answers to it
+        // for as long as the handle lives: the names are followed to where the file is now.
+        // Each name is left at most once, so the walk ends whatever the handles remember.
+        let mut seen = HashSet::new();
+        let mut current = path.clone();
+        loop {
+            // A file a handle is still editing is as long as its staged content; the VFS knows.
+            match self.open.vfs.stat(&current).await {
+                Ok(meta) => return Ok(self.attr_of(&meta)),
+                Err(VfsError::NotFound(_)) => {}
+                Err(err) => return Err(translate(err, path)),
+            }
+            let unseen = seen.insert(current.clone());
+            match self.open.handle_formerly_at(&current) {
+                Some(moved) if unseen => current = moved.path(),
+                _ => break,
+            }
+        }
+        // The same goes for a file deleted while it is open: it exists until the handle
+        // closes, as an unnamed file does on a disk.
+        match self.open.handles_below(&current, false).first() {
+            Some(ghost) => {
+                let staged = match ghost.staged.try_lock() {
+                    Ok(slot) => slot.as_ref().map_or(0, StagingFile::size),
+                    Err(_) => 0,
+                };
+                Ok(self.file_attr(staged))
+            }
+            None => Err(FsError::NotFound),
+        }
+    }
+
+    fn file_attr(&self, size: u64) -> FileAttr {
+        let mut attr = FileAttr::regular(size, if self.options.read_only { 0o444 } else { 0o644 });
+        attr.uid = self.options.uid;
+        attr.gid = self.options.gid;
+        attr
+    }
+
+    fn attr_of(&self, meta: &EntryMeta) -> FileAttr {
+        let mut attr = match meta.kind {
+            EntryKind::File => self.file_attr(meta.size),
+            EntryKind::Directory => {
+                let mut attr =
+                    FileAttr::directory(if self.options.read_only { 0o555 } else { 0o755 });
+                attr.uid = self.options.uid;
+                attr.gid = self.options.gid;
+                attr
+            }
+        };
+        if let Some(modified) = modified_at(meta.modified_at_ms) {
+            attr.atime = modified;
+            attr.mtime = modified;
+            attr.ctime = modified;
+            attr.crtime = modified;
+        }
+        attr
+    }
+
+    /// Cuts or extends the file at `path` to `size` bytes.
+    async fn truncate(&self, path: &VfsPath, size: u64) -> Result<(), FsError> {
+        let mut staged = false;
+        for handle in self.open.handles_below(path, false) {
+            let mut slot = handle.staged.lock().await;
+            if let Some(spool) = slot.as_mut() {
+                spool
+                    .resize(size)
+                    .await
+                    .map_err(|err| translate(err, path))?;
+                self.open.note_edit(&handle);
+                staged = true;
+            }
+        }
+        if staged {
+            return Ok(());
+        }
+        if size == 0 {
+            self.open
+                .vfs
+                .write(path, Bytes::new())
+                .await
+                .map_err(|err| translate(err, path))?;
+            return Ok(());
+        }
+        // Cutting keeps the head of the file; extending needs all of it before the zeros.
+        let mut spool = self.stage().await?;
+        spool
+            .fetch(&self.open.vfs, path, Some(size))
+            .await
+            .map_err(|err| translate(err, path))?;
+        spool
+            .resize(size)
+            .await
+            .map_err(|err| translate(err, path))?;
+        spool
+            .upload(&self.open.vfs, path)
+            .await
+            .map_err(|err| translate(err, path))?;
+        Ok(())
+    }
+}
+
+impl OpenFiles {
     /// One tick of the mount's edit clock.
     fn tick(&self) -> u64 {
         self.edits.fetch_add(1, Ordering::Relaxed) + 1
@@ -184,17 +369,6 @@ impl VfsFuse {
             .filter(|handle| !handle.sink && handle.id != except)
             .filter(|handle| matches!(handle.staged.try_lock(), Ok(slot) if slot.is_some()))
             .max_by_key(|handle| handle.edited.load(Ordering::SeqCst))
-    }
-
-    fn register(&self, make: impl FnOnce(u64) -> Handle) -> FileHandle {
-        let id = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        let mut made = make(id);
-        // A handle born with staged content edited its file.
-        if made.staged.get_mut().is_some() {
-            made.edited.store(self.tick(), Ordering::SeqCst);
-        }
-        lock(&self.handles).insert(id, Arc::new(made));
-        FileHandle(id)
     }
 
     fn handle(&self, fh: FileHandle) -> Result<Arc<Handle>, FsError> {
@@ -266,224 +440,144 @@ impl VfsFuse {
         });
     }
 
-    /// Everything that would change the drive is refused on a read-only mount.
-    fn deny_changes(&self) -> Result<(), FsError> {
-        if self.options.read_only {
-            Err(FsError::ReadOnly)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// A drive that cannot be changed at all says so here, before an application has written
-    /// a file it could never save.
-    async fn deny_changes_to(&self, path: &VfsPath) -> Result<(), FsError> {
-        match self.vfs.accepts_writes(path) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(FsError::PermissionDenied),
-            Err(err) => Err(translate(err, path)),
-        }
-    }
-
-    async fn stage(&self) -> Result<StagingFile, FsError> {
-        StagingFile::create(&self.options.spool_dir)
-            .await
-            .map_err(|err| FsError::Other(format!("cannot create a local staging file: {err}")))
-    }
-
-    /// Uploads what a handle staged, if anything.
-    async fn sync(&self, handle: &Handle) -> Result<(), FsError> {
+    /// Uploads what a handle staged, unless the drive holds it or the file is gone. Says
+    /// whether it went up.
+    async fn upload(&self, handle: &Handle) -> VfsResult<bool> {
         let mut staged = handle.staged.lock().await;
         // Judged under the lock: the file may have left the namespace while the handle waited.
         if !handle.dirty.load(Ordering::SeqCst) || handle.orphaned.load(Ordering::SeqCst) {
-            return Ok(());
+            return Ok(false);
         }
         let Some(spool) = staged.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
         let path = handle.path();
-        let meta = spool.upload(&self.vfs, &path).await;
-        match meta {
-            Ok(meta) => {
-                handle.dirty.store(false, Ordering::SeqCst);
-                debug!(
-                    path = %path,
-                    size = meta.size,
-                    "uploaded the staged content of a file edited through the mount"
-                );
-                Ok(())
-            }
-            Err(err) => Err(translate(err, &path)),
-        }
+        let meta = spool.upload(&self.vfs, &path).await?;
+        handle.dirty.store(false, Ordering::SeqCst);
+        debug!(
+            path = %path,
+            size = meta.size,
+            "uploaded the staged content of a file edited through the mount"
+        );
+        Ok(true)
     }
 
     /// Uploads everything staged below `path`, so that the namespace may change under it.
-    async fn sync_below(&self, path: &VfsPath) -> Result<(), FsError> {
+    async fn sync_below(&self, path: &VfsPath) -> VfsResult<()> {
         for handle in self.handles_below(path, true) {
-            self.sync(&handle).await?;
+            self.upload(&handle).await?;
         }
         Ok(())
     }
 
-    /// The children of a directory as the mount shows them, OS metadata noise left out.
-    async fn children(&self, path: &VfsPath) -> Result<Vec<EntryMeta>, FsError> {
-        let listed = self
-            .vfs
-            .list(path)
-            .await
-            .map_err(|err| translate(err, path))?;
-        Ok(listed
-            .into_iter()
-            .filter(|meta| !is_noise(&meta.name))
-            .collect())
-    }
-
-    /// What the kernel is told about `path`.
-    async fn attr(&self, path: &VfsPath) -> Result<FileAttr, FsError> {
-        // Nothing is there under the name the kernel asked for. The platform adapters keep
-        // asking for the name a file had when it was opened, so a renamed file answers to it
-        // for as long as the handle lives: the names are followed to where the file is now.
-        // Each name is left at most once, so the walk ends whatever the handles remember.
-        let mut seen = HashSet::new();
-        let mut current = path.clone();
-        loop {
-            // A file a handle is still editing is as long as its staged content.
-            if !self.live_handles(&current).is_empty() {
-                if let Some(editor) = self.last_editor(&current, u64::MAX) {
-                    if let Ok(staged) = editor.staged.try_lock() {
-                        if let Some(spool) = staged.as_ref() {
-                            return Ok(self.file_attr(spool.size()));
-                        }
-                    }
+    /// The files below `from` are below `to` now: their handles follow, and each remembers
+    /// the name its file had, for the platform that keeps asking under it.
+    fn follow(&self, from: &VfsPath, to: &VfsPath) {
+        for handle in self.handles_below(from, true) {
+            let rest = handle.path().strip_prefix(from);
+            if let Some(Ok(moved)) = rest.map(|rest| to.join(rest.as_str())) {
+                let current = lock(&handle.path).clone();
+                let mut names = lock(&handle.former);
+                // A name the file is at again is not a former one.
+                names.retain(|name| *name != moved);
+                if current != moved {
+                    names.push(current);
                 }
+                drop(names);
+                *lock(&handle.path) = moved;
             }
-            match self.vfs.stat(&current).await {
-                Ok(meta) => return Ok(self.attr_of(&meta)),
-                Err(VfsError::NotFound(_)) => {}
-                Err(err) => return Err(translate(err, path)),
-            }
-            let unseen = seen.insert(current.clone());
-            match self.handle_formerly_at(&current) {
-                Some(moved) if unseen => current = moved.path(),
-                _ => break,
-            }
-        }
-        // The same goes for a file deleted while it is open: it exists until the handle
-        // closes, as an unnamed file does on a disk.
-        match self.handles_below(&current, false).first() {
-            Some(ghost) => {
-                let staged = match ghost.staged.try_lock() {
-                    Ok(slot) => slot.as_ref().map_or(0, StagingFile::size),
-                    Err(_) => 0,
-                };
-                Ok(self.file_attr(staged))
-            }
-            None => Err(FsError::NotFound),
         }
     }
+}
 
-    fn file_attr(&self, size: u64) -> FileAttr {
-        let mut attr = FileAttr::regular(size, if self.options.read_only { 0o444 } else { 0o644 });
-        attr.uid = self.options.uid;
-        attr.gid = self.options.gid;
-        attr
+/// What the mount stages is what every gateway sees of the files it is writing, and what the
+/// VFS stops before the namespace changes under it.
+#[async_trait]
+impl StagedView for OpenFiles {
+    /// A file a handle is editing is as long as what the handle that edited it last staged.
+    fn staged_size(&self, path: &VfsPath) -> Option<u64> {
+        let editor = self.last_editor(path, u64::MAX)?;
+        let staged = editor.staged.try_lock().ok()?;
+        staged.as_ref().map(StagingFile::size)
     }
 
-    fn attr_of(&self, meta: &EntryMeta) -> FileAttr {
-        let mut attr = match meta.kind {
-            EntryKind::File => self.file_attr(meta.size),
-            EntryKind::Directory => {
-                let mut attr =
-                    FileAttr::directory(if self.options.read_only { 0o555 } else { 0o755 });
-                attr.uid = self.options.uid;
-                attr.gid = self.options.gid;
-                attr
-            }
-        };
-        if let Some(modified) = modified_at(meta.modified_at_ms) {
-            attr.atime = modified;
-            attr.mtime = modified;
-            attr.ctime = modified;
-            attr.crtime = modified;
-        }
-        attr
+    fn staged_children(&self, dir: &VfsPath) -> Vec<(String, u64)> {
+        self.live_children(dir)
+            .into_iter()
+            .filter_map(|handle| {
+                let staged = handle.staged.try_lock().ok()?;
+                let size = staged.as_ref().map(StagingFile::size)?;
+                Some((handle.path().file_name()?.to_owned(), size))
+            })
+            .collect()
     }
 
-    /// Cuts or extends the file at `path` to `size` bytes.
-    async fn truncate(&self, path: &VfsPath, size: u64) -> Result<(), FsError> {
-        let mut staged = false;
-        for handle in self.handles_below(path, false) {
-            let mut slot = handle.staged.lock().await;
-            if let Some(spool) = slot.as_mut() {
-                spool
-                    .resize(size)
-                    .await
-                    .map_err(|err| translate(err, path))?;
-                self.note_edit(&handle);
-                staged = true;
-            }
-        }
-        if staged {
-            return Ok(());
-        }
-        if size == 0 {
-            self.vfs
-                .write(path, Bytes::new())
-                .await
-                .map_err(|err| translate(err, path))?;
-            return Ok(());
-        }
-        // Cutting keeps the head of the file; extending needs all of it before the zeros.
-        let mut spool = self.stage().await?;
-        spool
-            .fetch(&self.vfs, path, Some(size))
-            .await
-            .map_err(|err| translate(err, path))?;
-        spool
-            .resize(size)
-            .await
-            .map_err(|err| translate(err, path))?;
-        spool
-            .upload(&self.vfs, path)
-            .await
-            .map_err(|err| translate(err, path))?;
-        Ok(())
+    async fn read_staged(
+        &self,
+        path: &VfsPath,
+        offset: u64,
+        size: u64,
+    ) -> Option<VfsResult<Bytes>> {
+        let editor = self.last_editor(path, u64::MAX)?;
+        let mut staged = editor.staged.lock().await;
+        let spool = staged.as_mut()?;
+        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        Some(spool.read_at(offset, size).await.map(Bytes::from))
+    }
+
+    async fn settle(&self, path: &VfsPath) -> VfsResult<()> {
+        self.sync_below(path).await
+    }
+
+    async fn seal(&self, path: &VfsPath) -> Box<dyn Sealed> {
+        Box::new(Departing::seal(self.handles_below(path, true)).await)
+    }
+
+    async fn relocate(&self, from: &VfsPath, to: &VfsPath) {
+        self.follow(from, to);
     }
 }
 
 /// The open handles of a file that is about to leave the namespace or to be replaced.
 ///
-/// While this exists they upload nothing, and an upload one of them had in progress has run
-/// out before the namespace changes. Dropped without [`commit`](Self::commit), it gives the
-/// handles back what they were: a change that was refused, or abandoned, costs them nothing.
+/// While it exists they upload nothing, and an upload one of them had in progress has run out
+/// before the namespace changes. Dropped as it is, it gives the handles back what they were: a
+/// change that was refused, or a caller that was cancelled, costs them nothing.
 struct Departing {
     /// Each handle with whether it was an orphan already.
     handles: Vec<(Arc<Handle>, bool)>,
 }
 
 impl Departing {
-    fn len(&self) -> usize {
+    async fn seal(handles: Vec<Arc<Handle>>) -> Self {
+        // Made before anything is waited for, so that a caller cancelled meanwhile gives the
+        // handles back.
+        let departing = Self {
+            handles: handles
+                .into_iter()
+                .map(|handle| {
+                    let orphaned = handle.orphaned.swap(true, Ordering::SeqCst);
+                    (handle, orphaned)
+                })
+                .collect(),
+        };
+        // The staged content stays locked for as long as an upload of it runs.
+        for (handle, _) in &departing.handles {
+            let _staged = handle.staged.lock().await;
+        }
+        departing
+    }
+}
+
+impl Sealed for Departing {
+    fn count(&self) -> usize {
         self.handles.len()
     }
 
-    async fn seal(handles: Vec<Arc<Handle>>) -> Self {
-        let sealed: Vec<(Arc<Handle>, bool)> = handles
-            .into_iter()
-            .map(|handle| {
-                let orphaned = handle.orphaned.swap(true, Ordering::SeqCst);
-                (handle, orphaned)
-            })
-            .collect();
-        // The staged content stays locked for as long as an upload of it runs.
-        for (handle, _) in &sealed {
-            let _staged = handle.staged.lock().await;
-        }
-        Self { handles: sealed }
-    }
-
-    /// The file is gone for good: its handles stay orphans.
-    fn commit(mut self) {
-        self.handles.clear();
+    fn keep_out(self: Box<Self>) {
+        // The files are gone for good: their handles stay orphans.
+        let mut departing = *self;
+        departing.handles.clear();
     }
 }
 
@@ -500,7 +594,7 @@ impl UniFuseFilesystem for VfsFuse {
         let path = locate(path)?;
         // The metadata Finder writes is "not there" for whoever looks for it, except for the
         // platform, which asks about the file it just let an application open.
-        if path.is_os_metadata_noise() && self.handles_below(&path, false).is_empty() {
+        if path.is_os_metadata_noise() && self.open.handles_below(&path, false).is_empty() {
             return Err(FsError::NotFound);
         }
         self.attr(&path).await
@@ -545,7 +639,7 @@ impl UniFuseFilesystem for VfsFuse {
         }
         // The platform adapters drop the handle `create` returns and call `open` right after it;
         // that handle is picked up here so its staged content is neither lost nor leaked.
-        if let Some(handle) = self.pick_up(&path) {
+        if let Some(handle) = self.open.pick_up(&path) {
             return Ok(handle);
         }
         // `attr` knows about files that are created but not on the drive yet.
@@ -576,7 +670,7 @@ impl UniFuseFilesystem for VfsFuse {
         _mode: u32,
     ) -> Result<(FileHandle, FileAttr), FsError> {
         let path = locate(path)?;
-        self.sweep(UNSWEPT_CREATE);
+        self.open.sweep(UNSWEPT_CREATE);
         if path.is_os_metadata_noise() {
             return Ok((
                 self.register(|id| Handle::sink(id, path, true)),
@@ -585,7 +679,7 @@ impl UniFuseFilesystem for VfsFuse {
         }
         self.deny_changes()?;
         self.deny_changes_to(&path).await?;
-        let existing = match self.vfs.stat(&path).await {
+        let existing = match self.open.vfs.stat(&path).await {
             Ok(meta) => Some(meta),
             Err(VfsError::NotFound(_)) => None,
             Err(err) => return Err(translate(err, &path)),
@@ -604,7 +698,8 @@ impl UniFuseFilesystem for VfsFuse {
             if existing.is_some() {
                 return Err(FsError::AlreadyExists);
             }
-            self.vfs
+            self.open
+                .vfs
                 .write(&path, Bytes::new())
                 .await
                 .map_err(|err| translate(err, &path))?;
@@ -633,7 +728,7 @@ impl UniFuseFilesystem for VfsFuse {
         offset: u64,
         size: u32,
     ) -> Result<Vec<u8>, FsError> {
-        let handle = self.handle(fh)?;
+        let handle = self.open.handle(fh)?;
         if handle.sink {
             return Ok(Vec::new());
         }
@@ -647,7 +742,7 @@ impl UniFuseFilesystem for VfsFuse {
         drop(staged);
         let path = handle.path();
         // Edits made through another handle are what the file holds now, whoever reads it.
-        if let Some(editor) = self.last_editor(&path, handle.id) {
+        if let Some(editor) = self.open.last_editor(&path, handle.id) {
             let mut staged = editor.staged.lock().await;
             if let Some(spool) = staged.as_mut() {
                 return spool
@@ -657,6 +752,7 @@ impl UniFuseFilesystem for VfsFuse {
             }
         }
         match self
+            .open
             .vfs
             .read_range(&path, ReadRange::slice(offset, u64::from(size)))
             .await
@@ -675,7 +771,7 @@ impl UniFuseFilesystem for VfsFuse {
         offset: u64,
         data: &[u8],
     ) -> Result<u32, FsError> {
-        let handle = self.handle(fh)?;
+        let handle = self.open.handle(fh)?;
         if !handle.writable {
             return Err(FsError::PermissionDenied);
         }
@@ -689,7 +785,7 @@ impl UniFuseFilesystem for VfsFuse {
         // meanwhile, so two handles that start writing at once cannot wait for each other.
         let unstaged = handle.staged.lock().await.is_none();
         if unstaged {
-            for other in self.live_handles(&path) {
+            for other in self.open.live_handles(&path) {
                 if other.id != handle.id {
                     self.sync(&other).await?;
                 }
@@ -701,7 +797,7 @@ impl UniFuseFilesystem for VfsFuse {
             None => {
                 let mut fresh = self.stage().await?;
                 fresh
-                    .fetch(&self.vfs, &path, None)
+                    .fetch(&self.open.vfs, &path, None)
                     .await
                     .map_err(|err| translate(err, &path))?;
                 *slot = Some(fresh);
@@ -713,12 +809,12 @@ impl UniFuseFilesystem for VfsFuse {
             .write_at(offset, data)
             .await
             .map_err(|err| translate(err, &path))?;
-        self.note_edit(&handle);
+        self.open.note_edit(&handle);
         Ok(data.len() as u32)
     }
 
     async fn flush(&self, _path: &Path, fh: FileHandle) -> Result<(), FsError> {
-        let handle = self.handle(fh)?;
+        let handle = self.open.handle(fh)?;
         if !handle.sink {
             self.sync(&handle).await?;
         }
@@ -726,7 +822,7 @@ impl UniFuseFilesystem for VfsFuse {
     }
 
     async fn release(&self, _path: &Path, fh: FileHandle) -> Result<(), FsError> {
-        let Some(handle) = lock(&self.handles).get(&fh.0).cloned() else {
+        let Some(handle) = lock(&self.open.handles).get(&fh.0).cloned() else {
             return Ok(());
         };
         // Content nobody flushed belongs on the drive all the same, unless the file is gone.
@@ -743,7 +839,7 @@ impl UniFuseFilesystem for VfsFuse {
             }
         }
         // Listed until its last upload is over: a file deleted meanwhile waits for that one.
-        lock(&self.handles).remove(&fh.0);
+        lock(&self.open.handles).remove(&fh.0);
         Ok(())
     }
 
@@ -756,30 +852,17 @@ impl UniFuseFilesystem for VfsFuse {
         if path.is_os_metadata_noise() {
             return Ok(Vec::new());
         }
-        let listed = self.children(&path).await?;
-        let mut names: HashSet<String> = listed.iter().map(|meta| meta.name.clone()).collect();
-        let mut entries: Vec<DirEntry> = listed
+        let mut entries: Vec<DirEntry> = self
+            .children(&path)
+            .await?
             .into_iter()
+            // A file created through a handle reaches the drive at its first flush; until then
+            // what is staged for it is what the VFS lists.
             .map(|meta| DirEntry {
                 name: meta.name,
                 kind: kind_of(meta.kind),
             })
             .collect();
-        // A file created through a handle reaches the drive at its first flush; until then the
-        // handle is the only place that knows about it.
-        for handle in self.live_children(&path) {
-            let staged = matches!(handle.staged.try_lock(), Ok(slot) if slot.is_some());
-            if staged {
-                if let Some(name) = handle.path().file_name() {
-                    if names.insert(name.to_owned()) {
-                        entries.push(DirEntry {
-                            name: name.to_owned(),
-                            kind: FileType::RegularFile,
-                        });
-                    }
-                }
-            }
-        }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
     }
@@ -791,6 +874,7 @@ impl UniFuseFilesystem for VfsFuse {
         }
         self.deny_changes()?;
         let meta = self
+            .open
             .vfs
             .mkdir(&path)
             .await
@@ -805,6 +889,7 @@ impl UniFuseFilesystem for VfsFuse {
         }
         self.deny_changes()?;
         let meta = self
+            .open
             .vfs
             .stat(&path)
             .await
@@ -813,16 +898,16 @@ impl UniFuseFilesystem for VfsFuse {
             return Err(FsError::NotADirectory);
         }
         // A file created inside that is not on the drive yet counts as content.
-        if !self.children(&path).await?.is_empty() || !self.live_children(&path).is_empty() {
+        if !self.children(&path).await?.is_empty() {
             return Err(FsError::NotEmpty);
         }
-        let departing = Departing::seal(self.handles_below(&path, true)).await;
-        self.vfs
+        // The VFS stops the open handles before anything goes, and waits for the uploads they
+        // had in progress.
+        self.open
+            .vfs
             .delete(&path)
             .await
-            .map_err(|err| translate(err, &path))?;
-        departing.commit();
-        Ok(())
+            .map_err(|err| translate(err, &path))
     }
 
     async fn unlink(&self, path: &Path) -> Result<(), FsError> {
@@ -831,26 +916,19 @@ impl UniFuseFilesystem for VfsFuse {
             return Ok(());
         }
         self.deny_changes()?;
-        // Open handles stop uploading before anything goes, and an upload one of them has in
-        // progress is waited for: nothing can bring the file back.
-        let departing = Departing::seal(self.handles_below(&path, false)).await;
-        // A file created but not flushed yet exists for the applications using the mount.
-        let staged = departing.len() > 0;
-        match self.vfs.stat(&path).await {
-            Ok(meta) => {
-                if meta.kind != EntryKind::File {
-                    return Err(FsError::IsADirectory);
-                }
-                self.vfs
-                    .delete(&path)
-                    .await
-                    .map_err(|err| translate(err, &path))?;
-            }
-            Err(VfsError::NotFound(_)) if staged => {}
-            Err(err) => return Err(translate(err, &path)),
+        // A file created but not flushed yet exists for the applications using the mount: the
+        // VFS finds it, and takes it for gone although the drive never had it. It stops the
+        // open handles before anything goes and waits for the uploads they had in progress, so
+        // nothing can bring the file back.
+        match self.open.vfs.stat(&path).await {
+            Ok(meta) if meta.kind != EntryKind::File => Err(FsError::IsADirectory),
+            _ => self
+                .open
+                .vfs
+                .delete(&path)
+                .await
+                .map_err(|err| translate(err, &path)),
         }
-        departing.commit();
-        Ok(())
     }
 
     async fn rename(&self, from: &Path, to: &Path, flags: u32) -> Result<(), FsError> {
@@ -867,52 +945,40 @@ impl UniFuseFilesystem for VfsFuse {
         if flags != 0 {
             return Err(FsError::NotSupported);
         }
-        // The application may still hold the files open: what they staged goes up first.
-        self.sync_below(&from).await?;
         let source = self
+            .open
             .vfs
             .stat(&from)
             .await
             .map_err(|err| translate(err, &from))?;
         let replaces_dir = source.kind == EntryKind::Directory
             && self
+                .open
                 .vfs
                 .stat(&to)
                 .await
                 .is_ok_and(|meta| meta.kind == EntryKind::Directory);
-        // Whatever `to` held is replaced: its open handles stop uploading before that happens,
-        // and an upload one of them has in progress is waited for.
-        let replaced = Departing::seal(self.handles_below(&to, true)).await;
         if replaces_dir {
             // POSIX replaces an empty directory; the VFS would merge into it.
             if !self.children(&to).await?.is_empty() {
                 return Err(FsError::NotEmpty);
             }
-            self.vfs
+            self.open
+                .vfs
                 .delete(&to)
                 .await
                 .map_err(|err| translate(err, &to))?;
         }
-        self.vfs
+        // The VFS uploads what the open handles staged at the source, so that an application
+        // that wrote a file and renamed it before closing loses nothing; it stops the handles
+        // at `to` before what they had is replaced, and waits for the uploads in progress; and
+        // the handles follow the files afterwards.
+        self.open
+            .vfs
             .rename(&from, &to)
             .await
-            .map_err(|err| translate(err, &from))?;
-        replaced.commit();
-        for handle in self.handles_below(&from, true) {
-            let rest = handle.path().strip_prefix(&from);
-            if let Some(Ok(moved)) = rest.map(|rest| to.join(rest.as_str())) {
-                let current = lock(&handle.path).clone();
-                let mut names = lock(&handle.former);
-                // A name the file is at again is not a former one.
-                names.retain(|name| *name != moved);
-                if current != moved {
-                    names.push(current);
-                }
-                drop(names);
-                *lock(&handle.path) = moved;
-            }
-        }
-        Ok(())
+            .map(|_| ())
+            .map_err(|err| translate(err, &from))
     }
 
     async fn statfs(&self, _path: &Path) -> Result<StatFs, FsError> {
@@ -930,7 +996,7 @@ impl UniFuseFilesystem for VfsFuse {
 
     fn destroy(&mut self) {
         // Dropping the handles removes their staging files.
-        lock(&self.handles).clear();
+        lock(&self.open.handles).clear();
     }
 }
 

@@ -13,10 +13,13 @@ use x_disk_spec::{
 };
 
 #[cfg(test)]
+mod staged;
+#[cfg(test)]
 mod transfer;
 
 use crate::driver::{BlockCacheObserver, ByteStream, StorageDriver};
 use crate::path::VfsPath;
+use crate::staging::{Sealed, StagedView};
 
 const DEFAULT_METADATA_TTL: Duration = Duration::from_secs(5 * 60);
 /// Size of the chunks a gateway copy, move or download moves at a time, bounding the memory a
@@ -104,6 +107,8 @@ pub struct VfsService {
     stat_locks: KeyedLocks,
     /// Reports the block read-ahead cache in front of the drivers, when one was inserted.
     block_cache: RwLock<Option<Arc<dyn BlockCacheObserver>>>,
+    /// What the gateways that stage writes hold, for as long as they live.
+    staged: RwLock<Vec<Weak<dyn StagedView>>>,
 }
 
 impl Default for VfsService {
@@ -135,6 +140,7 @@ impl VfsService {
             list_locks: KeyedLocks::default(),
             stat_locks: KeyedLocks::default(),
             block_cache: RwLock::new(None),
+            staged: RwLock::new(Vec::new()),
         }
     }
 
@@ -241,6 +247,106 @@ impl VfsService {
             .map(|observer| observer.block_cache_stats())
     }
 
+    /// Shows what `view` stages through this service for as long as `view` lives: to every
+    /// gateway, a file that one of them is writing is what was staged for it and not what the
+    /// drive holds (`vfs-semantics.md`, section 12).
+    pub fn show_staging_of<V: StagedView + 'static>(&self, view: &Arc<V>) {
+        let view: Arc<dyn StagedView> = view.clone();
+        if let Ok(mut views) = self.staged.write() {
+            views.push(Arc::downgrade(&view));
+        }
+    }
+
+    /// The gateways that stage writes and are still alive. Those that are gone are forgotten.
+    ///
+    /// Asked on every `stat`, `list` and read, so the list is read under the shared lock unless
+    /// there is a gateway to forget.
+    fn staging_views(&self) -> Vec<Arc<dyn StagedView>> {
+        if let Ok(views) = self.staged.read() {
+            if views.iter().all(|view| view.strong_count() > 0) {
+                return views.iter().filter_map(Weak::upgrade).collect();
+            }
+        }
+        let Ok(mut views) = self.staged.write() else {
+            return Vec::new();
+        };
+        views.retain(|view| view.strong_count() > 0);
+        views.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// What the first gateway that stages `path` has there, by length.
+    fn staged_size(&self, path: &VfsPath) -> Option<u64> {
+        self.staging_views()
+            .into_iter()
+            .find_map(|view| view.staged_size(path))
+    }
+
+    async fn read_staged(
+        &self,
+        path: &VfsPath,
+        offset: u64,
+        size: u64,
+    ) -> Option<VfsResult<Bytes>> {
+        for view in self.staging_views() {
+            if let Some(outcome) = view.read_staged(path, offset, size).await {
+                return Some(outcome);
+            }
+        }
+        None
+    }
+
+    async fn settle_staged(&self, path: &VfsPath) -> VfsResult<()> {
+        for view in self.staging_views() {
+            view.settle(path).await?;
+        }
+        Ok(())
+    }
+
+    /// Stops what every gateway stages at `path` and below it, waiting for the uploads in
+    /// flight. What comes back gives it all back when it is dropped, and keeps it out for good
+    /// once the change that needed it went through.
+    async fn seal_staged(&self, path: &VfsPath) -> Vec<Box<dyn Sealed>> {
+        let mut sealed = Vec::new();
+        for view in self.staging_views() {
+            sealed.push(view.seal(path).await);
+        }
+        sealed
+    }
+
+    async fn relocate_staged(&self, from: &VfsPath, to: &VfsPath) {
+        for view in self.staging_views() {
+            view.relocate(from, to).await;
+        }
+    }
+
+    /// A directory listing with what the gateways stage in it: a file staged there is as long
+    /// as what is staged, and one that is not on the drive yet is listed all the same.
+    fn with_staged_children(&self, dir: &VfsPath, mut listed: Vec<EntryMeta>) -> Vec<EntryMeta> {
+        let views = self.staging_views();
+        if views.is_empty() {
+            return listed;
+        }
+        for entry in &mut listed {
+            if entry.kind == EntryKind::File {
+                if let Ok(path) = VfsPath::parse(&entry.path) {
+                    if let Some(size) = views.iter().find_map(|view| view.staged_size(&path)) {
+                        entry.size = size;
+                    }
+                }
+            }
+        }
+        let mut known: Vec<String> = listed.iter().map(|entry| entry.name.clone()).collect();
+        for (name, size) in views.iter().flat_map(|view| view.staged_children(dir)) {
+            if known.contains(&name) {
+                continue;
+            }
+            let staged = dir.join(&name).ok().map(|path| staged_file(&path, size));
+            listed.extend(staged);
+            known.push(name);
+        }
+        listed
+    }
+
     /// Decides whether a read should redirect via a 302 direct URL or stream via `ProxyStream`.
     #[instrument(skip(self), fields(path = %path, allow_direct_link))]
     pub async fn resolve_read_route(
@@ -250,6 +356,11 @@ impl VfsService {
     ) -> VfsResult<ReadRoute> {
         ensure_not_os_noise(path)?;
 
+        // A direct link gives what the drive holds; a file a gateway is writing holds what it
+        // staged.
+        if self.staged_size(path).is_some() {
+            return Ok(ReadRoute::ProxyStream);
+        }
         let (mount_prefix, rel_path, driver) = self.resolve_driver(path)?;
         if allow_direct_link && driver.capabilities().supports_direct_link {
             if let Some(url) = driver.direct_link(&rel_path).await? {
@@ -280,6 +391,10 @@ impl VfsService {
     pub async fn stat_with(&self, path: &VfsPath, mode: CacheMode) -> VfsResult<EntryMeta> {
         ensure_not_os_noise(path)?;
 
+        // What a gateway stages comes before what the drive holds, cached or not.
+        if let Some(size) = self.staged_size(path) {
+            return Ok(staged_file(path, size));
+        }
         if mode == CacheMode::Use {
             if let Some(cached) = self.cached_stat(path).await {
                 return Ok(cached);
@@ -348,7 +463,7 @@ impl VfsService {
 
         if mode == CacheMode::Use {
             if let Some(cached) = self.cached_list(path).await {
-                return Ok(cached);
+                return Ok(self.with_staged_children(path, cached));
             }
         }
 
@@ -393,18 +508,36 @@ impl VfsService {
 
         let result: Vec<EntryMeta> = merged.into_values().collect();
         self.cache_listing(path, &result, fetched_at, epoch).await;
-        Ok(result)
+        Ok(self.with_staged_children(path, result))
     }
 
-    /// Reads byte range from `path` via the resolved storage driver.
+    /// Reads byte range from `path`. A file a gateway is writing holds what it staged, within
+    /// the bounds of section 3 like any other; the rest is read via the resolved storage driver.
     #[instrument(skip(self), fields(path = %path, offset = range.offset, length = ?range.length))]
     pub async fn read_range(&self, path: &VfsPath, range: ReadRange) -> VfsResult<Bytes> {
         ensure_not_os_noise(path)?;
+        if let Some(size) = self.staged_size(path) {
+            if range.offset > size || (size > 0 && range.offset == size && range.length.is_some()) {
+                return Err(VfsError::InvalidRange {
+                    offset: range.offset,
+                    size,
+                });
+            }
+            // Nothing staged there any longer means the drive was given the content instead.
+            if let Some(outcome) = self
+                .read_staged(path, range.offset, range.length.unwrap_or(u64::MAX))
+                .await
+            {
+                return outcome;
+            }
+        }
         let (_mount_prefix, rel_path, driver) = self.resolve_driver(path)?;
         driver.read_range(&rel_path, range).await
     }
 
-    /// Writes `data` to `path` and invalidates affected metadata caches.
+    /// Writes `data` to `path` and invalidates affected metadata caches. What a gateway staged
+    /// at `path` is replaced and kept from coming back (`vfs-semantics.md`, section 12); the
+    /// upload of staged content goes through [`write_back`](Self::write_back).
     #[instrument(skip(self, data), fields(path = %path, bytes = data.len()))]
     pub async fn write(&self, path: &VfsPath, data: Bytes) -> VfsResult<EntryMeta> {
         ensure_not_os_noise(path)?;
@@ -412,16 +545,52 @@ impl VfsService {
         if !driver.capabilities().supports_write {
             return Err(VfsError::PermissionDenied(path.to_string()));
         }
+        // Dropped without being kept out, as when the write fails, it gives the staged content
+        // back what it was.
+        let sealed = self.seal_staged(path).await;
         let meta = driver.write(&rel_path, data).await?;
+        for held in sealed {
+            held.keep_out();
+        }
         let rewritten = rewrite_meta(&mount_prefix, meta)?;
         self.invalidate_after_mutation(path, false).await;
         Ok(rewritten)
     }
 
     /// Streams `body` to `path` and invalidates affected metadata caches. A target that is a
-    /// directory, or whose parent is missing, is refused before the first byte travels.
+    /// directory, or whose parent is missing, is refused before the first byte travels. What a
+    /// gateway staged at `path` is replaced and kept from coming back, as for [`write`](Self::write).
     #[instrument(skip(self, body), fields(path = %path, size_hint))]
     pub async fn write_stream(
+        &self,
+        path: &VfsPath,
+        body: ByteStream,
+        size_hint: Option<u64>,
+    ) -> VfsResult<EntryMeta> {
+        ensure_not_os_noise(path)?;
+        let sealed = self.seal_staged(path).await;
+        let meta = self.put(path, body, size_hint).await?;
+        for held in sealed {
+            held.keep_out();
+        }
+        Ok(meta)
+    }
+
+    /// [`write_stream`](Self::write_stream) for the upload of what the caller staged at `path`
+    /// itself: what the drive held there is replaced, while what is staged at `path` is left
+    /// alone.
+    #[instrument(skip(self, body), fields(path = %path, size_hint))]
+    pub async fn write_back(
+        &self,
+        path: &VfsPath,
+        body: ByteStream,
+        size_hint: Option<u64>,
+    ) -> VfsResult<EntryMeta> {
+        self.put(path, body, size_hint).await
+    }
+
+    /// What `write_stream` and `write_back` share: the checks, the driver and the invalidation.
+    async fn put(
         &self,
         path: &VfsPath,
         body: ByteStream,
@@ -479,10 +648,32 @@ impl VfsService {
         Ok(rewritten)
     }
 
-    /// Deletes a file or directory at `path` and invalidates metadata caches.
+    /// Deletes a file or directory at `path` and invalidates metadata caches. What a gateway
+    /// staged there stops uploading first, and an upload in flight runs out before anything
+    /// goes: a file that is deleted does not come back (`vfs-semantics.md`, section 12).
     #[instrument(skip(self), fields(path = %path))]
     pub async fn delete(&self, path: &VfsPath) -> VfsResult<()> {
         ensure_not_os_noise(path)?;
+        // Asked before anything is stopped, since what is stopped is not shown any longer.
+        let staged = self.staged_size(path).is_some();
+        let sealed = self.seal_staged(path).await;
+        match self.remove(path).await {
+            // A file a gateway created is on the drive only once it was uploaded: one that
+            // never got there is gone all the same.
+            Err(VfsError::NotFound(_)) if staged => {}
+            // Dropped here, what was stopped gets back what it was.
+            Err(err) => return Err(err),
+            Ok(()) => {}
+        }
+        for held in sealed {
+            held.keep_out();
+        }
+        Ok(())
+    }
+
+    /// Deletes a file or directory without regard for what gateways stage at `path`: for a
+    /// caller that has already stopped it and waits to see how the change goes.
+    async fn remove(&self, path: &VfsPath) -> VfsResult<()> {
         let (_mount_prefix, rel_path, driver) = self.resolve_driver(path)?;
         if !driver.capabilities().supports_write {
             return Err(VfsError::PermissionDenied(path.to_string()));
@@ -507,6 +698,15 @@ impl VfsService {
         ensure_not_os_noise(from)?;
         ensure_not_os_noise(to)?;
 
+        // What a gateway staged at the source goes up first: what is copied or moved is what
+        // the application ended with.
+        self.settle_staged(from).await?;
+        // Nothing staged at a path that is being moved uploads while the move is on.
+        let moving = if remove_source {
+            self.seal_staged(from).await
+        } else {
+            Vec::new()
+        };
         let source = self.stat(from).await?;
         if from == to {
             return Ok(source);
@@ -545,6 +745,9 @@ impl VfsService {
             && existing.is_some_and(|dest| dest.kind == EntryKind::Directory);
         // A directory merging into an existing one has no backend equivalent: its children are
         // transferred one by one.
+        // Whatever `to` held is replaced: what is staged there stops, and an upload a gateway
+        // had in progress is waited for.
+        let replaced = self.seal_staged(to).await;
         let (meta, in_backend) = if merges {
             (self.transfer_through_gateway(from, to).await?, false)
         } else {
@@ -558,13 +761,22 @@ impl VfsService {
             }
         };
         if remove_source && !in_backend {
-            self.delete(from).await?;
+            self.remove(from).await?;
         }
         self.invalidate_after_mutation(to, source.kind == EntryKind::Directory)
             .await;
         if remove_source {
             self.invalidate_after_mutation(from, source.kind == EntryKind::Directory)
                 .await;
+        }
+        for held in replaced {
+            held.keep_out();
+        }
+        // What was stopped at the source goes free where the files went: whatever is uploaded
+        // from there lands under the new name.
+        drop(moving);
+        if remove_source {
+            self.relocate_staged(from, to).await;
         }
         Ok(meta)
     }
@@ -929,6 +1141,20 @@ fn ensure_not_os_noise(path: &VfsPath) -> VfsResult<()> {
         return Err(VfsError::NotFound(path.to_string()));
     }
     Ok(())
+}
+
+/// A file as a gateway stages it: as long as what is staged, with nothing known about it
+/// that the drive would know.
+fn staged_file(path: &VfsPath, size: u64) -> EntryMeta {
+    EntryMeta {
+        path: path.as_str().to_owned(),
+        name: path.file_name().unwrap_or("/").to_owned(),
+        kind: EntryKind::File,
+        size,
+        etag: None,
+        mime_type: None,
+        modified_at_ms: None,
+    }
 }
 
 fn virtual_dir_meta(path: &VfsPath) -> EntryMeta {

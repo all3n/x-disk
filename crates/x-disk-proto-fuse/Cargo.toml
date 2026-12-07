@@ -10,6 +10,7 @@ description = "Cross-platform FUSE gateway exposing the x-disk-core VFS namespac
 x-disk-spec.workspace = true
 x-disk-core.workspace = true
 x-disk-cache.workspace = true
+async-trait.workspace = true
 unifuse.workspace = true
 bytes.workspace = true
 futures.workspace = true
@@ -17,7 +18,6 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
