@@ -3007,6 +3007,97 @@ mod tests {
         ("GET", "/api/v1/system/status"),
     ];
 
+    /// A drive that would not take its credentials any more: nothing can be asked of it.
+    struct LockedOutDriver;
+
+    fn locked_out<T>() -> VfsResult<T> {
+        Err(VfsError::CredentialExpired(
+            "baidu errno 110 on list".to_string(),
+        ))
+    }
+
+    #[async_trait]
+    impl StorageDriver for LockedOutDriver {
+        fn driver_id(&self) -> &str {
+            "locked-out"
+        }
+
+        fn driver_kind(&self) -> DriverKind {
+            DriverKind::Baidu
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+
+        async fn stat(&self, _path: &VfsPath) -> VfsResult<EntryMeta> {
+            locked_out()
+        }
+
+        async fn list(&self, _path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
+            locked_out()
+        }
+
+        async fn read_range(&self, _path: &VfsPath, _range: ReadRange) -> VfsResult<Bytes> {
+            locked_out()
+        }
+
+        async fn write(&self, _path: &VfsPath, _data: Bytes) -> VfsResult<EntryMeta> {
+            locked_out()
+        }
+
+        async fn mkdir(&self, _path: &VfsPath) -> VfsResult<EntryMeta> {
+            locked_out()
+        }
+
+        async fn delete(&self, _path: &VfsPath) -> VfsResult<()> {
+            locked_out()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drive_that_refused_its_credentials_is_not_the_caller_s_401() {
+        let token = "api-token";
+        let vfs = Arc::new(VfsService::new());
+        vfs.mount(VfsPath::parse("/drive").unwrap(), Arc::new(LockedOutDriver))
+            .unwrap();
+        let app = api_router(ApiState {
+            system: Arc::clone(&SYSTEM),
+            vfs,
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: None,
+            secret_store: None,
+            api_token: Some(SecretString::new(token)),
+        });
+        let uri = "/api/v1/fs/list?path=/drive";
+        let shown = format!("Bearer {token}");
+
+        // Without the gateway's token it is the caller's own `401`.
+        assert_eq!(send(&app, "GET", uri, &[]).await, StatusCode::UNAUTHORIZED);
+
+        // With it, the drive's refusal has a code of its own, under `502`: a WebDAV client
+        // would take a `401` for a login problem, and the console shows it on the mount.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("Authorization", shown)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let error: ApiError = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error.code, "VFS_CREDENTIAL_EXPIRED");
+        assert_eq!(
+            error.message,
+            "drive credentials expired: baidu errno 110 on list"
+        );
+    }
+
     #[tokio::test]
     async fn the_system_status_names_the_build_the_host_and_the_process() {
         let app = guarded_app(None);

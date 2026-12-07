@@ -152,7 +152,7 @@ impl OAuthTokenManager {
             let parsed = serde_json::from_str::<OAuthErrorResponse>(&body).ok();
             let err_code = parsed.as_ref().and_then(|e| e.error.as_deref());
             if status.as_u16() == 401 || err_code == Some("invalid_grant") {
-                return Err(VfsError::AuthExpired(
+                return Err(VfsError::CredentialExpired(
                     parsed
                         .and_then(|e| e.error_description)
                         .unwrap_or_else(|| "Google OAuth refresh token expired".to_string()),
@@ -408,7 +408,7 @@ impl GDriveDriver {
     {
         let driver = self.operator().await?;
         match op(driver).await {
-            Err(VfsError::AuthExpired(_)) | Err(VfsError::PermissionDenied(_)) => {
+            Err(VfsError::CredentialExpired(_)) | Err(VfsError::PermissionDenied(_)) => {
                 self.token_manager.invalidate().await;
                 let fresh_token = self.token_manager.force_refresh().await?;
                 let retry_driver = self.build_operator(&fresh_token)?;
@@ -1519,9 +1519,9 @@ fn escape_drive_query(name: &str) -> String {
 fn drive_error(status: reqwest::StatusCode, body: &str, path: &VfsPath) -> VfsError {
     match status.as_u16() {
         404 => VfsError::NotFound(path.to_string()),
-        401 => {
-            VfsError::AuthExpired("google drive rejected the access token (HTTP 401)".to_string())
-        }
+        401 => VfsError::CredentialExpired(
+            "google drive rejected the access token (HTTP 401)".to_string(),
+        ),
         403 if is_drive_rate_limited(body) => VfsError::RateLimited {
             retry_after_secs: None,
         },

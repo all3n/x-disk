@@ -21,10 +21,13 @@
 | `InvalidPath` | `VFS_INVALID_PATH` | `400` | 空路径、非 `/` 开头、含 `..` 或 `\0` |
 | `InvalidRange` | `VFS_INVALID_RANGE` | `416` | `ReadRange.offset` 超出或越界 |
 | `RateLimited` | `VFS_RATE_LIMITED` | `429` | 上游云盘限流，附带可选 `retry_after_secs` |
-| `AuthExpired` | `VFS_AUTH_EXPIRED` | `401` | OAuth Token / Cookie 失效 |
+| `AuthExpired` | `VFS_AUTH_EXPIRED` | `401` | 网关自身的鉴权没有通过：调用方的令牌或会话无效（第 9 节） |
+| `CredentialExpired` | `VFS_CREDENTIAL_EXPIRED` | `502` | 云盘拒绝了自己的凭据：OAuth 令牌、refresh_token 或 Cookie 失效，需要重新授权 |
 | `Unsupported` | `VFS_UNSUPPORTED` | `501` | 驱动不支持该能力 |
 | `Backend` | `VFS_BACKEND_ERROR` | `502` | 上游网络或云盘接口异常 |
 | `Internal` | `VFS_INTERNAL_ERROR` | `500` | 内部状态或序列化错误 |
+
+**两种鉴权失败**：`401` 只表示网关自身的鉴权没有通过，客户端该做的是出示网关的令牌。云盘的凭据失效是网关上游的问题，换令牌没有用，所以回答 `502` 加 `VFS_CREDENTIAL_EXPIRED`：WebDAV 客户端不会把它当成登录问题去要密码，要重新授权的是网盘那一边。
 
 **错误文本约束**：错误文本会进入 `ApiError.message` 与日志，不得携带任何凭据。请求库的错误文本会原样附带请求地址，而百度等网盘把 `access_token`、`client_secret`、`refresh_token` 放在查询串里。因此驱动与控制面向外发起的请求失败时，错误文本只保留调用名与失败原因链，**不得携带请求地址**。
 

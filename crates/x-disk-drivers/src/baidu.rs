@@ -224,7 +224,7 @@ impl BaiduTokenManager {
                 || err_code == Some("invalid_grant")
                 || err_code == Some("expired_token")
             {
-                return Err(VfsError::AuthExpired(
+                return Err(VfsError::CredentialExpired(
                     err_parsed
                         .and_then(|e| e.error_description)
                         .unwrap_or_else(|| "Baidu OAuth refresh token expired".to_string()),
@@ -411,7 +411,7 @@ impl BaiduDriver {
             let status = resp.status();
             if status.as_u16() == 401 {
                 self.token_manager.invalidate().await;
-                return Err(VfsError::AuthExpired("baidu HTTP 401".to_string()));
+                return Err(VfsError::CredentialExpired("baidu HTTP 401".to_string()));
             }
             if !status.is_success() {
                 return Err(VfsError::Backend(format!(
@@ -509,7 +509,7 @@ impl BaiduDriver {
         let status = resp.status();
         if status.as_u16() == 401 {
             self.token_manager.invalidate().await;
-            return Err(VfsError::AuthExpired(
+            return Err(VfsError::CredentialExpired(
                 "baidu filemetas HTTP 401".to_string(),
             ));
         }
@@ -554,7 +554,7 @@ impl BaiduDriver {
 
         let status = resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(VfsError::AuthExpired(format!(
+            return Err(VfsError::CredentialExpired(format!(
                 "baidu download link rejected with HTTP {status}"
             )));
         }
@@ -1013,7 +1013,7 @@ impl BaiduDriver {
         let status = resp.status();
         if status.as_u16() == 401 {
             self.token_manager.invalidate().await;
-            return Err(VfsError::AuthExpired(format!(
+            return Err(VfsError::CredentialExpired(format!(
                 "baidu {opera} HTTP {status}"
             )));
         }
@@ -1140,7 +1140,7 @@ fn entry_to_meta(path: &VfsPath, entry: &BaiduEntry) -> EntryMeta {
 fn map_baidu_errno(errno: i64, ctx: &str) -> VfsResult<()> {
     match errno {
         0 => Ok(()),
-        -6 | 110 | 111 => Err(VfsError::AuthExpired(format!(
+        -6 | 110 | 111 => Err(VfsError::CredentialExpired(format!(
             "baidu errno {errno} on {ctx}"
         ))),
         -9 | 31066 => Err(VfsError::NotFound(ctx.to_string())),
@@ -1376,10 +1376,10 @@ mod tests {
             .await
             .unwrap();
 
-        // AuthExpired on errno -6
+        // errno -6 is CredentialExpired
         state.force_errno_auth_expired.store(true, Ordering::SeqCst);
         let auth_err = driver.list(&VfsPath::root()).await.unwrap_err();
-        assert!(matches!(auth_err, VfsError::AuthExpired(_)));
+        assert!(matches!(auth_err, VfsError::CredentialExpired(_)));
 
         server.abort();
     }

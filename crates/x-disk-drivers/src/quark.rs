@@ -309,7 +309,7 @@ impl QuarkDriver {
     }
 
     /// Runs an immediate Cookie keepalive probe against Quark Drive, emitting a warning log
-    /// and returning [`VfsError::AuthExpired`] if the Cookie has expired.
+    /// and returning [`VfsError::CredentialExpired`] if the Cookie has expired.
     pub async fn check_heartbeat(&self) -> VfsResult<()> {
         run_heartbeat_probe(
             &self.id,
@@ -353,7 +353,7 @@ impl QuarkDriver {
             let status = resp.status();
             if status.as_u16() == 401 || status.as_u16() == 403 {
                 self.mark_expired();
-                return Err(VfsError::AuthExpired(format!(
+                return Err(VfsError::CredentialExpired(format!(
                     "quark list rejected with HTTP {status}"
                 )));
             }
@@ -370,7 +370,7 @@ impl QuarkDriver {
             if let Err(err) =
                 check_quark_status(parsed.code, parsed.status, parsed.message.as_deref())
             {
-                if matches!(err, VfsError::AuthExpired(_)) {
+                if matches!(err, VfsError::CredentialExpired(_)) {
                     self.mark_expired();
                 }
                 return Err(err);
@@ -733,7 +733,9 @@ impl QuarkDriver {
         let status = resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
             self.mark_expired();
-            return Err(VfsError::AuthExpired(format!("quark {what} HTTP {status}")));
+            return Err(VfsError::CredentialExpired(format!(
+                "quark {what} HTTP {status}"
+            )));
         }
         if !status.is_success() {
             return Err(VfsError::Backend(format!(
@@ -745,7 +747,7 @@ impl QuarkDriver {
 
     /// Flags the Cookie as expired when `result` says the API rejected it.
     fn note_expiry(&self, result: VfsResult<()>) -> VfsResult<()> {
-        if matches!(result, Err(VfsError::AuthExpired(_))) {
+        if matches!(result, Err(VfsError::CredentialExpired(_))) {
             self.mark_expired();
         }
         result
@@ -864,7 +866,7 @@ impl StorageDriver for QuarkDriver {
         let status = dl_resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
             self.mark_expired();
-            return Err(VfsError::AuthExpired(format!(
+            return Err(VfsError::CredentialExpired(format!(
                 "quark download API HTTP {status}"
             )));
         }
@@ -880,7 +882,7 @@ impl StorageDriver for QuarkDriver {
             .map_err(|e| request_failed("quark download JSON invalid", e))?;
         if let Err(err) = check_quark_status(parsed.code, parsed.status, parsed.message.as_deref())
         {
-            if matches!(err, VfsError::AuthExpired(_)) {
+            if matches!(err, VfsError::CredentialExpired(_)) {
                 self.mark_expired();
             }
             return Err(err);
@@ -905,7 +907,7 @@ impl StorageDriver for QuarkDriver {
         let stream_status = stream_resp.status();
         if stream_status.as_u16() == 401 || stream_status.as_u16() == 403 {
             self.mark_expired();
-            return Err(VfsError::AuthExpired(format!(
+            return Err(VfsError::CredentialExpired(format!(
                 "quark download stream rejected with HTTP {stream_status}"
             )));
         }
@@ -1203,7 +1205,9 @@ async fn run_heartbeat_probe(
             event = "quark_cookie_expired",
             "Quark cookie expired; update secret and remount"
         );
-        return Err(VfsError::AuthExpired("quark cookie expired".to_string()));
+        return Err(VfsError::CredentialExpired(
+            "quark cookie expired".to_string(),
+        ));
     }
     if !status.is_success() {
         return Err(VfsError::Backend(format!(
@@ -1221,7 +1225,7 @@ fn check_quark_status(code: i64, status: i64, msg: Option<&str>) -> VfsResult<()
         return Ok(());
     }
     if status == 401 || status == 403 || code == 41001 || code == 10001 {
-        return Err(VfsError::AuthExpired(
+        return Err(VfsError::CredentialExpired(
             msg.unwrap_or("quark authentication expired").to_string(),
         ));
     }
@@ -1464,10 +1468,10 @@ mod tests {
             .await
             .unwrap();
 
-        // Expired cookie triggers warning + AuthExpired + is_cookie_alive() == false
+        // An expired cookie warns, answers CredentialExpired and turns is_cookie_alive() false
         state.expire_cookie.store(true, Ordering::SeqCst);
         let err = driver.check_heartbeat().await.unwrap_err();
-        assert!(matches!(err, VfsError::AuthExpired(_)));
+        assert!(matches!(err, VfsError::CredentialExpired(_)));
         assert!(!driver.is_cookie_alive());
 
         server.abort();

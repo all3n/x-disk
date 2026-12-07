@@ -1816,6 +1816,92 @@ mod tests {
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
     }
 
+    /// A drive that would not take its credentials any more: nothing can be asked of it.
+    struct LockedOutDriver;
+
+    fn locked_out<T>() -> VfsResult<T> {
+        Err(VfsError::CredentialExpired(
+            "baidu errno 110 on list".to_string(),
+        ))
+    }
+
+    #[async_trait]
+    impl StorageDriver for LockedOutDriver {
+        fn driver_id(&self) -> &str {
+            "locked-out"
+        }
+
+        fn driver_kind(&self) -> DriverKind {
+            DriverKind::Baidu
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+
+        async fn stat(&self, _path: &VfsPath) -> VfsResult<EntryMeta> {
+            locked_out()
+        }
+
+        async fn list(&self, _path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
+            locked_out()
+        }
+
+        async fn read_range(&self, _path: &VfsPath, _range: ReadRange) -> VfsResult<Bytes> {
+            locked_out()
+        }
+
+        async fn write(&self, _path: &VfsPath, _data: Bytes) -> VfsResult<EntryMeta> {
+            locked_out()
+        }
+
+        async fn mkdir(&self, _path: &VfsPath) -> VfsResult<EntryMeta> {
+            locked_out()
+        }
+
+        async fn delete(&self, _path: &VfsPath) -> VfsResult<()> {
+            locked_out()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drive_that_refused_its_credentials_is_not_the_caller_s_401() {
+        let token = "dav-token";
+        let auth = GatewayAuth::new(Some(x_disk_spec::SecretString::new(token)));
+        let vfs = Arc::new(VfsService::new());
+        vfs.mount(VfsPath::parse("/drive").unwrap(), Arc::new(LockedOutDriver))
+            .unwrap();
+        let app = Router::new().nest_service(
+            "/dav",
+            webdav_router(
+                vfs,
+                WebDavConfig {
+                    mount_prefix: "/dav".to_string(),
+                    allow_direct_link: false,
+                    auth,
+                },
+            ),
+        );
+
+        // Without the gateway's token it is the caller's own `401`, challenge included.
+        let anonymous = send(&app, "PROPFIND", "/dav/drive/", &[], Body::empty()).await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        assert!(anonymous.headers().get(header::WWW_AUTHENTICATE).is_some());
+
+        // With it, the drive's refusal is `502` and brings no challenge: another password
+        // would not help.
+        let as_gateway = [("Authorization", format!("Bearer {token}"))];
+        for (method, uri) in [("PROPFIND", "/dav/drive/"), ("GET", "/dav/drive/file.txt")] {
+            let refused = send(&app, method, uri, &as_gateway, Body::empty()).await;
+            assert_eq!(refused.status(), StatusCode::BAD_GATEWAY, "{method} {uri}");
+            assert!(refused.headers().get(header::WWW_AUTHENTICATE).is_none());
+            assert!(
+                text(refused).await.contains("drive credentials expired"),
+                "{method} {uri}"
+            );
+        }
+    }
+
     fn dav_app(driver: Arc<MockDriver>) -> Router {
         let vfs = Arc::new(VfsService::new());
         vfs.mount(VfsPath::parse("/demo").unwrap(), driver).unwrap();
