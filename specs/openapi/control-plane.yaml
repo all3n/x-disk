@@ -697,6 +697,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+  /api/v1/system/status:
+    get:
+      tags: []
+      operationId: get_system_status
+      responses:
+        '200':
+          description: The gateway process, the machine it runs on and the build it is
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerStatus'
+        '401':
+          description: Missing or invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
 components:
   schemas:
     ApiError:
@@ -860,6 +877,55 @@ components:
           format: int64
           description: The bytes those blocks take on disk.
           minimum: 0
+    BuildInfo:
+      type: object
+      description: How, when and from what the gateway binary was built.
+      required:
+      - version
+      - display
+      - dirty
+      - built_at
+      - rustc
+      - target
+      properties:
+        built_at:
+          type: string
+          description: When the binary was built, as an RFC 3339 timestamp in UTC.
+        commit:
+          type:
+          - string
+          - 'null'
+          description: The abbreviated commit the binary was built from; absent when built outside a checkout.
+        commits_since_tag:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: How many commits the build is past `tag`.
+          minimum: 0
+        dirty:
+          type: boolean
+          description: Whether the tree had changes that were not committed when the binary was built.
+        display:
+          type: string
+          description: |-
+            What stands for the build: the tag when the commit has one, else the nearest tag with the
+            number of commits since it and the commit, else the version with the commit. It ends in
+            `-dirty` when the tree had changes that were not committed.
+        rustc:
+          type: string
+          description: The compiler the binary was built with, as `rustc 1.87.0 (…)`.
+        tag:
+          type:
+          - string
+          - 'null'
+          description: The tag the commit has, or the nearest one before it.
+        target:
+          type: string
+          description: The platform the binary was built for, as `aarch64-apple-darwin`.
+        version:
+          type: string
+          description: The version in the workspace `Cargo.toml`.
     CreateMountRequest:
       type: object
       description: Request payload for `POST /api/v1/mounts` to dynamically mount a storage driver.
@@ -1298,6 +1364,50 @@ components:
           type: string
         version:
           type: string
+    HostInfo:
+      type: object
+      description: The machine the gateway runs on.
+      required:
+      - os_name
+      - os_version
+      - arch
+      - cpu
+      - cpu_cores
+      - memory_total_bytes
+      properties:
+        arch:
+          type: string
+          description: The instruction set, as `arm64` or `x86_64`.
+        cpu:
+          type: string
+          description: The processor, as the system names it.
+        cpu_cores:
+          type: integer
+          description: How many logical processors the machine has.
+          minimum: 0
+        hostname:
+          type:
+          - string
+          - 'null'
+          description: The name of the machine on the network, when it reports one.
+        kernel_version:
+          type:
+          - string
+          - 'null'
+          description: The version of the kernel, when the system reports one.
+        memory_total_bytes:
+          type: integer
+          format: int64
+          description: The memory the machine has, in bytes.
+          minimum: 0
+        os_name:
+          type: string
+          description: 'The operating system as it names itself: `Darwin`, `Ubuntu`, `Windows`.'
+        os_version:
+          type: string
+          description: |-
+            The operating system with its version, as `macOS 13.4.1 Ventura` or
+            `Linux (Ubuntu 24.04)`.
     ListEntriesResponse:
       type: object
       description: Directory listing payload for `GET /api/v1/fs/list`.
@@ -1337,6 +1447,7 @@ components:
       - timestamp_ms
       - active_mounts
       - cache_entry_count
+      - resources
       properties:
         active_mounts:
           type: integer
@@ -1350,6 +1461,9 @@ components:
           type: integer
           format: int64
           minimum: 0
+        resources:
+          $ref: '#/components/schemas/ResourceUsage'
+          description: What the gateway process and its host are using.
         timestamp_ms:
           type: integer
           format: int64
@@ -1453,6 +1567,38 @@ components:
           type: array
           items:
             type: string
+    ProcessInfo:
+      type: object
+      description: The gateway process.
+      required:
+      - pid
+      - started_at_ms
+      - memory_virtual_bytes
+      - cpu_time_ms
+      - resources
+      properties:
+        cpu_time_ms:
+          type: integer
+          format: int64
+          description: The processor time the process has taken in all, in milliseconds.
+          minimum: 0
+        memory_virtual_bytes:
+          type: integer
+          format: int64
+          description: The memory the process has mapped, in bytes.
+          minimum: 0
+        pid:
+          type: integer
+          format: int32
+          minimum: 0
+        resources:
+          $ref: '#/components/schemas/ResourceUsage'
+          description: What it and its host are using right now.
+        started_at_ms:
+          type: integer
+          format: int64
+          description: When the process started, in milliseconds since the Unix epoch.
+          minimum: 0
     ProxyListResponse:
       type: object
       description: Response payload for `GET /api/v1/proxies`.
@@ -1598,6 +1744,48 @@ components:
           - string
           - 'null'
           description: 代理流 User-Agent 请求头（默认桌面浏览器 UA）
+    ResourceUsage:
+      type: object
+      description: |-
+        What the gateway process and its host are using, as of one reading. The processor figures
+        are taken over the time since the reading before, and are in percent of one processor: a
+        process that keeps all of them busy goes past 100.
+      required:
+      - uptime_ms
+      - memory_rss_bytes
+      - cpu_percent
+      - host_memory_used_bytes
+      - host_memory_total_bytes
+      - host_cpu_percent
+      properties:
+        cpu_percent:
+          type: number
+          format: double
+          description: The processor time the gateway process took, in percent.
+        host_cpu_percent:
+          type: number
+          format: double
+          description: The processor time the whole machine took, in percent.
+        host_memory_total_bytes:
+          type: integer
+          format: int64
+          description: The memory the machine has, in bytes.
+          minimum: 0
+        host_memory_used_bytes:
+          type: integer
+          format: int64
+          description: The memory the machine uses, in bytes.
+          minimum: 0
+        memory_rss_bytes:
+          type: integer
+          format: int64
+          description: The memory the gateway process holds in RAM, in bytes.
+          minimum: 0
+        uptime_ms:
+          type: integer
+          format: int64
+          description: How long the gateway process has been running, in milliseconds.
+          minimum: 0
     S3DriverConfig:
       type: object
       description: Configuration schema for S3-compatible / Cloudflare R2 backends.
@@ -1660,6 +1848,21 @@ components:
         updated_at_ms:
           type: integer
           format: int64
+    ServerStatus:
+      type: object
+      description: The gateway process and the machine it runs on, for `GET /api/v1/system/status`.
+      required:
+      - build
+      - host
+      - process
+      properties:
+        build:
+          $ref: '#/components/schemas/BuildInfo'
+        host:
+          $ref: '#/components/schemas/HostInfo'
+        process:
+          $ref: '#/components/schemas/ProcessInfo'
+          description: The gateway process.
   securitySchemes:
     basic_auth:
       type: http

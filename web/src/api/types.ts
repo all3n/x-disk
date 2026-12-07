@@ -210,6 +210,59 @@ export interface MetricsSnapshot {
   cache_entry_count: number;
   /** Only there while the server runs with a cache directory. */
   block_cache?: BlockCacheStats;
+  resources: ResourceUsage;
+}
+
+/** How, when and from what the gateway binary was built. */
+export interface BuildInfo {
+  /** The version in the workspace Cargo.toml. */
+  version: string;
+  /** The tag; else the tag, how many commits past it and the commit; else the version and the commit. Ends in `-dirty` when the tree had uncommitted changes. */
+  display: string;
+  commit: string | null;
+  tag: string | null;
+  commits_since_tag: number | null;
+  dirty: boolean;
+  /** RFC 3339, in UTC. */
+  built_at: string;
+  rustc: string;
+  target: string;
+}
+
+/** The machine the gateway runs on. */
+export interface HostInfo {
+  os_name: string;
+  os_version: string;
+  kernel_version: string | null;
+  arch: string;
+  hostname: string | null;
+  cpu: string;
+  cpu_cores: number;
+  memory_total_bytes: number;
+}
+
+/** What the gateway process and its host are using; processor figures in percent of one processor. */
+export interface ResourceUsage {
+  uptime_ms: number;
+  memory_rss_bytes: number;
+  cpu_percent: number;
+  host_memory_used_bytes: number;
+  host_memory_total_bytes: number;
+  host_cpu_percent: number;
+}
+
+export interface ProcessInfo {
+  pid: number;
+  started_at_ms: number;
+  memory_virtual_bytes: number;
+  cpu_time_ms: number;
+  resources: ResourceUsage;
+}
+
+export interface ServerStatus {
+  build: BuildInfo;
+  host: HostInfo;
+  process: ProcessInfo;
 }
 
 export interface ApiError {

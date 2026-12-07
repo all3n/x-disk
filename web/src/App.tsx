@@ -26,6 +26,7 @@ import {
   fetchAuthStatus,
   fetchHealth,
   fetchMounts,
+  fetchSystemStatus,
   loginWithToken,
   logoutSession,
   subscribeMetrics,
@@ -35,8 +36,10 @@ import type {
   HealthResponse,
   MetricsSnapshot,
   MountInfo,
+  ServerStatus,
 } from "./api/types";
 import type { TelemetryPoint } from "./components/MetricsChart";
+import { splitDirtyVersion } from "./utils/format";
 import { FilesPage } from "./pages/FilesPage";
 import { MountsPage } from "./pages/MountsPage";
 import { ProxiesPage } from "./pages/ProxiesPage";
@@ -70,7 +73,10 @@ export function App() {
   const [mounts, setMounts] = useState<MountInfo[]>([]);
   const [latestMetric, setLatestMetric] = useState<MetricsSnapshot | null>(null);
   const [telemetryPoints, setTelemetryPoints] = useState<TelemetryPoint[]>([]);
+  const [resourcePoints, setResourcePoints] = useState<TelemetryPoint[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
+  // The build the gateway runs, for the version at the bottom of the sidebar.
+  const [systemStatus, setSystemStatus] = useState<ServerStatus | null>(null);
 
   const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const [tokenDraft, setTokenDraft] = useState("");
@@ -98,9 +104,10 @@ export function App() {
 
   const refreshGlobal = useCallback(async () => {
     try {
-      const [h, m] = await Promise.all([fetchHealth(), fetchMounts()]);
+      const [h, m, s] = await Promise.all([fetchHealth(), fetchMounts(), fetchSystemStatus()]);
       setHealth(h);
       setMounts(m);
+      setSystemStatus(s);
     } catch {
       setHealth(null);
     }
@@ -128,6 +135,13 @@ export function App() {
           ];
           return next.slice(-MAX_TELEMETRY_SAMPLES * 2);
         });
+        setResourcePoints((prev) =>
+          [
+            ...prev,
+            { time: label, metric: "进程内存 (MB)", value: snap.resources.memory_rss_bytes / 1048576 },
+            { time: label, metric: "进程 CPU (%)", value: snap.resources.cpu_percent },
+          ].slice(-MAX_TELEMETRY_SAMPLES * 2)
+        );
       },
       () => {
         setSseConnected(false);
@@ -181,6 +195,22 @@ export function App() {
   const needsLogin =
     authStatus?.auth_required === true && authStatus.authenticated === false;
 
+  // The tag when the build is on one, else what the build made of the tag, the commit and the
+  // version; until the gateway said which, the version the health check carries.
+  const build = systemStatus?.build ?? null;
+  const { version, dirty } = splitDirtyVersion(build?.display ?? health?.version ?? "");
+  const versionDetails = build
+    ? [
+        build.commit ? `提交 ${build.commit}` : null,
+        build.tag ? `标签 ${build.tag}` : "尚无标签",
+        `构建于 ${build.built_at}`,
+        build.rustc,
+        build.target,
+      ]
+        .filter(Boolean)
+        .join("\n")
+    : undefined;
+
   return (
     <ConfigProvider
       locale={zhCN}
@@ -217,6 +247,19 @@ export function App() {
               </button>
             ))}
           </nav>
+
+          <div className="xd-sidebar-foot">
+            <Space size={4}>
+              <Typography.Text className="xd-mono xd-version" type="secondary" title={versionDetails}>
+                {version || "x-disk"}
+              </Typography.Text>
+              {dirty && (
+                <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                  dirty
+                </Tag>
+              )}
+            </Space>
+          </div>
         </aside>
 
         <header className="xd-header">
@@ -294,8 +337,10 @@ export function App() {
               <OverviewPage
                 health={health}
                 mounts={mounts}
+                systemStatus={systemStatus}
                 latestMetric={latestMetric}
                 telemetryPoints={telemetryPoints}
+                resourcePoints={resourcePoints}
                 sseConnected={sseConnected}
               />
             </Suspense>

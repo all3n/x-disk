@@ -44,6 +44,7 @@
 - `./manager check` 通过（fmt、clippy `-D warnings`、test、`deps-check`、`web-check`）。
 - 涉及 `specs/` 时，`cargo run -p x-disk-cli -- spec export --out-dir specs` 之后 `git diff --exit-code specs` 为空。
 - 每个里程碑通过门禁后立即提交（AGENTS.md 第 6 节）。
+- 提交后让运行中的服务用上新版本：`./manager build`、`./manager web-build`、`./manager restart`，再做一次健康检查（2026-12-07 起的要求）。
 
 ## 3. 里程碑明细
 
@@ -144,7 +145,7 @@
 分三步提交，每一步单独过门禁：
 
 1. **暂存文件原语 `StagingFile`**（已完成，`99c3fca`）：把 FUSE 网关 `spool.rs` 里的本地暂存文件原样上提到 `x-disk-cache::staging`，FUSE 改用它。纯搬移，FUSE 的 32 个测试原样通过，作为后续改动的安全网。
-2. **按路径共享的暂存表 `Staging`**（已完成）：契约先行的第 12 节随本步写入（把第 11 节的暂存规则上提为通用规则，写明各协议的回写时机、对所有入口可见、命名空间变更与在途回写的先后、并发打开、容量上限与遗留清扫）。`Staging` 按路径保存暂存副本：`open_write` 同一路径只有一份、所有持有者共用；空闲 2 s 自动回写；`settle`、`seal`（`Departing`：改动失败恢复、成功后 `keep_them_out`）、`relocate`；容量上限在动任何数据之前拒绝（`VFS_BACKEND_ERROR`，文本 `the local staging area is full`，常量 `NO_ROOM`）；打开时按文件名里的进程号清扫遗留文件（`kill(pid, 0)`，Windows 不清扫）。拉取长度只向网盘问一次（新增 `StagingFile::fetch_sized`，避免 `stat_with(Bypass)` 两次触发驱动的 `invalidate_cache`）。文件正在被删除期间以写方式打开它的调用方拿到一份新副本，不随旧文件作废，与 FUSE 的句柄行为一致。
+2. **按路径共享的暂存表 `Staging`**（已完成，`3f6b0f0`）：契约先行的第 12 节随本步写入（把第 11 节的暂存规则上提为通用规则，写明各协议的回写时机、对所有入口可见、命名空间变更与在途回写的先后、并发打开、容量上限与遗留清扫）。`Staging` 按路径保存暂存副本：`open_write` 同一路径只有一份、所有持有者共用；空闲 2 s 自动回写；`settle`、`seal`（`Departing`：改动失败恢复、成功后 `keep_them_out`）、`relocate`；容量上限在动任何数据之前拒绝（`VFS_BACKEND_ERROR`，文本 `the local staging area is full`，常量 `NO_ROOM`）；打开时按文件名里的进程号清扫遗留文件（`kill(pid, 0)`，Windows 不清扫）。拉取长度只向网盘问一次（新增 `StagingFile::fetch_sized`，避免 `stat_with(Bypass)` 两次触发驱动的 `invalidate_cache`）。文件正在被删除期间以写方式打开它的调用方拿到一份新副本，不随旧文件作废，与 FUSE 的句柄行为一致。
 3. **暂存内容对所有入口可见（D4）**（待做）：`x-disk-core` 定义查询点，`VfsService` 的 `stat`、`list`、`read_range`、读路由与命名空间变更接入；FUSE 把自己的句柄暂存暴露出去；CLI 装配一张暂存表。
 
 以下为原始方案，保留备查。

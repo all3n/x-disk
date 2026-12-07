@@ -9,7 +9,7 @@ use axum::extract::State;
 use axum::http::{header, Extensions, HeaderMap, StatusCode as AxumStatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use tower_http::compression::predicate::{Predicate, SizeAbove};
 use tower_http::compression::CompressionLayer;
@@ -17,6 +17,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use x_disk_api::{
     api_router, export_openapi_yaml, resolve_config_secrets, resolve_proxy_profile, ApiState,
+    SystemMonitor,
 };
 use x_disk_cache::{BlockCache, CacheConfig, CachedDriverFactory, DEFAULT_READ_AHEAD};
 use x_disk_core::{
@@ -31,7 +32,7 @@ use x_disk_proto_fuse::{self as fuse, FuseOptions, MountOptions};
 use x_disk_proto_webdav::{webdav_router, WebDavConfig};
 use x_disk_spec::{
     build_baidu_oauth_authorize_url, export_driver_schemas_json, parse_google_oauth_json, ApiError,
-    BaiduDriverConfig, DriverConfig, ExchangeBaiduOAuthCodeResponse, GDriveDriverConfig,
+    BaiduDriverConfig, BuildInfo, DriverConfig, ExchangeBaiduOAuthCodeResponse, GDriveDriverConfig,
     HealthResponse, LocalDriverConfig, MemoryDriverConfig, MountInfo, ParsedGoogleOAuth,
     ProxyListResponse, ProxyProtocol, ProxySummary, QuarkDriverConfig, S3DriverConfig,
     SecretListResponse, SecretString, SecretSummary,
@@ -377,7 +378,11 @@ enum DriverAction {
 #[tokio::main]
 async fn main() -> ExitCode {
     init_tracing();
-    let cli = Cli::parse();
+    // `--version` says in full what the binary is, the way the console shows it. Clap only
+    // takes a version that lives as long as the process, and so this one does.
+    let shown: &'static str = Box::leak(build_info().display.into_boxed_str());
+    let cli = Cli::from_arg_matches(&Cli::command().version(shown).get_matches())
+        .unwrap_or_else(|err| err.exit());
 
     let res = match cli.command {
         Commands::Serve(args) => run_serve(args).await,
@@ -411,6 +416,132 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+}
+
+/// What the binary is, as its build wrote down (`build.rs`).
+fn build_info() -> BuildInfo {
+    let version = env!("CARGO_PKG_VERSION");
+    let described = described(
+        version,
+        option_env!("X_DISK_BUILD_DESCRIBE").unwrap_or_default(),
+    );
+    BuildInfo {
+        version: version.to_owned(),
+        display: described.display,
+        commit: described.commit,
+        tag: described.tag,
+        commits_since_tag: described.commits_since_tag,
+        dirty: described.dirty,
+        built_at: built_at(option_env!("X_DISK_BUILD_EPOCH").and_then(|epoch| epoch.parse().ok())),
+        rustc: option_env!("X_DISK_BUILD_RUSTC")
+            .unwrap_or_default()
+            .to_owned(),
+        target: option_env!("X_DISK_BUILD_TARGET")
+            .unwrap_or_default()
+            .to_owned(),
+    }
+}
+
+/// What stands for the build.
+#[derive(Debug, PartialEq, Eq)]
+struct Description {
+    display: String,
+    commit: Option<String>,
+    tag: Option<String>,
+    commits_since_tag: Option<u64>,
+    dirty: bool,
+}
+
+/// Makes what stands for the build from what `git describe --tags --long --always --dirty`
+/// said: the tag when the commit is one; else the tag with the number of commits since it and
+/// the commit; else, with no tag to go by, the version and the commit. A tree with changes
+/// that are not committed ends it in `-dirty`.
+fn described(version: &str, described: &str) -> Description {
+    let dirty = described.ends_with("-dirty");
+    let told = described.strip_suffix("-dirty").unwrap_or(described);
+    // `v0.1.0-5-gabc1234` is the commit `abc1234`, `5` commits past the tag `v0.1.0`.
+    let past_tag = told.rsplit_once('-').and_then(|(rest, last)| {
+        let commit = last.strip_prefix('g').filter(|hash| is_commit(hash))?;
+        let (tag, count) = rest.rsplit_once('-')?;
+        Some((
+            tag.to_owned(),
+            count.parse::<u64>().ok()?,
+            commit.to_owned(),
+        ))
+    });
+    let mut description = match past_tag {
+        Some((tag, count, commit)) => Description {
+            display: if count == 0 {
+                tag.clone()
+            } else {
+                format!("{tag}-{count}-g{commit}")
+            },
+            commit: Some(commit),
+            tag: Some(tag),
+            commits_since_tag: Some(count),
+            dirty,
+        },
+        // No tag to go by: the commit alone, behind the version.
+        None => {
+            let commit = told
+                .rsplit('-')
+                .next()
+                .filter(|hash| is_commit(hash))
+                .map(str::to_owned);
+            Description {
+                display: commit.as_deref().map_or_else(
+                    || version.to_owned(),
+                    |commit| format!("{version}+{commit}"),
+                ),
+                commit,
+                tag: None,
+                commits_since_tag: None,
+                dirty,
+            }
+        }
+    };
+    if dirty {
+        description.display.push_str("-dirty");
+    }
+    description
+}
+
+/// Whether `text` could be an abbreviated commit.
+fn is_commit(text: &str) -> bool {
+    text.len() >= 7
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+/// When the build was, `seconds` since the epoch, as an RFC 3339 timestamp in UTC.
+fn built_at(seconds: Option<u64>) -> String {
+    let (days, of_day) = (seconds.unwrap_or(0) / 86_400, seconds.unwrap_or(0) % 86_400);
+    let (year, month, day) = civil_from_days(i64::try_from(days).unwrap_or(i64::MAX));
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        of_day / 3600,
+        (of_day % 3600) / 60,
+        of_day % 60
+    )
+}
+
+/// The date of a day count since 1970-01-01, after Howard Hinnant's `civil_from_days`.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_pattern = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_pattern + 2) / 5 + 1) as u32;
+    let month = if month_pattern < 10 {
+        month_pattern + 3
+    } else {
+        month_pattern - 9
+    } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 /// A process and its drives, ready to be served over HTTP or mounted.
@@ -547,6 +678,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         driver_factory: Some(Arc::clone(&driver_factory)),
         secret_store,
         api_token,
+        system: SystemMonitor::start(build_info()),
     };
     let webdav_cfg = WebDavConfig {
         mount_prefix: "/dav".to_string(),
@@ -1497,6 +1629,72 @@ mod tests {
     use x_disk_proto_fuse::{FileType, FsError, OpenFlags, UniFuseFilesystem, VfsFuse};
 
     const LARGE: &[u8] = &[b' '; 4096];
+
+    #[test]
+    fn what_stands_for_the_build_follows_the_tag_the_commit_and_the_tree() {
+        // On a tag, the tag is the version.
+        let on_tag = described("0.1.0", "v0.2.0-0-gabc1234");
+        assert_eq!(on_tag.display, "v0.2.0");
+        assert_eq!(on_tag.tag.as_deref(), Some("v0.2.0"));
+        assert_eq!(on_tag.commits_since_tag, Some(0));
+        assert_eq!(on_tag.commit.as_deref(), Some("abc1234"));
+        assert!(!on_tag.dirty);
+
+        // Past a tag: the tag, how far past, and the commit.
+        let past = described("0.1.0", "v0.2.0-5-gabc1234");
+        assert_eq!(past.display, "v0.2.0-5-gabc1234");
+        assert_eq!(past.commits_since_tag, Some(5));
+        // A tag may have dashes of its own.
+        let named = described("0.1.0", "release-2026-12-g1a2b3c4");
+        assert_eq!(named.display, "release-2026-12-g1a2b3c4");
+        assert_eq!(named.tag.as_deref(), Some("release-2026"));
+
+        // A tree with changes that are not committed says so.
+        let edited = described("0.1.0", "v0.2.0-0-gabc1234-dirty");
+        assert_eq!(edited.display, "v0.2.0-dirty");
+        assert!(edited.dirty);
+        assert_eq!(edited.commits_since_tag, Some(0));
+    }
+
+    #[test]
+    fn with_no_tag_to_go_by_the_version_carries_the_commit() {
+        let untagged = described("0.1.0", "3f6b0f0");
+        assert_eq!(untagged.display, "0.1.0+3f6b0f0");
+        assert_eq!(untagged.commit.as_deref(), Some("3f6b0f0"));
+        assert_eq!(
+            (untagged.tag.clone(), untagged.commits_since_tag),
+            (None, None)
+        );
+        assert!(!untagged.dirty);
+
+        let edited = described("0.1.0", "3f6b0f0-dirty");
+        assert_eq!(edited.display, "0.1.0+3f6b0f0-dirty");
+        assert!(edited.dirty);
+
+        // Built outside a checkout: the version alone.
+        let outside = described("0.1.0", "");
+        assert_eq!(outside.display, "0.1.0");
+        assert_eq!(outside.commit, None);
+        assert!(!outside.dirty);
+    }
+
+    #[test]
+    fn when_the_build_was_is_written_as_utc() {
+        assert_eq!(built_at(None), "1970-01-01T00:00:00Z");
+        assert_eq!(built_at(Some(946_684_800)), "2000-01-01T00:00:00Z");
+        // 2000 had 366 days.
+        assert_eq!(
+            built_at(Some(946_684_800 + 366 * 86_400 + 13 * 3600 + 61)),
+            "2001-01-01T13:01:01Z"
+        );
+    }
+
+    #[test]
+    fn the_binary_knows_what_it_is() {
+        let build = build_info();
+        assert_eq!(build.version, env!("CARGO_PKG_VERSION"));
+        assert!(!build.display.is_empty() && !build.built_at.is_empty());
+    }
 
     fn response(status: AxumStatusCode, headers: &[(&'static str, &str)], body: Bytes) -> Response {
         let mut response = Response::builder()

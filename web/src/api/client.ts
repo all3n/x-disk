@@ -16,6 +16,7 @@ import type {
   PutProxyPayload,
   SecretListResponse,
   SecretSummary,
+  ServerStatus,
 } from "./types";
 
 const TOKEN_STORAGE_KEY = "x_disk_api_token";
@@ -93,6 +94,11 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
 
 export function fetchHealth(): Promise<HealthResponse> {
   return apiFetch<HealthResponse>("/api/v1/health");
+}
+
+/** The gateway process, the machine it runs on and the build it is. */
+export function fetchSystemStatus(): Promise<ServerStatus> {
+  return apiFetch<ServerStatus>("/api/v1/system/status");
 }
 
 export function fetchAuthStatus(): Promise<AuthStatusResponse> {

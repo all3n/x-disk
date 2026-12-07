@@ -19,6 +19,42 @@ export function formatTimestampMs(ms: number | null | undefined): string {
   }
 }
 
+/** How long a span of milliseconds is, down to what makes a difference for it. */
+export function formatDuration(ms: number | null | undefined): string {
+  if (!ms || !Number.isFinite(ms) || ms < 0) {
+    return "-";
+  }
+  const seconds = Math.floor(ms / 1000);
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const rest = seconds % 60;
+  if (days > 0) {
+    return `${days} 天 ${hours} 小时 ${minutes} 分`;
+  }
+  if (hours > 0) {
+    return `${hours} 小时 ${minutes} 分 ${rest} 秒`;
+  }
+  if (minutes > 0) {
+    return `${minutes} 分 ${rest} 秒`;
+  }
+  return `${rest} 秒`;
+}
+
+/** The version without the marker that says the build had uncommitted changes, and whether it had. */
+export function splitDirtyVersion(display: string): { version: string; dirty: boolean } {
+  return display.endsWith("-dirty")
+    ? { version: display.slice(0, -"-dirty".length), dirty: true }
+    : { version: display, dirty: false };
+}
+
+export function formatPercent(value: number | null | undefined, digits = 1): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return "-";
+  }
+  return `${value.toFixed(digits)}%`;
+}
+
 export function classifyFileCategory(name: string): string {
   const dot = name.lastIndexOf(".");
   if (dot < 0 || dot === name.length - 1) {

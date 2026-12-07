@@ -1,6 +1,10 @@
 //! Control-plane REST & SSE API built with Axum and Utoipa compile-time OpenAPI 3.1 derivation.
 //! Strictly depends only on `x-disk-spec` and `x-disk-core`.
 
+mod system;
+
+pub use system::SystemMonitor;
+
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
@@ -27,16 +31,16 @@ use x_disk_core::{
 };
 use x_disk_spec::{
     parse_google_oauth_json, ApiError, AuthLoginRequest, AuthStatusResponse, BaiduDriverConfig,
-    BlockCacheStats, CreateMountRequest, DatabaseKind, DriverCapabilities, DriverConfig,
+    BlockCacheStats, BuildInfo, CreateMountRequest, DatabaseKind, DriverCapabilities, DriverConfig,
     DriverCredentialImport, DriverKind, DriverOAuthFlow, DriverSchemaDescriptor,
     DriverSchemasResponse, DriverSetupGuide, EntryKind, EntryMeta, ExchangeBaiduOAuthCodeRequest,
     ExchangeBaiduOAuthCodeResponse, ExchangeGoogleOAuthCodeRequest,
-    ExchangeGoogleOAuthCodeResponse, GDriveDriverConfig, HealthResponse, ListEntriesQuery,
-    ListEntriesResponse, LocalDriverConfig, MemoryDriverConfig, MetricsSnapshot,
+    ExchangeGoogleOAuthCodeResponse, GDriveDriverConfig, HealthResponse, HostInfo,
+    ListEntriesQuery, ListEntriesResponse, LocalDriverConfig, MemoryDriverConfig, MetricsSnapshot,
     MountConfigSnapshot, MountInfo, ParseCredentialFileRequest, ParseCredentialFileResponse,
-    ProxyListResponse, ProxyProfile, ProxyProtocol, ProxySummary, PutProxyRequest,
-    PutSecretRequest, QuarkDriverConfig, S3DriverConfig, SecretListResponse, SecretString,
-    SecretSummary, UnmountQuery, VfsError, VfsResult,
+    ProcessInfo, ProxyListResponse, ProxyProfile, ProxyProtocol, ProxySummary, PutProxyRequest,
+    PutSecretRequest, QuarkDriverConfig, ResourceUsage, S3DriverConfig, SecretListResponse,
+    SecretString, SecretSummary, ServerStatus, UnmountQuery, VfsError, VfsResult,
 };
 
 /// Shared runtime state injected into control-plane handlers.
@@ -47,6 +51,8 @@ pub struct ApiState {
     pub driver_factory: Option<Arc<dyn DriverFactory>>,
     pub secret_store: Option<Arc<dyn SecretStore>>,
     pub api_token: Option<SecretString>,
+    /// The gateway process and its host, for the system status and the metrics stream.
+    pub system: Arc<SystemMonitor>,
 }
 
 impl ApiState {
@@ -87,7 +93,8 @@ impl ApiState {
         list_fs_entries,
         stat_fs_entry,
         get_openapi_json,
-        stream_metrics
+        stream_metrics,
+        get_system_status
     ),
     components(schemas(
         HealthResponse,
@@ -129,7 +136,12 @@ impl ApiState {
         EntryKind,
         ApiError,
         MetricsSnapshot,
-        BlockCacheStats
+        BlockCacheStats,
+        ServerStatus,
+        BuildInfo,
+        HostInfo,
+        ProcessInfo,
+        ResourceUsage
     )
     ),
     modifiers(&SecuritySchemes),
@@ -226,6 +238,7 @@ pub fn api_router(state: ApiState) -> Router {
         .route("/api/v1/fs/stat", get(stat_fs_entry))
         .route("/api/v1/openapi.json", get(get_openapi_json))
         .route("/api/v1/metrics/stream", get(stream_metrics))
+        .route("/api/v1/system/status", get(get_system_status))
         .layer(CorsLayer::permissive())
         .layer(trace_layer)
         .with_state(state)
@@ -246,6 +259,21 @@ async fn get_health(State(state): State<ApiState>) -> Json<HealthResponse> {
         mount_count: state.vfs.mounts().len(),
         database_kind: state.secret_store.as_ref().map(|s| s.database_kind()),
     })
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/system/status",
+    responses(
+        (status = 200, description = "The gateway process, the machine it runs on and the build it is", body = ServerStatus),
+        (status = 401, description = "Missing or invalid credentials", body = ApiError),
+    )
+)]
+async fn get_system_status(
+    _auth: RequireAuth,
+    State(state): State<ApiState>,
+) -> Json<ServerStatus> {
+    Json(state.system.status())
 }
 
 #[utoipa::path(
@@ -1371,11 +1399,11 @@ async fn stream_metrics(
     _auth: RequireAuth,
     State(state): State<ApiState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let initial = snapshot_for(&state.vfs);
-    let interval_stream = stream::unfold(state.vfs, |vfs| async move {
+    let initial = snapshot_for(&state.vfs, &state.system);
+    let interval_stream = stream::unfold(state, |state| async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let snap = snapshot_for(&vfs);
-        Some((snap, vfs))
+        let snap = snapshot_for(&state.vfs, &state.system);
+        Some((snap, state))
     });
 
     let full_stream = stream::once(async move { initial }).chain(interval_stream);
@@ -1599,7 +1627,7 @@ fn validate_secret_key(key: &str) -> VfsResult<()> {
     Ok(())
 }
 
-fn snapshot_for(vfs: &VfsService) -> MetricsSnapshot {
+fn snapshot_for(vfs: &VfsService, system: &SystemMonitor) -> MetricsSnapshot {
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1609,6 +1637,7 @@ fn snapshot_for(vfs: &VfsService) -> MetricsSnapshot {
         active_mounts: vfs.mounts().len(),
         cache_entry_count: vfs.cache_entry_count(),
         block_cache: vfs.block_cache_stats(),
+        resources: system.usage(),
     }
 }
 
@@ -1620,7 +1649,7 @@ fn api_error_response(err: &VfsError) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{LazyLock, Mutex};
 
     use async_trait::async_trait;
     use axum::body::Body;
@@ -1737,6 +1766,7 @@ mod tests {
         );
         let factory = Arc::new(CapturingStubFactory::new());
         let state = ApiState {
+            system: Arc::clone(&SYSTEM),
             vfs: Arc::new(VfsService::new()),
             driver_schemas: builtin_driver_schema_descriptors(),
             driver_factory: Some(Arc::clone(&factory) as Arc<dyn DriverFactory>),
@@ -1964,6 +1994,7 @@ mod tests {
         use tokio::net::TcpListener;
 
         let app = api_router(ApiState {
+            system: Arc::clone(&SYSTEM),
             vfs: Arc::new(VfsService::new()),
             driver_schemas: builtin_driver_schema_descriptors(),
             driver_factory: None,
@@ -2137,6 +2168,7 @@ mod tests {
             .unwrap();
 
         let app = api_router(ApiState {
+            system: Arc::clone(&SYSTEM),
             vfs: Arc::new(VfsService::new()),
             driver_schemas: builtin_driver_schema_descriptors(),
             driver_factory: None,
@@ -2332,6 +2364,7 @@ mod tests {
         let heard_from = LOG.lock().unwrap().len();
 
         let app = api_router(ApiState {
+            system: Arc::clone(&SYSTEM),
             vfs: Arc::new(VfsService::new()),
             driver_schemas: builtin_driver_schema_descriptors(),
             driver_factory: None,
@@ -2408,6 +2441,7 @@ mod tests {
         drop(listener);
 
         let app = api_router(ApiState {
+            system: Arc::clone(&SYSTEM),
             vfs: Arc::new(VfsService::new()),
             driver_schemas: builtin_driver_schema_descriptors(),
             driver_factory: None,
@@ -2473,6 +2507,7 @@ mod tests {
         );
         let factory = Arc::new(CapturingStubFactory::new());
         let app = api_router(ApiState {
+            system: Arc::clone(&SYSTEM),
             vfs: Arc::new(VfsService::new()),
             driver_schemas: builtin_driver_schema_descriptors(),
             driver_factory: Some(Arc::clone(&factory) as Arc<dyn DriverFactory>),
@@ -2632,6 +2667,7 @@ mod tests {
                 .unwrap(),
         );
         let app = api_router(ApiState {
+            system: Arc::clone(&SYSTEM),
             vfs: Arc::new(VfsService::new()),
             driver_schemas: builtin_driver_schema_descriptors(),
             driver_factory: None,
@@ -2781,6 +2817,7 @@ mod tests {
         );
         let factory = Arc::new(CapturingStubFactory::new());
         let app = api_router(ApiState {
+            system: Arc::clone(&SYSTEM),
             vfs: Arc::new(VfsService::new()),
             driver_schemas: builtin_driver_schema_descriptors(),
             driver_factory: Some(Arc::clone(&factory) as Arc<dyn DriverFactory>),
@@ -2923,8 +2960,13 @@ mod tests {
         }
     }
 
+    /// The gateway process these tests run in.
+    static SYSTEM: LazyLock<Arc<SystemMonitor>> =
+        LazyLock::new(|| SystemMonitor::start(BuildInfo::default()));
+
     fn guarded_app(token: Option<&str>) -> Router {
         api_router(ApiState {
+            system: Arc::clone(&SYSTEM),
             vfs: Arc::new(VfsService::new()),
             driver_schemas: builtin_driver_schema_descriptors(),
             driver_factory: None,
@@ -2956,13 +2998,50 @@ mod tests {
     }
 
     /// Endpoints that used to answer anyone who could reach the port.
-    const READ_ONLY_ROUTES: [(&str, &str); 5] = [
+    const READ_ONLY_ROUTES: [(&str, &str); 6] = [
         ("GET", "/api/v1/fs/list?path=/"),
         ("GET", "/api/v1/fs/stat?path=/"),
         ("GET", "/api/v1/mounts"),
         ("GET", "/api/v1/drivers/schemas"),
         ("GET", "/api/v1/openapi.json"),
+        ("GET", "/api/v1/system/status"),
     ];
+
+    #[tokio::test]
+    async fn the_system_status_names_the_build_the_host_and_the_process() {
+        let app = guarded_app(None);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let status: ServerStatus = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(status.process.pid, std::process::id());
+        assert!(status.process.resources.memory_rss_bytes > 0);
+        assert!(status.host.cpu_cores > 0 && status.host.memory_total_bytes > 0);
+        // The contract is what the OpenAPI document says it is.
+        let openapi = ApiDoc::openapi();
+        let schemas = openapi.components.unwrap().schemas;
+        for named in [
+            "ServerStatus",
+            "BuildInfo",
+            "HostInfo",
+            "ProcessInfo",
+            "ResourceUsage",
+        ] {
+            assert!(
+                schemas.contains_key(named),
+                "{named} is not in the contract"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn read_only_routes_require_credentials_in_any_supported_form() {

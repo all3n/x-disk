@@ -1,22 +1,27 @@
 import { CopyOutlined, DatabaseOutlined, HddOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import { Button, Card, Descriptions, Space, Statistic, Tag, Typography, message } from "antd";
-import type { HealthResponse, MetricsSnapshot, MountInfo } from "../api/types";
+import type { HealthResponse, MetricsSnapshot, MountInfo, ServerStatus } from "../api/types";
 import { BlockCacheCard } from "../components/BlockCacheCard";
 import { MetricsChart, type TelemetryPoint } from "../components/MetricsChart";
+import { ServerStatusCard } from "../components/ServerStatusCard";
 
 interface OverviewPageProps {
   health: HealthResponse | null;
   mounts: MountInfo[];
+  systemStatus: ServerStatus | null;
   latestMetric: MetricsSnapshot | null;
   telemetryPoints: TelemetryPoint[];
+  resourcePoints: TelemetryPoint[];
   sseConnected: boolean;
 }
 
 export function OverviewPage({
   health,
   mounts,
+  systemStatus,
   latestMetric,
   telemetryPoints,
+  resourcePoints,
   sseConnected,
 }: OverviewPageProps) {
   const davEndpoint = `${window.location.origin}/dav`;
@@ -74,6 +79,12 @@ export function OverviewPage({
         </Card>
       </div>
 
+      <ServerStatusCard
+        status={systemStatus}
+        resources={latestMetric?.resources ?? null}
+        resourcePoints={resourcePoints}
+      />
+
       <BlockCacheCard stats={latestMetric?.block_cache} />
 
       <Card
@@ -92,7 +103,9 @@ export function OverviewPage({
 
       <Card title="当前阶段协议与内核状态">
         <Descriptions column={{ xs: 1, sm: 2, md: 3 }} bordered size="small">
-          <Descriptions.Item label="控制面版本">{health?.version ?? "-"}</Descriptions.Item>
+          <Descriptions.Item label="控制面版本">
+            {systemStatus?.build.display ?? health?.version ?? "-"}
+          </Descriptions.Item>
           <Descriptions.Item label="WebDAV (RFC 4918)">
             <Tag color="success">已启用 (/dav)</Tag>
           </Descriptions.Item>
