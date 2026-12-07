@@ -9,6 +9,7 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
+use bytes::Bytes;
 use futures::{stream, StreamExt};
 
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -16,6 +17,10 @@ use tracing::{debug, instrument, warn};
 use x_disk_core::auth::www_authenticate;
 use x_disk_core::{ByteStream, GatewayAuth, VfsPath, VfsService, GATEWAY_CHUNK};
 use x_disk_spec::{EntryKind, EntryMeta, ReadRange, ReadRoute, VfsError, VfsResult};
+
+use crate::lock::{asked, asked_timeout, Asked, Lock, LockTable, Precondition, Reach};
+
+mod lock;
 
 const SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -49,12 +54,18 @@ impl Default for WebDavConfig {
 struct WebDavState {
     vfs: Arc<VfsService>,
     config: WebDavConfig,
+    /// The locks of the process, shared by every request to this router.
+    locks: Arc<LockTable>,
 }
 
 /// Builds an Axum [`Router`] exposing WebDAV methods (`OPTIONS`, `PROPFIND`, `GET`, `HEAD`,
-/// `PUT`, `MKCOL`, `DELETE`, `COPY`, `MOVE`) backed by [`VfsService`].
+/// `PUT`, `MKCOL`, `DELETE`, `COPY`, `MOVE`, `LOCK`, `UNLOCK`) backed by [`VfsService`].
 pub fn webdav_router(vfs: Arc<VfsService>, config: WebDavConfig) -> Router {
-    let state = WebDavState { vfs, config };
+    let state = WebDavState {
+        vfs,
+        config,
+        locks: Arc::default(),
+    };
     Router::new()
         .route("/", any(handle_webdav))
         .route("/{*path}", any(handle_webdav))
@@ -63,17 +74,46 @@ pub fn webdav_router(vfs: Arc<VfsService>, config: WebDavConfig) -> Router {
 
 #[instrument(skip(state, req), fields(method = %req.method(), uri = %req.uri().path()))]
 async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> Response {
-    let method = req.method().clone();
-    let query_str = req.uri().query().unwrap_or("");
+    let (parts, body) = req.into_parts();
+    let method = parts.method.clone();
+    let headers = &parts.headers;
+    let query_str = parts.uri.query().unwrap_or("");
     let force_proxy = query_has_truthy_flag(query_str, "proxy");
     let force_download = query_has_truthy_flag(query_str, "download");
     // `OPTIONS` stays public so clients can probe the server before signing in.
-    if method != Method::OPTIONS && state.config.auth.authorize(req.headers()).is_err() {
+    if method != Method::OPTIONS && state.config.auth.authorize(headers).is_err() {
         return unauthenticated();
     }
-    let vfs_path = match decode_vfs_path(req.uri().path()) {
+    let vfs_path = match decode_vfs_path(parts.uri.path()) {
         Ok(p) => p,
         Err(err) => return vfs_error_response(&err),
+    };
+
+    // An `If` header is a condition on the request, whatever the method (RFC 4918, section
+    // 10.4): the request goes ahead only if one of its lists holds.
+    let precondition = match headers.get("If").and_then(|v| v.to_str().ok()) {
+        Some(raw) => match Precondition::read(raw, &vfs_path, &|tag| {
+            parse_destination_header(tag, &state.config.mount_prefix).ok()
+        }) {
+            Some(precondition) if precondition.holds(&state.vfs, &state.locks).await => {
+                Some(precondition)
+            }
+            Some(_) => return StatusCode::PRECONDITION_FAILED.into_response(),
+            None => {
+                return (StatusCode::BAD_REQUEST, "malformed If header").into_response();
+            }
+        },
+        None => None,
+    };
+
+    // A change stands against every lock that covers what it changes, and against every lock
+    // taken below what it takes away whole. Each has to have been shown in the `If` header.
+    let stands_against = |paths: &[VfsPath]| {
+        paths
+            .iter()
+            .flat_map(|path| state.locks.covering(path))
+            .chain(paths.iter().flat_map(|path| state.locks.below(path)))
+            .any(|held| !precondition.as_ref().is_some_and(|p| p.shows(&held)))
     };
 
     match method.as_str() {
@@ -82,16 +122,16 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
             .header("DAV", "1, 2")
             .header(
                 header::ALLOW,
-                "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, COPY, MOVE",
+                "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, COPY, MOVE, LOCK, UNLOCK",
             )
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        "PROPFIND" => handle_propfind(&state, &vfs_path, req.headers()).await,
+        "PROPFIND" => handle_propfind(&state, &vfs_path, headers).await,
         "GET" => {
             handle_get_or_head(
                 &state,
                 &vfs_path,
-                req.headers(),
+                headers,
                 false,
                 force_proxy,
                 force_download,
@@ -102,7 +142,7 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
             handle_get_or_head(
                 &state,
                 &vfs_path,
-                req.headers(),
+                headers,
                 true,
                 force_proxy,
                 force_download,
@@ -110,12 +150,15 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
             .await
         }
         "PUT" => {
+            if stands_against(std::slice::from_ref(&vfs_path)) {
+                return StatusCode::LOCKED.into_response();
+            }
             // `204 No Content` for an overwritten resource, `201 Created` for a new one.
             let existed = state.vfs.stat(&vfs_path).await.is_ok();
-            let size_hint = content_length(req.headers());
+            let size_hint = content_length(headers);
             let outcome = state
                 .vfs
-                .write_stream(&vfs_path, into_byte_stream(req.into_body()), size_hint)
+                .write_stream(&vfs_path, into_byte_stream(body), size_hint)
                 .await;
             match outcome {
                 Ok(_) if existed => StatusCode::NO_CONTENT.into_response(),
@@ -123,16 +166,32 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
                 Err(err) => vfs_error_response(&err),
             }
         }
-        "MKCOL" => match state.vfs.mkdir(&vfs_path).await {
-            Ok(_) => StatusCode::CREATED.into_response(),
-            Err(err) => vfs_error_response(&err),
-        },
-        "DELETE" => match state.vfs.delete(&vfs_path).await {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(err) => vfs_error_response(&err),
-        },
-        "COPY" => handle_copy_or_move(&state, &vfs_path, req.headers(), false).await,
-        "MOVE" => handle_copy_or_move(&state, &vfs_path, req.headers(), true).await,
+        "MKCOL" => {
+            if stands_against(std::slice::from_ref(&vfs_path)) {
+                return StatusCode::LOCKED.into_response();
+            }
+            match state.vfs.mkdir(&vfs_path).await {
+                Ok(_) => StatusCode::CREATED.into_response(),
+                Err(err) => vfs_error_response(&err),
+            }
+        }
+        "DELETE" => {
+            if stands_against(std::slice::from_ref(&vfs_path)) {
+                return StatusCode::LOCKED.into_response();
+            }
+            match state.vfs.delete(&vfs_path).await {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(err) => vfs_error_response(&err),
+            }
+        }
+        "COPY" => {
+            handle_copy_or_move(&state, &vfs_path, headers, precondition.as_ref(), false).await
+        }
+        "MOVE" => {
+            handle_copy_or_move(&state, &vfs_path, headers, precondition.as_ref(), true).await
+        }
+        "LOCK" => handle_lock(&state, &vfs_path, headers, precondition.as_ref(), body).await,
+        "UNLOCK" => handle_unlock(&state, &vfs_path, headers),
         other if other == Method::POST.as_str() => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
@@ -145,6 +204,133 @@ fn unauthenticated() -> Response {
         .header(header::WWW_AUTHENTICATE, www_authenticate())
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Takes or extends a lock (`vfs-semantics.md`, section 2).
+async fn handle_lock(
+    state: &WebDavState,
+    vfs_path: &VfsPath,
+    headers: &HeaderMap,
+    precondition: Option<&Precondition>,
+    body: Body,
+) -> Response {
+    let reach = Reach::of_depth(headers.get("Depth").and_then(|v| v.to_str().ok()));
+    let seconds = asked_timeout(headers.get("Timeout").and_then(|v| v.to_str().ok())).as_secs();
+    let body = match read_up_to(body, 64 * 1024).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let asked = match asked(&body) {
+        Ok(asked) => asked,
+        Err(()) => return (StatusCode::BAD_REQUEST, "malformed lockinfo").into_response(),
+    };
+
+    let found = match state.vfs.stat(vfs_path).await {
+        Ok(meta) => Some(meta),
+        Err(VfsError::NotFound(_)) => None,
+        Err(err) => return vfs_error_response(&err),
+    };
+    let directory = found
+        .as_ref()
+        .is_some_and(|meta| meta.kind == EntryKind::Directory);
+    match asked {
+        // No body: the lock named in the `If` header, which has to be on this resource.
+        Asked::Extend => {
+            let extended = match state.locks.on(vfs_path) {
+                Some(held) if precondition.is_some_and(|p| p.shows(&held)) => {
+                    state.locks.extend(vfs_path, &held.token, seconds)
+                }
+                _ => None,
+            };
+            match extended {
+                Some(held) => lock_answer(StatusCode::OK, &held, directory, state),
+                None => StatusCode::PRECONDITION_FAILED.into_response(),
+            }
+        }
+        Asked::Other => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "only exclusive write locks are given",
+        )
+            .into_response(),
+        // Only a new lock has to be told how far it reaches.
+        Asked::Take { owner } => match reach {
+            None => (StatusCode::BAD_REQUEST, "Depth must be 0, 1 or infinity").into_response(),
+            Some(reach) => {
+                let taken = state.locks.take(vfs_path.clone(), reach, owner, seconds);
+                match taken {
+                    Ok(held) => {
+                        // A lock may be taken on what is not there yet: it comes into being
+                        // empty, and the lock goes again if that cannot be.
+                        if found.is_none() {
+                            if let Err(err) = state.vfs.write(vfs_path, Bytes::new()).await {
+                                state.locks.release(vfs_path, &held.token);
+                                return vfs_error_response(&err);
+                            }
+                        }
+                        let status = match found {
+                            Some(_) => StatusCode::OK,
+                            None => StatusCode::CREATED,
+                        };
+                        lock_answer(status, &held, directory, state)
+                    }
+                    Err(_) => StatusCode::LOCKED.into_response(),
+                }
+            }
+        },
+    }
+}
+
+/// The answer to a `LOCK` that worked: the lock in a header and in the body.
+fn lock_answer(status: StatusCode, held: &Lock, directory: bool, state: &WebDavState) -> Response {
+    let root_href = href_of(&state.config.mount_prefix, held.root.as_str(), directory);
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:prop xmlns:D=\"DAV:\">\
+         <D:lockdiscovery>{}</D:lockdiscovery></D:prop>\n",
+        held.activelock(&root_href)
+    );
+    Response::builder()
+        .status(status)
+        .header("Lock-Token", format!("<{}>", held.token))
+        .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+        .body(Body::from(xml))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Drops the lock named in the `Lock-Token` header.
+fn handle_unlock(state: &WebDavState, vfs_path: &VfsPath, headers: &HeaderMap) -> Response {
+    let token = headers
+        .get("Lock-Token")
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| raw.trim().trim_matches(['<', '>']));
+    match token {
+        Some(token) if state.locks.release(vfs_path, token) => {
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(_) => StatusCode::CONFLICT.into_response(),
+        None => (StatusCode::BAD_REQUEST, "missing Lock-Token header").into_response(),
+    }
+}
+
+/// The body of a request that carries something other than a file, or `413` once it is past
+/// `limit`.
+async fn read_up_to(body: Body, limit: usize) -> Result<Vec<u8>, Response> {
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                return Err(vfs_error_response(&VfsError::Backend(format!(
+                    "request body failed: {err}"
+                ))));
+            }
+        };
+        if bytes.len() + chunk.len() > limit {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 async fn handle_propfind(state: &WebDavState, vfs_path: &VfsPath, headers: &HeaderMap) -> Response {
@@ -166,7 +352,7 @@ async fn handle_propfind(state: &WebDavState, vfs_path: &VfsPath, headers: &Head
         }
     }
 
-    let xml = render_multistatus_xml(&state.config.mount_prefix, &items);
+    let xml = render_multistatus_xml(&state.config.mount_prefix, &items, &state.locks);
     Response::builder()
         .status(StatusCode::MULTI_STATUS)
         .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
@@ -357,6 +543,7 @@ async fn handle_copy_or_move(
     state: &WebDavState,
     src_path: &VfsPath,
     headers: &HeaderMap,
+    precondition: Option<&Precondition>,
     is_move: bool,
 ) -> Response {
     let Some(dest_raw) = headers.get("Destination").and_then(|v| v.to_str().ok()) else {
@@ -372,6 +559,20 @@ async fn handle_copy_or_move(
         .and_then(|v| v.to_str().ok())
         .map(|v| !v.eq_ignore_ascii_case("F"))
         .unwrap_or(true);
+
+    // What goes away whole is the source of a move and the destination it replaces.
+    let mut changed = vec![dest_path.clone()];
+    if is_move {
+        changed.push(src_path.clone());
+    }
+    let stands_against = changed
+        .iter()
+        .flat_map(|path| state.locks.covering(path))
+        .chain(changed.iter().flat_map(|path| state.locks.below(path)))
+        .any(|held| !precondition.is_some_and(|p| p.shows(&held)));
+    if stands_against {
+        return StatusCode::LOCKED.into_response();
+    }
 
     let dest_existed = match state.vfs.stat(&dest_path).await {
         Ok(_) => true,
@@ -548,7 +749,7 @@ fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
-fn render_multistatus_xml(mount_prefix: &str, entries: &[EntryMeta]) -> String {
+fn render_multistatus_xml(mount_prefix: &str, entries: &[EntryMeta], locks: &LockTable) -> String {
     let prefix = mount_prefix.trim_end_matches('/');
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n",
@@ -561,6 +762,19 @@ fn render_multistatus_xml(mount_prefix: &str, entries: &[EntryMeta]) -> String {
         out.push_str("    <D:propstat>\n      <D:prop>\n");
         out.push_str(&format!(
             "        <D:displayname>{display_name}</D:displayname>\n"
+        ));
+        // What may be locked here, and what is (`vfs-semantics.md`, section 2).
+        out.push_str(
+            "        <D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope>\
+             <D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>\n",
+        );
+        let told = VfsPath::parse(&entry.path)
+            .ok()
+            .and_then(|path| locks.on(&path))
+            .map(|held| held.activelock(&href))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "        <D:lockdiscovery>{told}</D:lockdiscovery>\n"
         ));
         match entry.kind {
             EntryKind::Directory => {
@@ -595,16 +809,21 @@ fn render_multistatus_xml(mount_prefix: &str, entries: &[EntryMeta]) -> String {
 }
 
 fn format_href(prefix: &str, entry: &EntryMeta) -> String {
-    let raw_full = if entry.path == "/" {
+    href_of(prefix, &entry.path, entry.kind == EntryKind::Directory)
+}
+
+/// Where the resource at `path` of the VFS lives under `mount_prefix`, its segments encoded.
+fn href_of(prefix: &str, path: &str, directory: bool) -> String {
+    let raw_full = if path == "/" {
         if prefix.is_empty() {
             "/".to_string()
         } else {
             format!("{prefix}/")
         }
     } else if prefix.is_empty() {
-        entry.path.clone()
+        path.to_string()
     } else {
-        format!("{prefix}{}", entry.path)
+        format!("{prefix}{path}")
     };
 
     let encoded_segments: Vec<String> = raw_full
@@ -615,7 +834,7 @@ fn format_href(prefix: &str, entry: &EntryMeta) -> String {
 
     if encoded_segments.is_empty() {
         "/".to_string()
-    } else if entry.kind == EntryKind::Directory {
+    } else if directory {
         format!("/{}/", encoded_segments.join("/"))
     } else {
         format!("/{}", encoded_segments.join("/"))
@@ -668,6 +887,8 @@ mod tests {
         uploads: StdMutex<(Vec<usize>, Vec<Option<u64>>)>,
         /// The types the driver states for a file, whatever its name says.
         mimes: RwLock<BTreeMap<String, String>>,
+        /// Set when nothing may be stored.
+        refuses_writes: StdMutex<bool>,
     }
 
     impl MockDriver {
@@ -680,7 +901,13 @@ mod tests {
                 reads: StdMutex::new(Vec::new()),
                 uploads: StdMutex::new((Vec::new(), Vec::new())),
                 mimes: RwLock::new(BTreeMap::new()),
+                refuses_writes: StdMutex::new(false),
             }
+        }
+
+        /// Makes every store fail, or succeed again.
+        fn refuse_writes(&self, refuse: bool) {
+            *self.refuses_writes.lock().unwrap() = refuse;
         }
 
         /// Lets the driver state the type of a file, whatever its name says.
@@ -804,6 +1031,11 @@ mod tests {
         }
 
         async fn write(&self, path: &VfsPath, data: Bytes) -> VfsResult<EntryMeta> {
+            if *self.refuses_writes.lock().unwrap() {
+                return Err(VfsError::PermissionDenied(
+                    "nothing may be stored".to_string(),
+                ));
+            }
             let mut guard = self.nodes.write().await;
             guard.insert(path.as_str().to_string(), Node::File(data.clone()));
             Ok(EntryMeta {
@@ -1511,6 +1743,8 @@ mod tests {
             ("DELETE", "/dav/demo/hello.txt"),
             ("COPY", "/dav/demo/hello.txt"),
             ("MOVE", "/dav/demo/hello.txt"),
+            ("LOCK", "/dav/demo/hello.txt"),
+            ("UNLOCK", "/dav/demo/hello.txt"),
         ] {
             let response = send(&app, method, uri, &[]).await;
             assert_eq!(
@@ -1530,6 +1764,12 @@ mod tests {
         }
         let probe = send(&app, "OPTIONS", "/dav/demo/", &[]).await;
         assert_eq!(probe.status(), StatusCode::OK);
+        let allowed = probe.headers()[header::ALLOW].to_str().unwrap();
+        assert_eq!(
+            allowed,
+            "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, COPY, MOVE, LOCK, UNLOCK"
+        );
+        assert_eq!(probe.headers()["DAV"], "1, 2");
 
         // WebDAV clients sign in with the token as the Basic password; the user name is free.
         let basic = format!(
@@ -1870,5 +2110,610 @@ mod tests {
         )
         .await;
         assert_eq!(into_itself.status(), StatusCode::BAD_REQUEST);
+    }
+
+    const LOCKINFO: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+        <D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope>\
+        <D:locktype><D:write/></D:locktype><D:owner>tester</D:owner></D:lockinfo>";
+
+    /// Takes an exclusive write lock on `uri` and returns what shows it.
+    async fn take_lock(app: &Router, uri: &str, depth: &str, timeout: &str) -> String {
+        let response = send(
+            app,
+            "LOCK",
+            uri,
+            &[
+                ("Depth", depth.to_string()),
+                ("Timeout", timeout.to_string()),
+            ],
+            Body::from(LOCKINFO),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        response.headers()["Lock-Token"]
+            .to_str()
+            .unwrap()
+            .trim_matches(['<', '>'])
+            .to_string()
+    }
+
+    async fn put(
+        app: &Router,
+        uri: &str,
+        headers: &[(&str, String)],
+        content: &'static str,
+    ) -> StatusCode {
+        send(app, "PUT", uri, headers, Body::from(content))
+            .await
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_lock_lets_only_who_shows_its_token_write_until_it_is_dropped() {
+        let app = dav_app(Arc::new(MockDriver::new(None)));
+        let file = "/dav/demo/file.txt";
+        assert_eq!(put(&app, file, &[], "one").await, StatusCode::CREATED);
+
+        // What macOS asks for: the resource alone, for ten minutes.
+        let response = send(
+            &app,
+            "LOCK",
+            file,
+            &[
+                ("Depth", "0".to_string()),
+                ("Timeout", "Second-600".to_string()),
+            ],
+            Body::from(LOCKINFO),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let token = response.headers()["Lock-Token"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            token.starts_with("<opaquelocktoken:") && token.ends_with('>'),
+            "{token}"
+        );
+        let told = text(response).await;
+        assert!(told.contains("<D:lockdiscovery><D:activelock>"), "{told}");
+        assert!(
+            told.contains("<D:lockscope><D:exclusive/></D:lockscope>"),
+            "{told}"
+        );
+        assert!(
+            told.contains("<D:locktype><D:write/></D:locktype>"),
+            "{told}"
+        );
+        assert!(told.contains("<D:depth>0</D:depth>"), "{told}");
+        assert!(told.contains("<D:owner>tester</D:owner>"), "{told}");
+        assert!(told.contains("<D:timeout>Second-600</D:timeout>"), "{told}");
+        assert!(
+            told.contains(&format!(
+                "<D:locktoken><D:href>{}</D:href></D:locktoken>",
+                token.trim_matches(['<', '>'])
+            )),
+            "{told}"
+        );
+        assert!(
+            told.contains("<D:lockroot><D:href>/dav/demo/file.txt</D:href></D:lockroot>"),
+            "{told}"
+        );
+        let shown = format!("(<{}>)", token.trim_matches(['<', '>']));
+
+        // The lock is found by whoever looks.
+        let listing = send(
+            &app,
+            "PROPFIND",
+            file,
+            &[("Depth", "0".to_string())],
+            Body::empty(),
+        )
+        .await;
+        let listing = text(listing).await;
+        assert!(listing.contains("<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>"), "{listing}");
+        assert!(
+            listing.contains("<D:lockdiscovery><D:activelock>"),
+            "{listing}"
+        );
+        assert!(
+            listing.contains(&format!(
+                "<D:href>{}</D:href>",
+                token.trim_matches(['<', '>'])
+            )),
+            "{listing}"
+        );
+
+        // A second locker is refused, and so are the kinds of lock not given.
+        let response = send(
+            &app,
+            "LOCK",
+            file,
+            &[("Depth", "0".to_string())],
+            Body::from(LOCKINFO),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::LOCKED);
+        let shared = LOCKINFO.replace("<D:exclusive/>", "<D:shared/>");
+        let response = send(
+            &app,
+            "LOCK",
+            "/dav/demo/other.txt",
+            &[("Depth", "0".to_string())],
+            Body::from(shared),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let response = send(&app, "LOCK", file, &[], Body::from(LOCKINFO)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = send(
+            &app,
+            "LOCK",
+            file,
+            &[("Depth", "0".to_string())],
+            Body::from("<lockinfo>"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // Writing without the token, or with one that is not this lock's, changes nothing.
+        assert_eq!(put(&app, file, &[], "two").await, StatusCode::LOCKED);
+        let unknown = send(
+            &app,
+            "PUT",
+            file,
+            &[("If", "(<opaquelocktoken:nobody>)".to_string())],
+            Body::from("two"),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(
+            send(&app, "DELETE", file, &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::LOCKED
+        );
+        assert_eq!(
+            send(
+                &app,
+                "MOVE",
+                "/dav/demo/file.txt",
+                &[("Destination", "/dav/demo/moved.txt".to_string())],
+                Body::empty()
+            )
+            .await
+            .status(),
+            StatusCode::LOCKED
+        );
+        assert_eq!(
+            text(send(&app, "GET", file, &[], Body::empty()).await).await,
+            "one"
+        );
+
+        // Showing the token lets the write through.
+        assert_eq!(
+            put(&app, file, &[("If", shown.clone())], "two").await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            text(send(&app, "GET", file, &[], Body::empty()).await).await,
+            "two"
+        );
+
+        // A lock is extended by asking for it again with an empty body, and only then.
+        let shorter = "Timeout";
+        let response = send(
+            &app,
+            "LOCK",
+            file,
+            &[
+                ("If", "(<opaquelocktoken:nobody>)".to_string()),
+                (shorter, "Second-1200".to_string()),
+            ],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        let response = send(
+            &app,
+            "LOCK",
+            file,
+            &[("If", shown.clone()), (shorter, "Second-1200".to_string())],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(text(response)
+            .await
+            .contains("<D:timeout>Second-1200</D:timeout>"));
+
+        // Dropping the lock takes its token.
+        let wrong = [("Lock-Token", "<opaquelocktoken:nobody>".to_string())];
+        assert_eq!(
+            send(&app, "UNLOCK", file, &wrong, Body::empty())
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            send(&app, "UNLOCK", file, &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let right = [("Lock-Token", token.to_string())];
+        assert_eq!(
+            send(&app, "UNLOCK", file, &right, Body::empty())
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(&app, "UNLOCK", file, &right, Body::empty())
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(put(&app, file, &[], "three").await, StatusCode::NO_CONTENT);
+        let listing = text(
+            send(
+                &app,
+                "PROPFIND",
+                file,
+                &[("Depth", "0".to_string())],
+                Body::empty(),
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            listing.contains("<D:lockdiscovery></D:lockdiscovery>"),
+            "{listing}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lock_on_a_collection_reaches_its_members_one_level_below() {
+        let app = dav_app(Arc::new(MockDriver::new(None)));
+        assert_eq!(
+            send(&app, "MKCOL", "/dav/demo/dir", &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+        let token = take_lock(&app, "/dav/demo/dir", "1", "Second-36000").await;
+        let shown = [("If", format!("(<{}>)", token.trim_matches(['<', '>'])))];
+
+        // The collection, and what is one level below it.
+        assert_eq!(
+            put(&app, "/dav/demo/dir/x.txt", &[], "x").await,
+            StatusCode::LOCKED
+        );
+        assert_eq!(
+            put(&app, "/dav/demo/dir/x.txt", &shown, "x").await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            put(&app, "/dav/demo/outside.txt", &[], "o").await,
+            StatusCode::CREATED
+        );
+        let response = send(
+            &app,
+            "LOCK",
+            "/dav/demo/dir/x.txt",
+            &[("Depth", "0".to_string())],
+            Body::from(LOCKINFO),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::LOCKED);
+
+        // Two levels below is out of its reach, once the level between exists.
+        assert_eq!(
+            send(&app, "MKCOL", "/dav/demo/dir/sub", &shown, Body::empty())
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            put(&app, "/dav/demo/dir/sub/y.txt", &[], "y").await,
+            StatusCode::CREATED
+        );
+
+        // Taking all of it away takes a locked member with it.
+        assert_eq!(
+            send(&app, "DELETE", "/dav/demo/dir", &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::LOCKED
+        );
+
+        // The time asked for is capped at an hour.
+        let response = send(
+            &app,
+            "LOCK",
+            "/dav/demo/dir",
+            &[
+                ("If", shown[0].1.clone()),
+                ("Timeout", "Infinite".to_string()),
+            ],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            text(response)
+                .await
+                .contains("<D:timeout>Second-3600</D:timeout><D:locktoken>"),
+            "{}",
+            shown[0].1
+        );
+        let listing = text(
+            send(
+                &app,
+                "PROPFIND",
+                "/dav/demo/dir",
+                &[("Depth", "0".to_string())],
+                Body::empty(),
+            )
+            .await,
+        )
+        .await;
+        assert!(listing.contains("<D:depth>1</D:depth>"), "{listing}");
+        assert!(
+            listing.contains("<D:lockroot><D:href>/dav/demo/dir/</D:href></D:lockroot>"),
+            "{listing}"
+        );
+
+        let right = [("Lock-Token", token.to_string())];
+        assert_eq!(
+            send(&app, "UNLOCK", "/dav/demo/dir", &right, Body::empty())
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            put(&app, "/dav/demo/dir/z.txt", &[], "z").await,
+            StatusCode::CREATED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_move_needs_the_tokens_of_what_it_takes_away_and_what_it_replaces() {
+        let app = dav_app(Arc::new(MockDriver::new(None)));
+        for (name, content) in [("a.txt", "a"), ("b.txt", "b")] {
+            let uri = format!("/dav/demo/{name}");
+            assert_eq!(put(&app, &uri, &[], content).await, StatusCode::CREATED);
+        }
+        let held_b = take_lock(&app, "/dav/demo/b.txt", "0", "Second-600").await;
+        let held_a = take_lock(&app, "/dav/demo/a.txt", "0", "Second-600").await;
+        let bare = |held: &str| held.trim_matches(['<', '>']).to_string();
+        let to_b = ("Destination", "/dav/demo/b.txt".to_string());
+        let shown = |held: &str| ("If", format!("(<{}>)", bare(held)));
+
+        // The destination's lock has to be shown too.
+        let response = send(
+            &app,
+            "MOVE",
+            "/dav/demo/a.txt",
+            &[to_b.clone()],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::LOCKED);
+        // A token named for a resource its lock is not on holds nothing.
+        let response = send(
+            &app,
+            "MOVE",
+            "/dav/demo/a.txt",
+            &[to_b.clone(), shown(&held_b)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        let response = send(
+            &app,
+            "MOVE",
+            "/dav/demo/a.txt",
+            &[to_b.clone(), shown(&held_a)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::LOCKED);
+        // Each token named for the resource its lock is on.
+        let both = (
+            "If",
+            format!(
+                "(<{}>) </dav/demo/b.txt> (<{}>)",
+                bare(&held_a),
+                bare(&held_b)
+            ),
+        );
+        let response = send(
+            &app,
+            "MOVE",
+            "/dav/demo/a.txt",
+            &[to_b.clone(), both],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            text(send(&app, "GET", "/dav/demo/b.txt", &[], Body::empty()).await).await,
+            "a"
+        );
+
+        // A lock stays where it was taken: it does not follow the resource that moved away,
+        // and what took that resource's place is covered by it.
+        assert_eq!(
+            put(&app, "/dav/demo/b.txt", &[], "x").await,
+            StatusCode::LOCKED
+        );
+        let to_c = ("Destination", "/dav/demo/c.txt".to_string());
+        let response = send(
+            &app,
+            "MOVE",
+            "/dav/demo/b.txt",
+            &[to_c, shown(&held_b)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            put(&app, "/dav/demo/c.txt", &[], "c").await,
+            StatusCode::NO_CONTENT
+        );
+
+        // A copy only reads its source, and writes its destination.
+        let to_d = ("Destination", "/dav/demo/d.txt".to_string());
+        let response = send(&app, "COPY", "/dav/demo/c.txt", &[to_d], Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            put(&app, "/dav/demo/d.txt", &[], "d").await,
+            StatusCode::NO_CONTENT
+        );
+        let response = send(
+            &app,
+            "COPY",
+            "/dav/demo/c.txt",
+            &[to_b.clone()],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::LOCKED);
+        let tagged = ("If", format!("</dav/demo/b.txt> (<{}>)", bare(&held_b)));
+        let response = send(
+            &app,
+            "COPY",
+            "/dav/demo/c.txt",
+            &[to_b, tagged],
+            Body::empty(),
+        )
+        .await;
+        // The place was empty since the move took its resource away.
+        assert_eq!(response.status(), StatusCode::CREATED);
+        // What arrived there is covered by the lock that stayed on it.
+        assert_eq!(
+            put(&app, "/dav/demo/b.txt", &[], "x").await,
+            StatusCode::LOCKED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lock_on_what_is_not_there_brings_it_into_being_empty() {
+        let app = dav_app(Arc::new(MockDriver::new(None)));
+        let response = send(
+            &app,
+            "LOCK",
+            "/dav/demo/new.txt",
+            &[("Depth", "0".to_string())],
+            Body::from(LOCKINFO),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let empty = send(&app, "GET", "/dav/demo/new.txt", &[], Body::empty()).await;
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert_eq!(empty.headers()[header::CONTENT_LENGTH], "0");
+        assert_eq!(
+            put(&app, "/dav/demo/new.txt", &[], "x").await,
+            StatusCode::LOCKED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lock_goes_again_when_nothing_can_be_brought_into_being() {
+        let driver = Arc::new(MockDriver::new(None));
+        driver.refuse_writes(true);
+        let app = dav_app(Arc::clone(&driver));
+        let response = send(
+            &app,
+            "LOCK",
+            "/dav/demo/new.txt",
+            &[("Depth", "0".to_string())],
+            Body::from(LOCKINFO),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // Nothing is left behind: neither a resource nor the lock on it.
+        driver.refuse_writes(false);
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/new.txt", &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            put(&app, "/dav/demo/new.txt", &[], "x").await,
+            StatusCode::CREATED
+        );
+        let listing = send(
+            &app,
+            "PROPFIND",
+            "/dav/demo/new.txt",
+            &[("Depth", "0".to_string())],
+            Body::empty(),
+        )
+        .await;
+        let listing = text(listing).await;
+        assert!(
+            listing.contains("<D:lockdiscovery></D:lockdiscovery>"),
+            "{listing}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_if_header_is_a_condition_on_whatever_the_method() {
+        let app = dav_app(Arc::new(MockDriver::new(None)));
+        assert_eq!(
+            put(&app, "/dav/demo/f.txt", &[], "0123456789").await,
+            StatusCode::CREATED
+        );
+
+        // The entity tag of the resource decides.
+        let holds = [("If", "([\"etag-10\"])".to_string())];
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/f.txt", &holds, Body::empty())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let stale = [("If", "([\"etag-1\"])".to_string())];
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/f.txt", &stale, Body::empty())
+                .await
+                .status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        let either = [("If", "([\"etag-1\"]) ([\"etag-10\"])".to_string())];
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/f.txt", &either, Body::empty())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let negated = [("If", "(Not [\"etag-1\"])".to_string())];
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/f.txt", &negated, Body::empty())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // A token nobody holds does not hold, and a header not written as the standard has it
+        // is refused outright.
+        let nobody = [("If", "(<opaquelocktoken:nobody>)".to_string())];
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/f.txt", &nobody, Body::empty())
+                .await
+                .status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        let broken = [("If", "(<opaquelocktoken:nobody>".to_string())];
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/f.txt", &broken, Body::empty())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }

@@ -16,6 +16,7 @@ futures.workspace = true
 tracing.workspace = true
 percent-encoding.workspace = true
 mime_guess.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

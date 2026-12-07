@@ -1,6 +1,6 @@
 # 里程碑 7–16：网关加固与多协议支持
 
-> 状态：进行中，已完成 M7、M8。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
+> 状态：进行中，已完成 M7、M8、M10。基线为 `main` @ `6d63beb`（PR #1 合并之后），分支 `feat/gateway-hardening-protocols`。
 > 文中的行号以该提交为准；实现时以函数名为准。
 
 ## 1. 背景
@@ -112,23 +112,32 @@
 
 顺带发现并已修复（单独一个提交）：夸克驱动的 `delete` 只看 HTTP 状态码、不读响应体，而夸克拒绝删除时返回的是 200 加非零 `code`，被拒绝的删除会被当成成功。现在和其他调用一样读响应体并检查 `code`，测试是 `a_delete_quark_refuses_is_not_a_success`。
 
-### M10 WebDAV Class 2
+### M10 WebDAV Class 2（已完成）
 
-**问题。** `OPTIONS` 声明 `DAV: 1, 2`（`crates/x-disk-proto-webdav/src/lib.rs:80-88`），却不支持 `LOCK`。macOS 系统客户端因此把挂载设为文件只读。Windows 客户端同样依赖 Class 2，这一点未验证。
+**问题。** `OPTIONS` 声明 `DAV: 1, 2`，却不支持 `LOCK`。macOS 系统客户端因此把挂载设为文件只读。Windows 客户端同样依赖 Class 2，这一点未验证。
 
 实测的 macOS 写入序列：`OPTIONS` → `PROPFIND`（depth 0）→ `PUT`（长度 0）→ `LOCK`（depth 0，timeout 600）→ 带 `If: (<opaquelocktoken:…>)` 的 `PUT` → `PROPFIND` → `UNLOCK`。
 
-方案：
+做法（`crates/x-disk-proto-webdav/src/lock.rs` 与 `lib.rs`）：
 
-- 进程内锁表，按 Vfs 路径索引；只支持独占写锁；深度 0 与 1；有效期取 `Timeout` 头并设上限，到期自动失效。
-- `LOCK` 返回 `Lock-Token` 与 `lockdiscovery`；`UNLOCK` 校验 `Lock-Token` 后返回 204。
-- 带 `If` 的 `PUT`、`MOVE`、`DELETE`、`PROPFIND` 校验令牌：令牌不存在返回 412，资源被别的锁占住返回 423。
-- `PROPFIND` 增加 `supportedlock` 与 `lockdiscovery`；`Allow` 列出 `LOCK`、`UNLOCK`。
-- 锁表只在进程内存里，重启即清空，文档写明。
+- 进程内锁表 `LockTable`，按 VFS 路径索引；只支持独占写锁；深度 0、1 与 `infinity`；有效期取 `Timeout` 头，未带时 600 秒，上限 3600 秒，到期自动失效。锁表可以换一个时钟，到期用注入的时钟测，不用真的等。
+- `LOCK`：新锁返回 `Lock-Token` 与 `lockdiscovery`（目标已存在 `200`，不存在时先创建空文件再上锁、返回 `201`；创建失败则把刚取的锁放回去）。请求体为空是续期，`If` 头里的令牌必须是该资源上的锁。共享锁与读锁返回 `422`，格式不对返回 `400`，被别的锁挡住返回 `423`。`Depth` 只在取新锁时必须带。
+- `If` 头按 RFC 4918 第 10.4 节求值，对任何方法都适用：带资源标签的列表、`Not` 取反、令牌条件与实体标签条件都支持；没有任何一条列表成立返回 `412`。
+- `PUT`、`MKCOL`、`DELETE`、`MOVE`、`COPY`：受影响的资源（目标、源、目的地，以及被整体删除或移走的下级）被锁覆盖时，`If` 头里必须为该锁能覆盖的资源出示它的令牌，否则 `423`。`MOVE` 不把锁带走（RFC 4918 第 7.6 节），锁留在原来的路径上。
+- `UNLOCK`：`Lock-Token` 相符返回 `204`，否则 `409`。`PROPFIND` 每个响应带 `supportedlock` 与 `lockdiscovery`，`Allow` 列出 `LOCK`、`UNLOCK`，两者都是受保护方法。
+- 锁表只在进程内存里，重启即清空；它只约束经 WebDAV 进来的请求，FUSE 等其他网关的写入不受它限制。
 
-契约：`vfs-semantics.md` 第 2 节之后增补“WebDAV 类别与锁”。
+写的过程中被测试抓到并修掉的问题：读令牌时把后一个字符一起吞掉；把标准里可省略的 `owner` 当成格式错误；续期请求被不必要地要求带 `Depth`。
 
-验收：锁生命周期的单元测试；macOS `mount_webdav` 读写冒烟脚本；本地驱动下 256 MiB 顺序读不低于 300 MB/s。
+验收：
+
+- `lock.rs` 的 9 个单元测试：锁按深度覆盖的范围、相互重叠的锁被拒绝并指出是哪一把、到期失效、续期与释放只认令牌、`If` 头的读法与拒绝、`LOCK` 请求体的读法、`Timeout` 上限、`lockdiscovery` 的写法。
+- 经路由的 6 个测试：完整的取锁、写入、续期、释放流程；集合锁覆盖下一级成员；`MOVE`、`COPY` 的令牌要求；锁把不存在的资源创建为空文件、创建失败时锁随之撤销；`If` 头的实体标签条件。加上原有的鉴权测试补了 `LOCK`、`UNLOCK` 与 `Allow`。
+- `scripts/webdav-mount-smoke.sh`：起一个不带数据库的临时网关，用 macOS 自带的 `mount_webdav` 挂上，读写一遍再全部收走，17 项检查全过（小文件读写、追加、复制、移动、覆盖重命名、中文名、32 MiB 文件逐字节一致、二级目录、删除、256 MiB 首次顺序读不低于 300 MB/s、校验和一致）。
+- 本地驱动、256 MiB 首次顺序读实测 0.43–0.67 秒，约 380–600 MB/s（第二次读命中客户端缓存，不算数）。
+- Windows 客户端没有验证。
+
+契约：`vfs-semantics.md` 第 2 节增补“WebDAV 类别与锁”，含 `412`、`422`、`423` 的触发场景。
 
 ### M9 统一写入暂存层
 
