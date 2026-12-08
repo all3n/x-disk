@@ -45,6 +45,13 @@ body,
   padding-block: 20px;
   padding-inline: 14px;
   gap: 16px;
+  /* As tall as the window, and kept in view while the main area scrolls: what sits at its
+     bottom, the version, is always to be seen at the bottom left. */
+  position: sticky;
+  inset-block-start: 0;
+  align-self: start;
+  block-size: 100dvb;
+  overflow-y: auto;
 }
 
 .xd-brand {
@@ -104,6 +111,17 @@ body,
 .xd-nav-btn:focus-visible {
   outline: 2px solid var(--xd-accent-2);
   outline-offset: 2px;
+}
+
+/* Pinned to the bottom of the sidebar: what the gateway runs as. */
+.xd-sidebar-foot {
+  margin-block-start: auto;
+  padding-inline: 8px;
+}
+
+.xd-version {
+  font-size: 12px;
+  word-break: break-all;
 }
 
 .xd-header {
@@ -538,6 +556,14 @@ body,
     border-inline-end: none;
     border-block-end: 1px solid var(--xd-border);
     padding-block: 12px;
+    position: static;
+    block-size: auto;
+    overflow-y: visible;
+  }
+
+  .xd-sidebar-foot {
+    margin-block-start: 0;
+    padding-inline: 8px;
   }
 
   .xd-nav {

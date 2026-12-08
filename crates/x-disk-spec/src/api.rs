@@ -27,6 +27,79 @@ pub struct MountInfo {
     #[serde(default)]
     pub proxy_id: Option<String>,
     pub capabilities: DriverCapabilities,
+    /// What the drive said of the credentials it is given; absent for a drive that is given
+    /// none (`vfs-semantics.md`, section 15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<CredentialStatus>,
+}
+
+/// What a mount's drive said of the credentials it is given (`vfs-semantics.md`, section 15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialState {
+    /// The drive took them when it was last asked.
+    Valid,
+    /// It took them, but they run out soon and could not be renewed.
+    Expiring,
+    /// It would not take them: the mount has to be authorized again.
+    Expired,
+    /// The drive was not asked yet.
+    Unknown,
+}
+
+/// The state of a mount's credentials, and what the drive said of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CredentialStatus {
+    pub state: CredentialState,
+    /// Why the state is not `valid`, in the drive's words, when it said anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When the access token runs out, in milliseconds since the Unix epoch, when the drive
+    /// said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+
+impl CredentialStatus {
+    /// Nothing was asked of the drive yet.
+    pub const UNKNOWN: Self = Self {
+        state: CredentialState::Unknown,
+        reason: None,
+        expires_at_ms: None,
+    };
+}
+
+/// What the credentials of a mount came to, told on the metrics stream whenever it changes
+/// (`vfs-semantics.md`, section 15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CredentialEvent {
+    pub mount_path: String,
+    /// Absent for a mount whose drive is given no credentials, and for one that is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<CredentialStatus>,
+}
+
+/// What became of a mount that takes a credential from the secret that was saved
+/// (`vfs-semantics.md`, section 15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SecretMountUpdate {
+    pub mount_path: String,
+    /// Whether the mount now runs on the new value.
+    pub rebuilt: bool,
+    /// Why the mount was left as it was, in the drive's words, or why the new value could not
+    /// be checked before the mount was rebuilt on it all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What saving a secret came to: the secret as it is kept, and what became of each mount that
+/// takes a credential from it (`vfs-semantics.md`, section 15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PutSecretResponse {
+    #[serde(flatten)]
+    pub secret: SecretSummary,
+    #[serde(default)]
+    pub mounts: Vec<SecretMountUpdate>,
 }
 
 /// Query parameters for `GET /api/v1/fs/list`.
@@ -84,7 +157,7 @@ pub struct BlockCacheStats {
 }
 
 /// Real-time telemetry snapshot emitted by `GET /api/v1/metrics/stream`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct MetricsSnapshot {
     pub timestamp_ms: u64,
     pub active_mounts: usize,
@@ -92,6 +165,100 @@ pub struct MetricsSnapshot {
     /// Only there while the block read-ahead cache is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_cache: Option<BlockCacheStats>,
+    /// What the gateway process and its host are using.
+    pub resources: ResourceUsage,
+}
+
+/// How, when and from what the gateway binary was built.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BuildInfo {
+    /// The version in the workspace `Cargo.toml`.
+    pub version: String,
+    /// What stands for the build: the tag when the commit has one, else the nearest tag with the
+    /// number of commits since it and the commit, else the version with the commit. It ends in
+    /// `-dirty` when the tree had changes that were not committed.
+    pub display: String,
+    /// The abbreviated commit the binary was built from; absent when built outside a checkout.
+    #[serde(default)]
+    pub commit: Option<String>,
+    /// The tag the commit has, or the nearest one before it.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// How many commits the build is past `tag`.
+    #[serde(default)]
+    pub commits_since_tag: Option<u64>,
+    /// Whether the tree had changes that were not committed when the binary was built.
+    pub dirty: bool,
+    /// When the binary was built, as an RFC 3339 timestamp in UTC.
+    pub built_at: String,
+    /// The compiler the binary was built with, as `rustc 1.87.0 (…)`.
+    pub rustc: String,
+    /// The platform the binary was built for, as `aarch64-apple-darwin`.
+    pub target: String,
+}
+
+/// The machine the gateway runs on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HostInfo {
+    /// The operating system as it names itself: `Darwin`, `Ubuntu`, `Windows`.
+    pub os_name: String,
+    /// The operating system with its version, as `macOS 13.4.1 Ventura` or
+    /// `Linux (Ubuntu 24.04)`.
+    pub os_version: String,
+    /// The version of the kernel, when the system reports one.
+    pub kernel_version: Option<String>,
+    /// The instruction set, as `arm64` or `x86_64`.
+    pub arch: String,
+    /// The name of the machine on the network, when it reports one.
+    pub hostname: Option<String>,
+    /// The processor, as the system names it.
+    pub cpu: String,
+    /// How many logical processors the machine has.
+    pub cpu_cores: usize,
+    /// The memory the machine has, in bytes.
+    pub memory_total_bytes: u64,
+}
+
+/// What the gateway process and its host are using, as of one reading. The processor figures
+/// are taken over the time since the reading before, and are in percent of one processor: a
+/// process that keeps all of them busy goes past 100.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ResourceUsage {
+    /// How long the gateway process has been running, in milliseconds.
+    pub uptime_ms: u64,
+    /// The memory the gateway process holds in RAM, in bytes.
+    pub memory_rss_bytes: u64,
+    /// The processor time the gateway process took, in percent.
+    pub cpu_percent: f64,
+    /// The memory the machine uses, in bytes.
+    pub host_memory_used_bytes: u64,
+    /// The memory the machine has, in bytes.
+    pub host_memory_total_bytes: u64,
+    /// The processor time the whole machine took, in percent.
+    pub host_cpu_percent: f64,
+}
+
+/// The gateway process and the machine it runs on, for `GET /api/v1/system/status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ServerStatus {
+    pub build: BuildInfo,
+    pub host: HostInfo,
+    /// The gateway process.
+    pub process: ProcessInfo,
+}
+
+/// The gateway process.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    /// When the process started, in milliseconds since the Unix epoch.
+    pub started_at_ms: u64,
+    /// The memory the process has mapped, in bytes.
+    pub memory_virtual_bytes: u64,
+    /// The processor time the process has taken in all, in milliseconds.
+    pub cpu_time_ms: u64,
+    /// What it and its host are using right now.
+    pub resources: ResourceUsage,
 }
 
 /// Request payload for `POST /api/v1/mounts` to dynamically mount a storage driver.

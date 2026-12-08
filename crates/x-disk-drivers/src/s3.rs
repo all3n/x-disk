@@ -62,6 +62,7 @@ pub fn build_s3_driver_with_proxy(
             supports_write: true,
             supports_range_read: true,
             case_insensitive: false,
+            supports_set_mtime: false,
         },
     )))
 }

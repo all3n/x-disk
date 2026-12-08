@@ -56,6 +56,7 @@ impl StorageDriver for MemoryDriver {
             supports_write: !self.readonly,
             supports_range_read: true,
             case_insensitive: false,
+            supports_set_mtime: false,
         }
     }
 

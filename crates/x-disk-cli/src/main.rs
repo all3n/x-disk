@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use axum::extract::State;
 use axum::http::{header, Extensions, HeaderMap, StatusCode as AxumStatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use tower_http::compression::predicate::{Predicate, SizeAbove};
 use tower_http::compression::CompressionLayer;
@@ -17,25 +18,31 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use x_disk_api::{
     api_router, export_openapi_yaml, resolve_config_secrets, resolve_proxy_profile, ApiState,
+    SystemMonitor,
 };
-use x_disk_cache::{BlockCache, CacheConfig, CachedDriverFactory, DEFAULT_READ_AHEAD};
+use x_disk_cache::{
+    BlockCache, CacheConfig, CachedDriverFactory, Staging, StagingConfig, DEFAULT_READ_AHEAD,
+};
 use x_disk_core::{
     derive_master_key, BlockCacheObserver, DriverFactory, GatewayAuth, SecretStore, SqlSecretStore,
-    VfsPath, VfsService,
+    StoredCredentials, VfsPath, VfsService,
 };
 use x_disk_drivers::{
     builtin_driver_schema_descriptors, create_local_driver, create_memory_driver,
     BuiltinDriverFactory,
 };
 use x_disk_proto_fuse::{self as fuse, FuseOptions, MountOptions};
+use x_disk_proto_smb::{Serving, SmbAccount, SmbGateway, SmbOptions};
 use x_disk_proto_webdav::{webdav_router, WebDavConfig};
 use x_disk_spec::{
     build_baidu_oauth_authorize_url, export_driver_schemas_json, parse_google_oauth_json, ApiError,
-    BaiduDriverConfig, DriverConfig, ExchangeBaiduOAuthCodeResponse, GDriveDriverConfig,
+    BaiduDriverConfig, BuildInfo, DriverConfig, ExchangeBaiduOAuthCodeResponse, GDriveDriverConfig,
     HealthResponse, LocalDriverConfig, MemoryDriverConfig, MountInfo, ParsedGoogleOAuth,
-    ProxyListResponse, ProxyProtocol, ProxySummary, QuarkDriverConfig, S3DriverConfig,
-    SecretListResponse, SecretString, SecretSummary,
+    ProxyListResponse, ProxyProtocol, ProxySummary, PutSecretResponse, QuarkDriverConfig,
+    S3DriverConfig, SecretListResponse, SecretString,
 };
+
+mod proto_mount;
 
 #[derive(Parser)]
 #[command(
@@ -85,7 +92,8 @@ enum Commands {
         #[command(subcommand)]
         action: DriverAction,
     },
-    /// Mount the drives at a local directory (FUSE: macFUSE, FUSE 3 or WinFsp).
+    /// Mount the drives at a local directory: through FUSE (macFUSE, FUSE 3 or WinFsp), or,
+    /// where there is no driver, through a protocol the system can mount by itself.
     Mount(MountArgs),
 }
 
@@ -110,6 +118,54 @@ struct ServeArgs {
     /// Optional directory containing built React web UI assets (defaults to ./web/dist if present).
     #[arg(long, env = "X_DISK_WEB_DIR", value_name = "DIR")]
     web_dir: Option<PathBuf>,
+
+    /// Serve the drives over SMB too, for the file sharing the systems ship with (the Finder,
+    /// Explorer, `mount_smbfs`, `mount.cifs`): HOST:PORT, or PORT alone for 127.0.0.1. Off
+    /// unless given; given without a value, it is 127.0.0.1:1445. Port 445 needs the
+    /// administrator.
+    #[arg(
+        long,
+        env = "X_DISK_SMB_BIND",
+        value_name = "ADDR",
+        num_args = 0..=1,
+        default_missing_value = "127.0.0.1:1445"
+    )]
+    smb_bind: Option<String>,
+
+    /// Let the SMB clients read, and nothing else.
+    #[arg(long, env = "X_DISK_SMB_READ_ONLY", default_value_t = false)]
+    smb_read_only: bool,
+
+    /// The name the SMB clients see the drives under, as in smb://HOST/NAME/.
+    #[arg(
+        long,
+        env = "X_DISK_SMB_SHARE",
+        default_value = "x-disk",
+        value_name = "NAME"
+    )]
+    smb_share: String,
+
+    /// The name of the account the SMB clients log on with. Its password is
+    /// X_DISK_SMB_PASSWORD, or the API token when that is not set.
+    #[arg(
+        long,
+        env = "X_DISK_SMB_USER",
+        default_value = "x-disk",
+        value_name = "NAME"
+    )]
+    smb_user: String,
+
+    /// Let the SMB clients cache what they read and keep files open past their close, which
+    /// makes reading a good deal faster. A client then keeps showing what it cached after the
+    /// file changed through another gateway or on the drive itself.
+    #[arg(long, env = "X_DISK_SMB_LEASES", default_value_t = false)]
+    smb_leases: bool,
+
+    /// Announce the SMB share on the local network, for the Finder and the file managers to
+    /// find it. It needs an address that is not a loopback one.
+    #[cfg(feature = "smb-discovery")]
+    #[arg(long, default_value_t = false)]
+    smb_discovery: bool,
 }
 
 /// Where the drives of a process come from. `serve` and `mount` bring them up the same way.
@@ -160,10 +216,32 @@ struct SourceArgs {
     cache_ttl: String,
 }
 
+/// How a mount reaches the drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Via {
+    /// FUSE when the machine can, else a protocol, saying why it changed over.
+    Auto,
+    /// Through the kernel driver (macFUSE, WinFsp, FUSE 3) only.
+    Fuse,
+    /// The WebDAV gateway in this process, mounted by the system's own client. Needs no driver.
+    Webdav,
+    /// The SMB gateway in this process, mounted by the system's own client. Needs no driver.
+    Smb,
+    /// The NFSv3 gateway in this process, mounted by the system's own client. Needs no driver.
+    Nfs,
+}
+
 #[derive(Args)]
 struct MountArgs {
     /// Existing directory to mount the drives on (e.g. /mnt/x-disk).
     target: PathBuf,
+
+    /// How the drives reach the directory. `fuse` needs the kernel driver; `webdav`, `smb`
+    /// and `nfs` run the gateway in this process and let the system's own client mount it,
+    /// which needs no driver; `auto` uses FUSE when the machine can and a protocol otherwise,
+    /// saying why.
+    #[arg(long, value_enum, default_value_t = Via::Auto)]
+    via: Via,
 
     #[command(flatten)]
     source: SourceArgs,
@@ -377,7 +455,11 @@ enum DriverAction {
 #[tokio::main]
 async fn main() -> ExitCode {
     init_tracing();
-    let cli = Cli::parse();
+    // `--version` says in full what the binary is, the way the console shows it. Clap only
+    // takes a version that lives as long as the process, and so this one does.
+    let shown: &'static str = Box::leak(build_info().display.into_boxed_str());
+    let cli = Cli::from_arg_matches(&Cli::command().version(shown).get_matches())
+        .unwrap_or_else(|err| err.exit());
 
     let res = match cli.command {
         Commands::Serve(args) => run_serve(args).await,
@@ -411,6 +493,132 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+}
+
+/// What the binary is, as its build wrote down (`build.rs`).
+fn build_info() -> BuildInfo {
+    let version = env!("CARGO_PKG_VERSION");
+    let described = described(
+        version,
+        option_env!("X_DISK_BUILD_DESCRIBE").unwrap_or_default(),
+    );
+    BuildInfo {
+        version: version.to_owned(),
+        display: described.display,
+        commit: described.commit,
+        tag: described.tag,
+        commits_since_tag: described.commits_since_tag,
+        dirty: described.dirty,
+        built_at: built_at(option_env!("X_DISK_BUILD_EPOCH").and_then(|epoch| epoch.parse().ok())),
+        rustc: option_env!("X_DISK_BUILD_RUSTC")
+            .unwrap_or_default()
+            .to_owned(),
+        target: option_env!("X_DISK_BUILD_TARGET")
+            .unwrap_or_default()
+            .to_owned(),
+    }
+}
+
+/// What stands for the build.
+#[derive(Debug, PartialEq, Eq)]
+struct Description {
+    display: String,
+    commit: Option<String>,
+    tag: Option<String>,
+    commits_since_tag: Option<u64>,
+    dirty: bool,
+}
+
+/// Makes what stands for the build from what `git describe --tags --long --always --dirty`
+/// said: the tag when the commit is one; else the tag with the number of commits since it and
+/// the commit; else, with no tag to go by, the version and the commit. A tree with changes
+/// that are not committed ends it in `-dirty`.
+fn described(version: &str, described: &str) -> Description {
+    let dirty = described.ends_with("-dirty");
+    let told = described.strip_suffix("-dirty").unwrap_or(described);
+    // `v0.1.0-5-gabc1234` is the commit `abc1234`, `5` commits past the tag `v0.1.0`.
+    let past_tag = told.rsplit_once('-').and_then(|(rest, last)| {
+        let commit = last.strip_prefix('g').filter(|hash| is_commit(hash))?;
+        let (tag, count) = rest.rsplit_once('-')?;
+        Some((
+            tag.to_owned(),
+            count.parse::<u64>().ok()?,
+            commit.to_owned(),
+        ))
+    });
+    let mut description = match past_tag {
+        Some((tag, count, commit)) => Description {
+            display: if count == 0 {
+                tag.clone()
+            } else {
+                format!("{tag}-{count}-g{commit}")
+            },
+            commit: Some(commit),
+            tag: Some(tag),
+            commits_since_tag: Some(count),
+            dirty,
+        },
+        // No tag to go by: the commit alone, behind the version.
+        None => {
+            let commit = told
+                .rsplit('-')
+                .next()
+                .filter(|hash| is_commit(hash))
+                .map(str::to_owned);
+            Description {
+                display: commit.as_deref().map_or_else(
+                    || version.to_owned(),
+                    |commit| format!("{version}+{commit}"),
+                ),
+                commit,
+                tag: None,
+                commits_since_tag: None,
+                dirty,
+            }
+        }
+    };
+    if dirty {
+        description.display.push_str("-dirty");
+    }
+    description
+}
+
+/// Whether `text` could be an abbreviated commit.
+fn is_commit(text: &str) -> bool {
+    text.len() >= 7
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+/// When the build was, `seconds` since the epoch, as an RFC 3339 timestamp in UTC.
+fn built_at(seconds: Option<u64>) -> String {
+    let (days, of_day) = (seconds.unwrap_or(0) / 86_400, seconds.unwrap_or(0) % 86_400);
+    let (year, month, day) = civil_from_days(i64::try_from(days).unwrap_or(i64::MAX));
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        of_day / 3600,
+        (of_day % 3600) / 60,
+        of_day % 60
+    )
+}
+
+/// The date of a day count since 1970-01-01, after Howard Hinnant's `civil_from_days`.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_pattern = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_pattern + 2) / 5 + 1) as u32;
+    let month = if month_pattern < 10 {
+        month_pattern + 3
+    } else {
+        month_pattern - 9
+    } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 /// A process and its drives, ready to be served over HTTP or mounted.
@@ -488,6 +696,8 @@ async fn assemble(source: &SourceArgs) -> Result<Assembled, String> {
             let driver = driver_factory
                 .build_with_proxy(&pm.driver_id, &resolved_cfg, resolved_proxy.as_ref())
                 .map_err(|e| e.to_string())?;
+            // What its drive rotates is kept in the store the mount came from.
+            StoredCredentials::attach(driver.as_ref(), &pm.mount_path, Some(&store_arc));
             vfs.mount_with_proxy(mount_path.clone(), driver, pm.proxy_id.clone())
                 .map_err(|e| e.to_string())?;
             info!(
@@ -536,10 +746,15 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
 
     let api_token = args
         .api_token
+        .clone()
         .filter(|t| !t.trim().is_empty())
         .map(SecretString::new);
     // One credential guards the control plane and the WebDAV gateway alike.
     let gateway_auth = GatewayAuth::new(api_token.clone());
+    // SMB is off unless an address is given for it; a gateway asked for serves from here on.
+    let mut smb = smb_gateway(&args, &vfs, api_token.as_ref())
+        .await?
+        .map(|(gateway, staging)| (gateway.serve(), staging));
 
     let api_state = ApiState {
         vfs: Arc::clone(&vfs),
@@ -547,11 +762,13 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         driver_factory: Some(Arc::clone(&driver_factory)),
         secret_store,
         api_token,
+        system: SystemMonitor::start(build_info()),
     };
     let webdav_cfg = WebDavConfig {
         mount_prefix: "/dav".to_string(),
         allow_direct_link: args.enable_direct_link,
         auth: gateway_auth.clone(),
+        ..WebDavConfig::default()
     };
 
     let resolved_web_dir = resolve_web_dir(args.web_dir.as_deref())?;
@@ -588,12 +805,185 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
             .unwrap_or_else(|| "disabled (run ./manager web-build)".to_string()),
         webdav = format!("http://{}/dav", args.bind),
         openapi = format!("http://{}/api/v1/openapi.json", args.bind),
+        smb = smb
+            .as_ref()
+            .map(|(gateway, _)| {
+                format!(
+                    "smb://{}@{}/{}",
+                    args.smb_user.trim(),
+                    gateway.address(),
+                    args.smb_share
+                )
+            })
+            .unwrap_or_else(|| "disabled (--smb-bind)".to_owned()),
         "x-disk gateway listening"
     );
 
-    axum::serve(listener, app)
+    let http = axum::serve(listener, app);
+    let serving = async {
+        match smb.as_mut() {
+            // Whichever stops first, for a listener that fails, ends the process.
+            Some((serving, _)) => tokio::select! {
+                result = http => result.map_err(|e| format!("server exited with error: {e}")),
+                result = serving.wait() => result,
+            },
+            None => http
+                .await
+                .map_err(|e| format!("server exited with error: {e}")),
+        }
+    };
+    // On a stop signal the HTTP server goes at once, as it always did; the SMB clients are
+    // given a moment to finish what they are doing.
+    match until_signalled(serving).await? {
+        Some(result) => result,
+        None => stopped_on_signal(smb).await,
+    }
+}
+
+/// Returns a per-user private staging directory (`0700` on Unix) under the system temp dir.
+pub(crate) fn staging_dir() -> Result<std::path::PathBuf, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let uid = unsafe { libc::geteuid() };
+        let dir = std::env::temp_dir().join(format!("x-disk-staging-{uid}"));
+        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "staging path {} exists and is not a private directory",
+                    dir.display()
+                ));
+            }
+            if meta.uid() != uid {
+                return Err(format!(
+                    "staging directory {} is owned by uid {}, expected {uid}",
+                    dir.display(),
+                    meta.uid()
+                ));
+            }
+        } else {
+            std::fs::create_dir_all(&dir).map_err(|err| {
+                format!("cannot create staging directory {}: {err}", dir.display())
+            })?;
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
+            format!(
+                "cannot restrict permissions on staging directory {}: {err}",
+                dir.display()
+            )
+        })?;
+        Ok(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = std::env::temp_dir().join("x-disk-staging");
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("cannot create staging directory {}: {err}", dir.display()))?;
+        Ok(dir)
+    }
+}
+
+/// How long a stop signal waits for the SMB clients, and then for what they staged.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// What a stop signal leaves to do before the process goes: the requests the SMB clients have
+/// in flight are answered and their connections close, then what they staged is uploaded.
+async fn stopped_on_signal(smb: Option<(Serving, Arc<Staging>)>) -> Result<(), String> {
+    if let Some((serving, staging)) = smb {
+        serving.stop();
+        if tokio::time::timeout(STOP_GRACE, serving.finished())
+            .await
+            .is_err()
+        {
+            warn!(
+                "the SMB gateway did not stop in time; its clients find it again once the server is back"
+            );
+        }
+        if tokio::time::timeout(STOP_GRACE, staging.settle(&VfsPath::root()))
+            .await
+            .is_err()
+        {
+            warn!("what the SMB clients staged could not all be uploaded before the stop");
+        }
+    }
+    Ok(())
+}
+
+/// The SMB gateway and the staging table its clients write through, when `serve` was asked for
+/// one. The account's password is X_DISK_SMB_PASSWORD, or the API token when that is not set.
+///
+/// # Errors
+///
+/// Returns what is wrong when the address, the account or the staging table is no good, or when
+/// nothing can listen for the clients.
+async fn smb_gateway(
+    args: &ServeArgs,
+    vfs: &Arc<VfsService>,
+    api_token: Option<&SecretString>,
+) -> Result<Option<(SmbGateway, Arc<Staging>)>, String> {
+    let Some(spec) = args
+        .smb_bind
+        .as_deref()
+        .map(str::trim)
+        .filter(|spec| !spec.is_empty())
+    else {
+        return Ok(None);
+    };
+    let password = std::env::var("X_DISK_SMB_PASSWORD")
+        .ok()
+        .filter(|password| !password.is_empty())
+        .or_else(|| api_token.map(|token| token.expose_secret().to_owned()))
+        .ok_or_else(|| {
+            "SMB is switched on but has no password: set X_DISK_SMB_PASSWORD, or let the password \
+             be the API token with X_DISK_API_TOKEN"
+                .to_owned()
+        })?;
+    let staging_path = staging_dir()?;
+    let staging = Staging::open(Arc::clone(vfs), staging_path, StagingConfig::default())
         .await
-        .map_err(|e| format!("server exited with error: {e}"))
+        .map_err(|err| format!("cannot open the staging of the SMB clients: {err}"))?;
+    let account = SmbAccount::new(args.smb_user.trim(), password);
+    let gateway = SmbGateway::bind(
+        Arc::clone(vfs),
+        Arc::clone(&staging),
+        smb_address(spec)?,
+        &account,
+        &smb_share_options(args),
+    )
+    .await?;
+    Ok(Some((gateway, staging)))
+}
+
+/// How the share appears to the SMB clients, as `serve` was asked for it.
+fn smb_share_options(args: &ServeArgs) -> SmbOptions {
+    let options = SmbOptions {
+        share: args.smb_share.clone(),
+        read_only: args.smb_read_only,
+        announce: false,
+        leases: args.smb_leases,
+    };
+    #[cfg(feature = "smb-discovery")]
+    let options = if args.smb_discovery {
+        SmbOptions {
+            announce: true,
+            ..options
+        }
+    } else {
+        options
+    };
+    options
+}
+
+/// Where the SMB gateway listens, as the command line or the environment says: `HOST:PORT`, or
+/// a port alone, which is 127.0.0.1's.
+fn smb_address(spec: &str) -> Result<SocketAddr, String> {
+    let spec = spec.trim();
+    if let Ok(port) = spec.parse::<u16>() {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    spec.parse()
+        .map_err(|_| format!("--smb-bind takes HOST:PORT or PORT, not {spec:?}"))
 }
 
 /// The smallest block worth having: below it, a stream costs one index entry per handful of bytes.
@@ -684,7 +1074,7 @@ fn format_size(bytes: u64) -> String {
         ("KiB", 1 << 10),
     ];
     for (unit, scale) in BINARY {
-        if bytes >= scale && bytes % scale == 0 {
+        if bytes >= scale && bytes.is_multiple_of(scale) {
             return format!("{}{unit}", bytes / scale);
         }
     }
@@ -843,6 +1233,11 @@ async fn serve_web_static(State(root): State<Arc<PathBuf>>, uri: Uri) -> Respons
         .status(AxumStatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, cache_control)
+        // The console holds the API token: nothing may put it in a frame, and its files are
+        // what their type says they are.
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'")
+        .header(header::REFERRER_POLICY, "no-referrer")
         .body(Body::from(bytes))
         .unwrap_or_else(|_| AxumStatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -863,6 +1258,22 @@ fn build_request(
     }
 }
 
+/// The HTTP library's account of a failed request and of each error behind it, without the
+/// address of the request, which names the server the way the user wrote it.
+fn request_failure(err: reqwest::Error) -> String {
+    let err = err.without_url();
+    let mut text = String::new();
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(current) = cause {
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        text.push_str(&current.to_string());
+        cause = current.source();
+    }
+    text
+}
+
 async fn send_json<T: serde::de::DeserializeOwned>(
     req: RequestBuilder,
     expected: &[StatusCode],
@@ -870,12 +1281,12 @@ async fn send_json<T: serde::de::DeserializeOwned>(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("failed to connect to x-disk server: {e}"))?;
+        .map_err(|e| format!("failed to connect to x-disk server: {}", request_failure(e)))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("failed to read server response: {e}"))?;
+        .map_err(|e| format!("failed to read server response: {}", request_failure(e)))?;
     if !expected.contains(&status) {
         return Err(format_server_error(status, &body));
     }
@@ -886,12 +1297,12 @@ async fn send_empty(req: RequestBuilder, expected: &[StatusCode]) -> Result<(), 
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("failed to connect to x-disk server: {e}"))?;
+        .map_err(|e| format!("failed to connect to x-disk server: {}", request_failure(e)))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("failed to read server response: {e}"))?;
+        .map_err(|e| format!("failed to read server response: {}", request_failure(e)))?;
     if !expected.contains(&status) {
         return Err(format_server_error(status, &body));
     }
@@ -959,11 +1370,28 @@ async fn run_client_secret(client: &ClientOpts, action: SecretAction) -> Result<
                 "value": value,
                 "description": description,
             }));
-            let summary: SecretSummary = send_json(req, &[StatusCode::OK]).await?;
+            let saved: PutSecretResponse = send_json(req, &[StatusCode::OK]).await?;
             println!(
                 "Saved secret '{}' (updated_at_ms={})",
-                summary.key, summary.updated_at_ms
+                saved.secret.key, saved.secret.updated_at_ms
             );
+            // What became of each mount that takes a credential from the secret.
+            for mount in saved.mounts {
+                match (mount.rebuilt, mount.reason) {
+                    (true, None) => {
+                        println!("  mount {} runs on the new value now", mount.mount_path)
+                    }
+                    (true, Some(why)) => println!(
+                        "  mount {} runs on the new value now, unchecked: {why}",
+                        mount.mount_path
+                    ),
+                    (false, why) => println!(
+                        "  mount {} runs on as it was: {}",
+                        mount.mount_path,
+                        why.unwrap_or_default()
+                    ),
+                }
+            }
         }
         SecretAction::Delete { key } => {
             let req = build_request(
@@ -1393,8 +1821,41 @@ fn run_driver_guide(kind: &str) -> Result<(), String> {
 /// Puts the drives `serve` offers behind a directory of this machine, until it is unmounted.
 async fn run_mount(args: MountArgs) -> Result<(), String> {
     fuse::check_mount_point(&args.target)?;
-    // A missing kernel driver is said here, in a few seconds, instead of a hang and a bare errno.
-    let environment = fuse::check_environment(args.allow_other).await;
+    // `auto` looks at the host first: it mounts through FUSE where the host can, and through a
+    // protocol where it cannot, saying what is missing.
+    let (via, looked) = match args.via {
+        Via::Auto => {
+            let environment = fuse::check_environment(args.allow_other).await;
+            let via = if environment.ready {
+                Via::Fuse
+            } else if let Some(via) = proto_mount::fallback() {
+                info!(
+                    missing = %environment.describe(),
+                    via = %via,
+                    "this machine cannot mount through FUSE; mounting through a protocol instead"
+                );
+                via
+            } else {
+                // Nowhere else to go: the FUSE route says what is missing.
+                Via::Fuse
+            };
+            (via, Some(environment))
+        }
+        via => (via, None),
+    };
+    if via == Via::Fuse {
+        return run_mount_fuse(args, looked).await;
+    }
+    proto_mount::mount(&args, via).await
+}
+
+/// Mounts the drives at `args.target` through FUSE. The host was looked at already when
+/// `looked` holds what was found.
+async fn run_mount_fuse(args: MountArgs, looked: Option<fuse::Environment>) -> Result<(), String> {
+    let environment = match looked {
+        Some(environment) => environment,
+        None => fuse::check_environment(args.allow_other).await,
+    };
     if !environment.ready {
         return Err(environment.describe());
     }
@@ -1422,16 +1883,11 @@ async fn run_mount(args: MountArgs) -> Result<(), String> {
         allow_other: args.allow_other,
     };
     let mounting = fuse::mount(Arc::clone(&assembled.vfs), &args.target, &options, &mounts);
-    #[cfg(unix)]
-    {
-        // On a stop signal the session is already dropped here, and rfuse3 unmounts behind it.
-        match until_signalled(mounting).await? {
-            Some(result) => result,
-            None => unmounted_by_signal().await,
-        }
+    // On a stop signal the session is already dropped here, and the platform driver unmounts.
+    match until_signalled(mounting).await? {
+        Some(result) => result,
+        None => unmounted_by_signal().await,
     }
-    #[cfg(not(unix))]
-    mounting.await
 }
 
 /// Runs `work` until it finishes, or until Ctrl-C or a termination signal asks the process to
@@ -1457,9 +1913,20 @@ async fn until_signalled<T>(
     }
 }
 
-/// rfuse3 unmounts in the background once a session is dropped; it gets a moment for that
-/// before the process goes away.
-#[cfg(unix)]
+#[cfg(not(unix))]
+async fn until_signalled<T>(
+    work: impl std::future::Future<Output = T>,
+) -> Result<Option<T>, String> {
+    tokio::select! {
+        output = work => Ok(Some(output)),
+        res = tokio::signal::ctrl_c() => {
+            res.map_err(|e| format!("cannot listen for Ctrl-C: {e}"))?;
+            Ok(None)
+        }
+    }
+}
+
+/// Gives the FUSE session a short moment to flush its background unmount after drop.
 async fn unmounted_by_signal() -> Result<(), String> {
     info!("stopping the mount; the platform is given a moment to unmount");
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -1476,6 +1943,72 @@ mod tests {
     use x_disk_proto_fuse::{FileType, FsError, OpenFlags, UniFuseFilesystem, VfsFuse};
 
     const LARGE: &[u8] = &[b' '; 4096];
+
+    #[test]
+    fn what_stands_for_the_build_follows_the_tag_the_commit_and_the_tree() {
+        // On a tag, the tag is the version.
+        let on_tag = described("0.1.0", "v0.2.0-0-gabc1234");
+        assert_eq!(on_tag.display, "v0.2.0");
+        assert_eq!(on_tag.tag.as_deref(), Some("v0.2.0"));
+        assert_eq!(on_tag.commits_since_tag, Some(0));
+        assert_eq!(on_tag.commit.as_deref(), Some("abc1234"));
+        assert!(!on_tag.dirty);
+
+        // Past a tag: the tag, how far past, and the commit.
+        let past = described("0.1.0", "v0.2.0-5-gabc1234");
+        assert_eq!(past.display, "v0.2.0-5-gabc1234");
+        assert_eq!(past.commits_since_tag, Some(5));
+        // A tag may have dashes of its own.
+        let named = described("0.1.0", "release-2026-12-g1a2b3c4");
+        assert_eq!(named.display, "release-2026-12-g1a2b3c4");
+        assert_eq!(named.tag.as_deref(), Some("release-2026"));
+
+        // A tree with changes that are not committed says so.
+        let edited = described("0.1.0", "v0.2.0-0-gabc1234-dirty");
+        assert_eq!(edited.display, "v0.2.0-dirty");
+        assert!(edited.dirty);
+        assert_eq!(edited.commits_since_tag, Some(0));
+    }
+
+    #[test]
+    fn with_no_tag_to_go_by_the_version_carries_the_commit() {
+        let untagged = described("0.1.0", "3f6b0f0");
+        assert_eq!(untagged.display, "0.1.0+3f6b0f0");
+        assert_eq!(untagged.commit.as_deref(), Some("3f6b0f0"));
+        assert_eq!(
+            (untagged.tag.clone(), untagged.commits_since_tag),
+            (None, None)
+        );
+        assert!(!untagged.dirty);
+
+        let edited = described("0.1.0", "3f6b0f0-dirty");
+        assert_eq!(edited.display, "0.1.0+3f6b0f0-dirty");
+        assert!(edited.dirty);
+
+        // Built outside a checkout: the version alone.
+        let outside = described("0.1.0", "");
+        assert_eq!(outside.display, "0.1.0");
+        assert_eq!(outside.commit, None);
+        assert!(!outside.dirty);
+    }
+
+    #[test]
+    fn when_the_build_was_is_written_as_utc() {
+        assert_eq!(built_at(None), "1970-01-01T00:00:00Z");
+        assert_eq!(built_at(Some(946_684_800)), "2000-01-01T00:00:00Z");
+        // 2000 had 366 days.
+        assert_eq!(
+            built_at(Some(946_684_800 + 366 * 86_400 + 13 * 3600 + 61)),
+            "2001-01-01T13:01:01Z"
+        );
+    }
+
+    #[test]
+    fn the_binary_knows_what_it_is() {
+        let build = build_info();
+        assert_eq!(build.version, env!("CARGO_PKG_VERSION"));
+        assert!(!build.display.is_empty() && !build.built_at.is_empty());
+    }
 
     fn response(status: AxumStatusCode, headers: &[(&'static str, &str)], body: Bytes) -> Response {
         let mut response = Response::builder()
@@ -1496,6 +2029,64 @@ mod tests {
             .into_iter()
             .collect();
         console_predicate().should_compress(&response(status, &headers, Bytes::from_static(LARGE)))
+    }
+
+    #[tokio::test]
+    async fn console_answers_cannot_be_framed_or_mistyped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><title>x-disk</title>",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("assets")).unwrap();
+        std::fs::write(dir.path().join("assets/app.js"), "console.log(1)").unwrap();
+        // The handler only serves what it finds under the root it was given.
+        let root = Arc::new(std::fs::canonicalize(dir.path()).unwrap());
+
+        for (asked, mime) in [("/", "text/html"), ("/assets/app.js", "text/javascript")] {
+            let response = serve_web_static(State(Arc::clone(&root)), asked.parse().unwrap()).await;
+            assert_eq!(response.status(), AxumStatusCode::OK, "{asked}");
+            let headers = response.headers();
+            assert_eq!(headers[header::CONTENT_TYPE], mime, "{asked}");
+            assert_eq!(
+                headers[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff",
+                "{asked}"
+            );
+            assert_eq!(
+                headers[header::CONTENT_SECURITY_POLICY],
+                "frame-ancestors 'none'",
+                "{asked}"
+            );
+            assert_eq!(headers[header::REFERRER_POLICY], "no-referrer", "{asked}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_server_request_is_reported_without_its_address() {
+        // A port nothing listens on.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = ClientOpts {
+            server: format!("http://user:SENTINEL@{addr}"),
+            token: Some("SENTINEL".to_string()),
+        };
+        let request = build_request(
+            &Client::new(),
+            &client,
+            Method::GET,
+            "/api/v1/health?key=SENTINEL",
+        );
+        let error = send_empty(request, &[StatusCode::OK]).await.unwrap_err();
+        assert!(
+            error.starts_with("failed to connect to x-disk server: "),
+            "{error}"
+        );
+        assert!(!error.contains("SENTINEL"), "{error}");
+        assert!(!error.contains(&addr.to_string()), "{error}");
     }
 
     #[test]
@@ -1755,6 +2346,11 @@ mod tests {
 
         let args = mount_with(&["--read-only", "--allow-other", "--cache-size", "2GiB"]);
         assert!(args.read_only && args.allow_other);
+        // How the drives reach the directory is said in one word, and FUSE is asked for by default.
+        assert_eq!(mount_with(&[]).via, Via::Auto);
+        assert_eq!(mount_with(&["--via", "webdav"]).via, Via::Webdav);
+        assert_eq!(mount_with(&["--via", "smb"]).via, Via::Smb);
+        assert_eq!(mount_with(&["--via", "fuse"]).via, Via::Fuse);
         let config = cache_config(&args.source, Path::new("/tmp/x-disk-cache")).unwrap();
         assert_eq!(config.capacity_bytes, 2 * 1024 * 1024 * 1024);
     }
@@ -1766,6 +2362,7 @@ mod tests {
         let missing = MountArgs {
             target: dir.path().join("missing"),
             source: source_with(&words),
+            via: Via::Auto,
             read_only: false,
             allow_other: false,
         };
@@ -1783,6 +2380,7 @@ mod tests {
         let misplaced = MountArgs {
             target: file.clone(),
             source: source_with(&words),
+            via: Via::Auto,
             read_only: false,
             allow_other: false,
         };
@@ -1795,6 +2393,7 @@ mod tests {
         let err = run_mount(MountArgs {
             target: dir.path().to_path_buf(),
             source: source_with(&words),
+            via: Via::Auto,
             read_only: false,
             allow_other: false,
         })
@@ -1980,5 +2579,78 @@ mod tests {
             dropped.load(std::sync::atomic::Ordering::SeqCst),
             "the session was dropped before the wait returned, which is what unmounts"
         );
+    }
+
+    #[test]
+    fn an_smb_address_is_a_host_and_a_port_or_a_port_alone() {
+        let local: SocketAddr = "127.0.0.1:1445".parse().expect("an address");
+        assert_eq!(smb_address("1445"), Ok(local));
+        assert_eq!(smb_address(" 1445 "), Ok(local));
+        let every: SocketAddr = "0.0.0.0:445".parse().expect("an address");
+        assert_eq!(smb_address("0.0.0.0:445"), Ok(every));
+        let six: SocketAddr = "[::1]:1445".parse().expect("an address");
+        assert_eq!(smb_address("[::1]:1445"), Ok(six));
+        for not_an_address in ["localhost:1445", "70000", "", "445:"] {
+            assert!(
+                smb_address(not_an_address).is_err(),
+                "{not_an_address:?} is no address"
+            );
+        }
+    }
+
+    /// The arguments of `serve` as the command line gives them after `serve`.
+    fn served(words: &[&str]) -> ServeArgs {
+        let line: Vec<&str> = ["x-disk", "serve"]
+            .iter()
+            .copied()
+            .chain(words.iter().copied())
+            .collect();
+        match Cli::parse_from(line) {
+            Cli {
+                command: Commands::Serve(args),
+            } => args,
+            _ => unreachable!("serve was asked for"),
+        }
+    }
+
+    #[tokio::test]
+    async fn smb_stays_off_until_an_address_is_given_for_it() {
+        let vfs = Arc::new(VfsService::new());
+        let off = served(&["--no-db"]);
+        assert!(smb_gateway(&off, &vfs, None)
+            .await
+            .expect("nothing to set up")
+            .is_none());
+        // Given without a value, the gateway takes its default address.
+        let asked = served(&["--no-db", "--smb-bind"]);
+        assert_eq!(asked.smb_bind.as_deref(), Some("127.0.0.1:1445"));
+        let asked = served(&[
+            "--no-db",
+            "--smb-bind",
+            "0.0.0.0:445",
+            "--smb-read-only",
+            "--smb-share",
+            "drives",
+        ]);
+        assert_eq!(
+            (
+                asked.smb_bind.as_deref(),
+                asked.smb_read_only,
+                asked.smb_share.as_str()
+            ),
+            (Some("0.0.0.0:445"), true, "drives")
+        );
+        assert_eq!(
+            smb_share_options(&asked),
+            SmbOptions {
+                share: "drives".to_owned(),
+                read_only: true,
+                announce: false,
+                leases: false
+            }
+        );
+        // The clients get leases only when asked for them: they trade what a client sees for speed.
+        let asked = served(&["--no-db", "--smb-bind", "--smb-leases"]);
+        assert!(smb_share_options(&asked).leases);
     }
 }

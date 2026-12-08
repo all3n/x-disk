@@ -26,21 +26,25 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      # v5 of the GitHub actions runs on Node.js 24; the runner deprecates the Node.js 20
+      # runtime the v4s were built for.
+      - uses: actions/checkout@v5
 
       # Pinned to the workspace `rust-version`: the gate proves the MSRV builds and lints clean.
-      - uses: dtolnay/rust-toolchain@1.87.0
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: rustfmt, clippy
 
+      # The moving major tag: it carries the Node.js 24 runtime as of v2.9.
       - uses: Swatinem/rust-cache@v2
 
+      # No v5 yet: the moving tag carries the Node.js 24 runtime as soon as one is cut.
       - uses: pnpm/action-setup@v4
         with:
           version: 10.10.0
           run_install: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: pnpm
@@ -50,9 +54,16 @@ jobs:
       - name: Install web dependencies
         run: ./manager web-install
 
+      # The SMB gateway's protocol-level test talks to it with the Samba client.
+      - name: Install smbclient
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends smbclient
+
       # fmt, clippy -D warnings, workspace tests (incl. vfs-conformance), dependency isolation, web build
       - name: Run the quality gate
         run: ./manager check
+
+      - name: Check optional CLI features compile
+        run: cargo check -p x-disk-cli --all-features
 
       # The OpenAPI document and the driver JSON schemas are generated from the code; a
       # difference here means specs/ was not re-exported (Spec-First).
@@ -60,3 +71,24 @@ jobs:
         run: |
           cargo run -p x-disk-cli -- spec export --out-dir specs
           git diff --exit-code -- specs
+
+  cross-platform-check:
+    name: Cross-platform check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            check_cmd: cargo check --workspace --all-targets
+          # Upstream `unifuse 0.3.0` is incompatible with `winfsp 0.12.6+winfsp-2.1` on Windows;
+          # still verify the 8 non-FUSE crates compile on Windows until `unifuse` updates.
+          - os: windows-latest
+            check_cmd: cargo check --workspace --all-targets --exclude x-disk-proto-fuse --exclude x-disk-cli
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace targets compile
+        run: ${{ matrix.check_cmd }}

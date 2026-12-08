@@ -9,6 +9,7 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
+use bytes::Bytes;
 use futures::{stream, StreamExt};
 
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -16,6 +17,10 @@ use tracing::{debug, instrument, warn};
 use x_disk_core::auth::www_authenticate;
 use x_disk_core::{ByteStream, GatewayAuth, VfsPath, VfsService, GATEWAY_CHUNK};
 use x_disk_spec::{EntryKind, EntryMeta, ReadRange, ReadRoute, VfsError, VfsResult};
+
+use crate::lock::{asked, asked_timeout, Asked, Lock, LockTable, Precondition, Reach};
+
+mod lock;
 
 const SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -33,6 +38,9 @@ pub struct WebDavConfig {
     /// Credentials callers must present for everything but `OPTIONS`. The default value is the
     /// open gateway, which answers everyone (`vfs-semantics.md`, section 9).
     pub auth: GatewayAuth,
+    /// Rejects mutating methods (`PUT`, `MKCOL`, `DELETE`, `COPY`, `MOVE`, `PROPPATCH`, `LOCK`,
+    /// `UNLOCK`) with `403 Forbidden`.
+    pub read_only: bool,
 }
 
 impl Default for WebDavConfig {
@@ -41,6 +49,7 @@ impl Default for WebDavConfig {
             mount_prefix: "/dav".to_string(),
             allow_direct_link: true,
             auth: GatewayAuth::default(),
+            read_only: false,
         }
     }
 }
@@ -49,12 +58,18 @@ impl Default for WebDavConfig {
 struct WebDavState {
     vfs: Arc<VfsService>,
     config: WebDavConfig,
+    /// The locks of the process, shared by every request to this router.
+    locks: Arc<LockTable>,
 }
 
 /// Builds an Axum [`Router`] exposing WebDAV methods (`OPTIONS`, `PROPFIND`, `GET`, `HEAD`,
-/// `PUT`, `MKCOL`, `DELETE`, `COPY`, `MOVE`) backed by [`VfsService`].
+/// `PUT`, `MKCOL`, `DELETE`, `COPY`, `MOVE`, `LOCK`, `UNLOCK`) backed by [`VfsService`].
 pub fn webdav_router(vfs: Arc<VfsService>, config: WebDavConfig) -> Router {
-    let state = WebDavState { vfs, config };
+    let state = WebDavState {
+        vfs,
+        config,
+        locks: Arc::default(),
+    };
     Router::new()
         .route("/", any(handle_webdav))
         .route("/{*path}", any(handle_webdav))
@@ -63,35 +78,75 @@ pub fn webdav_router(vfs: Arc<VfsService>, config: WebDavConfig) -> Router {
 
 #[instrument(skip(state, req), fields(method = %req.method(), uri = %req.uri().path()))]
 async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> Response {
-    let method = req.method().clone();
-    let query_str = req.uri().query().unwrap_or("");
+    let (parts, body) = req.into_parts();
+    let method = parts.method.clone();
+    let headers = &parts.headers;
+    let query_str = parts.uri.query().unwrap_or("");
     let force_proxy = query_has_truthy_flag(query_str, "proxy");
     let force_download = query_has_truthy_flag(query_str, "download");
-    // `OPTIONS` stays public so clients can probe the server before signing in.
-    if method != Method::OPTIONS && state.config.auth.authorize(req.headers()).is_err() {
-        return unauthenticated();
-    }
-    let vfs_path = match decode_vfs_path(req.uri().path()) {
-        Ok(p) => p,
-        Err(err) => return vfs_error_response(&err),
-    };
-
-    match method.as_str() {
-        "OPTIONS" => Response::builder()
+    // `OPTIONS` stays public so clients can probe the server before signing in. Handle it
+    // before decoding the path or evaluating `If` headers to avoid unauthenticated oracles.
+    if method == Method::OPTIONS {
+        return Response::builder()
             .status(StatusCode::OK)
             .header("DAV", "1, 2")
             .header(
                 header::ALLOW,
-                "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, COPY, MOVE",
+                "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, PROPPATCH, COPY, MOVE, LOCK, UNLOCK",
             )
             .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        "PROPFIND" => handle_propfind(&state, &vfs_path, req.headers()).await,
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    if state.config.auth.authorize(headers).is_err() {
+        return unauthenticated();
+    }
+    if state.config.read_only
+        && matches!(
+            method.as_str(),
+            "PUT" | "MKCOL" | "DELETE" | "COPY" | "MOVE" | "PROPPATCH" | "LOCK" | "UNLOCK"
+        )
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let vfs_path = match decode_vfs_path(parts.uri.path()) {
+        Ok(p) => p,
+        Err(err) => return vfs_error_response(&err),
+    };
+
+    // An `If` header is a condition on the request, whatever the method (RFC 4918, section
+    // 10.4): the request goes ahead only if one of its lists holds.
+    let precondition = match headers.get("If").and_then(|v| v.to_str().ok()) {
+        Some(raw) => match Precondition::read(raw, &vfs_path, &|tag| {
+            parse_destination_header(tag, &state.config.mount_prefix).ok()
+        }) {
+            Some(precondition) if precondition.holds(&state.vfs, &state.locks).await => {
+                Some(precondition)
+            }
+            Some(_) => return StatusCode::PRECONDITION_FAILED.into_response(),
+            None => {
+                return (StatusCode::BAD_REQUEST, "malformed If header").into_response();
+            }
+        },
+        None => None,
+    };
+
+    // A change stands against every lock that covers what it changes, and against every lock
+    // taken below what it takes away whole. Each has to have been shown in the `If` header.
+    let stands_against = |paths: &[VfsPath]| {
+        paths
+            .iter()
+            .flat_map(|path| state.locks.covering(path))
+            .chain(paths.iter().flat_map(|path| state.locks.below(path)))
+            .any(|held| !precondition.as_ref().is_some_and(|p| p.shows(&held)))
+    };
+
+    match method.as_str() {
+        "PROPFIND" => handle_propfind(&state, &vfs_path, headers).await,
         "GET" => {
             handle_get_or_head(
                 &state,
                 &vfs_path,
-                req.headers(),
+                headers,
                 false,
                 force_proxy,
                 force_download,
@@ -102,7 +157,7 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
             handle_get_or_head(
                 &state,
                 &vfs_path,
-                req.headers(),
+                headers,
                 true,
                 force_proxy,
                 force_download,
@@ -110,12 +165,15 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
             .await
         }
         "PUT" => {
+            if stands_against(std::slice::from_ref(&vfs_path)) {
+                return StatusCode::LOCKED.into_response();
+            }
             // `204 No Content` for an overwritten resource, `201 Created` for a new one.
             let existed = state.vfs.stat(&vfs_path).await.is_ok();
-            let size_hint = content_length(req.headers());
+            let size_hint = content_length(headers);
             let outcome = state
                 .vfs
-                .write_stream(&vfs_path, into_byte_stream(req.into_body()), size_hint)
+                .write_stream(&vfs_path, into_byte_stream(body), size_hint)
                 .await;
             match outcome {
                 Ok(_) if existed => StatusCode::NO_CONTENT.into_response(),
@@ -123,19 +181,215 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
                 Err(err) => vfs_error_response(&err),
             }
         }
-        "MKCOL" => match state.vfs.mkdir(&vfs_path).await {
-            Ok(_) => StatusCode::CREATED.into_response(),
-            Err(err) => vfs_error_response(&err),
-        },
-        "DELETE" => match state.vfs.delete(&vfs_path).await {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(err) => vfs_error_response(&err),
-        },
-        "COPY" => handle_copy_or_move(&state, &vfs_path, req.headers(), false).await,
-        "MOVE" => handle_copy_or_move(&state, &vfs_path, req.headers(), true).await,
+        "MKCOL" => {
+            if stands_against(std::slice::from_ref(&vfs_path)) {
+                return StatusCode::LOCKED.into_response();
+            }
+            match state.vfs.mkdir(&vfs_path).await {
+                Ok(_) => StatusCode::CREATED.into_response(),
+                Err(err) => vfs_error_response(&err),
+            }
+        }
+        "DELETE" => {
+            if stands_against(std::slice::from_ref(&vfs_path)) {
+                return StatusCode::LOCKED.into_response();
+            }
+            match state.vfs.delete(&vfs_path).await {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(err) => vfs_error_response(&err),
+            }
+        }
+        "COPY" => {
+            handle_copy_or_move(&state, &vfs_path, headers, precondition.as_ref(), false).await
+        }
+        "MOVE" => {
+            handle_copy_or_move(&state, &vfs_path, headers, precondition.as_ref(), true).await
+        }
+        "PROPPATCH" => {
+            if stands_against(std::slice::from_ref(&vfs_path)) {
+                return StatusCode::LOCKED.into_response();
+            }
+            handle_proppatch(&state, &vfs_path, body).await
+        }
+        "LOCK" => handle_lock(&state, &vfs_path, headers, precondition.as_ref(), body).await,
+        "UNLOCK" => handle_unlock(&state, &vfs_path, headers),
         other if other == Method::POST.as_str() => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
+}
+
+/// A client that carries a modified time with its content (`PROPPATCH`, `getlastmodified`):
+/// the drive keeps it when it can (section 4), and is accepted and dropped when it cannot.
+/// macOS's WebDAV client never sends this, so on that route the time is not kept (section 14).
+async fn handle_proppatch(
+    state: &WebDavState,
+    vfs_path: &VfsPath,
+    body: axum::body::Body,
+) -> Response {
+    // The property update is one small XML document; what is looked for is the one value.
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let said = String::from_utf8_lossy(&bytes);
+    let Some((open_at, tag_len)) = find_open_tag(&said, "getlastmodified") else {
+        // A property other than the modified time carries nothing this gateway keeps.
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
+    let rest = &said[open_at + tag_len..];
+    let Some(close) = rest.find('>') else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let value_end = rest[close + 1..]
+        .find("</")
+        .map(|at| close + 1 + at)
+        .unwrap_or(rest.len());
+    let Some(modified_at_ms) = modified_at_ms_of(rest[close + 1..value_end].trim()) else {
+        return (StatusCode::BAD_REQUEST, "unreadable getlastmodified").into_response();
+    };
+    match state.vfs.set_mtime(vfs_path, modified_at_ms).await {
+        Ok(()) => {
+            let href = href_of(&state.config.mount_prefix, vfs_path.as_str(), false);
+            (
+                StatusCode::MULTI_STATUS,
+                [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n                     <D:response>\n<D:href>{}</D:href>\n<D:propstat>\n<D:prop>\n                     <D:getlastmodified/>\n</D:prop>\n<D:status>HTTP/1.1 200 OK</D:status>\n                     </D:propstat>\n</D:response>\n</D:multistatus>\n",
+                    escape_xml(&href)
+                ),
+            )
+                .into_response()
+        }
+        Err(err) => vfs_error_response(&err),
+    }
+}
+
+/// Locates the last `<local>` or `<prefix:local>` opening tag in `xml`.
+fn find_open_tag(xml: &str, local: &str) -> Option<(usize, usize)> {
+    let mut found = None;
+    for (at, _) in xml.match_indices('<') {
+        let rest = &xml[at + 1..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/')
+            .collect();
+        let is_match = name == local
+            || name
+                .split_once(':')
+                .is_some_and(|(p, l)| !p.is_empty() && l == local);
+        if is_match && rest[name.len()..].starts_with([' ', '\t', '\r', '\n', '>']) {
+            found = Some((at, 1 + name.len()));
+        }
+    }
+    found
+}
+
+/// What `getlastmodified` says as Unix milliseconds: HTTP dates are RFC 1123, clients in the
+/// wild also send RFC 3339.
+fn modified_at_ms_of(text: &str) -> Option<i64> {
+    const MONTHS: [(&str, u32); 12] = [
+        ("Jan", 1),
+        ("Feb", 2),
+        ("Mar", 3),
+        ("Apr", 4),
+        ("May", 5),
+        ("Jun", 6),
+        ("Jul", 7),
+        ("Aug", 8),
+        ("Sep", 9),
+        ("Oct", 10),
+        ("Nov", 11),
+        ("Dec", 12),
+    ];
+    let tokens: Vec<&str> = text
+        .split([' ', ',', 'T'])
+        .filter(|part| !part.is_empty())
+        .collect();
+
+    // RFC 1123: `Mon, 07 Dec 2026 12:00:00 GMT` - the weekday says nothing, and is not
+    // always there, so the month names where the date starts.
+    let month_at = tokens
+        .iter()
+        .position(|token| MONTHS.iter().any(|(name, _)| name == token));
+    if let Some(month_at) = month_at {
+        if month_at >= 1 && tokens.len() >= month_at + 3 {
+            let day = tokens[month_at - 1].parse::<i64>().ok()?;
+            let month = MONTHS.iter().find(|(name, _)| *name == tokens[month_at])?.1;
+            let year = tokens[month_at + 1].parse::<i64>().ok()?;
+            let clock: Vec<i64> = tokens[month_at + 2]
+                .split(':')
+                .filter_map(|part| part.parse().ok())
+                .collect();
+            if clock.len() != 3 {
+                return None;
+            }
+            let mut ms = days_from_civil(year, month, day) * 86_400_000
+                + clock[0] * 3_600_000
+                + clock[1] * 60_000
+                + clock[2] * 1000;
+            // A zone that is not UTC comes off the wall clock.
+            if let Some(zone) = tokens.get(month_at + 3) {
+                if *zone != "GMT" && *zone != "UTC" {
+                    let sign = if zone.starts_with('-') { -1 } else { 1 };
+                    let digits: String = zone.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if let Ok(offset) = digits.parse::<i64>() {
+                        ms -= sign * (offset / 100 * 3_600_000 + (offset % 100) * 60_000);
+                    }
+                }
+            }
+            return Some(ms);
+        }
+    }
+
+    // RFC 3339: `2026-12-07T12:00:00Z` or with `+hh:mm`/`-hh:mm` and optional fractional secs.
+    let (date_text, rest) = text.split_once(['T', ' '])?;
+    let date: Vec<i64> = date_text
+        .split('-')
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    if date.len() != 3 {
+        return None;
+    }
+    let rest = rest.trim_end_matches(['Z', 'z']);
+    let (clock_text, zone) = match rest.rsplit_once(['+', '-']) {
+        Some((clock, zone)) => (clock, Some((rest.contains('+'), zone))),
+        None => (rest, None),
+    };
+    let clock_whole = clock_text.split('.').next().unwrap_or(clock_text);
+    let clock: Vec<i64> = clock_whole
+        .split(':')
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    if clock.len() != 3 {
+        return None;
+    }
+    let mut ms = days_from_civil(date[0], date[1] as u32, date[2]) * 86_400_000
+        + clock[0] * 3_600_000
+        + clock[1] * 60_000
+        + clock[2] * 1000;
+    if let Some((ahead, zone)) = zone {
+        let digits: String = zone.chars().filter(|c| c.is_ascii_digit()).collect();
+        if let Ok(offset) = digits.parse::<i64>() {
+            let offset = offset / 100 * 3_600_000 + (offset % 100) * 60_000;
+            ms += if ahead { -offset } else { offset };
+        }
+    }
+    Some(ms)
+}
+
+/// Days from 1970-01-01 to a date in the proleptic Gregorian calendar.
+fn days_from_civil(year: i64, month: u32, day: i64) -> i64 {
+    let month = month as i64;
+    let (year, month) = if month <= 2 {
+        (year - 1, month + 12)
+    } else {
+        (year, month)
+    };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month - 3) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// `401` with the challenge that makes WebDAV clients ask for credentials.
@@ -145,6 +399,148 @@ fn unauthenticated() -> Response {
         .header(header::WWW_AUTHENTICATE, www_authenticate())
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Takes or extends a lock (`vfs-semantics.md`, section 2).
+async fn handle_lock(
+    state: &WebDavState,
+    vfs_path: &VfsPath,
+    headers: &HeaderMap,
+    precondition: Option<&Precondition>,
+    body: Body,
+) -> Response {
+    let reach = Reach::of_depth(headers.get("Depth").and_then(|v| v.to_str().ok()));
+    let seconds = asked_timeout(headers.get("Timeout").and_then(|v| v.to_str().ok())).as_secs();
+    let body = match read_up_to(body, 64 * 1024).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let asked = match asked(&body) {
+        Ok(asked) => asked,
+        Err(()) => return (StatusCode::BAD_REQUEST, "malformed lockinfo").into_response(),
+    };
+
+    let found = match state.vfs.stat(vfs_path).await {
+        Ok(meta) => Some(meta),
+        Err(VfsError::NotFound(_)) => None,
+        Err(err) => return vfs_error_response(&err),
+    };
+    let directory = found
+        .as_ref()
+        .is_some_and(|meta| meta.kind == EntryKind::Directory);
+    match asked {
+        // No body: the lock named in the `If` header, which has to be on this resource.
+        Asked::Extend => {
+            let extended = match state.locks.on(vfs_path) {
+                Some(held) if precondition.is_some_and(|p| p.shows(&held)) => {
+                    state.locks.extend(vfs_path, &held.token, seconds)
+                }
+                _ => None,
+            };
+            match extended {
+                Some(held) => lock_answer(StatusCode::OK, &held, directory, state),
+                None => StatusCode::PRECONDITION_FAILED.into_response(),
+            }
+        }
+        Asked::Other => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "only exclusive write locks are given",
+        )
+            .into_response(),
+        // Only a new lock has to be told how far it reaches.
+        Asked::Take { owner } => match reach {
+            None => (StatusCode::BAD_REQUEST, "Depth must be 0, 1 or infinity").into_response(),
+            Some(reach) => {
+                let taken = state.locks.take(vfs_path.clone(), reach, owner, seconds);
+                match taken {
+                    Ok(held) => {
+                        // A lock may be taken on what is not there yet: it comes into being
+                        // empty, and the lock goes again if that cannot be. Re-check existence
+                        // first so a concurrently created file is not overwritten.
+                        let mut created_empty = false;
+                        if found.is_none() {
+                            match state.vfs.stat(vfs_path).await {
+                                Ok(_) => {}
+                                Err(VfsError::NotFound(_)) => {
+                                    if let Err(err) = state.vfs.write(vfs_path, Bytes::new()).await
+                                    {
+                                        state.locks.release(vfs_path, &held.token);
+                                        return vfs_error_response(&err);
+                                    }
+                                    created_empty = true;
+                                }
+                                Err(err) => {
+                                    state.locks.release(vfs_path, &held.token);
+                                    return vfs_error_response(&err);
+                                }
+                            }
+                        }
+                        let status = if created_empty {
+                            StatusCode::CREATED
+                        } else {
+                            StatusCode::OK
+                        };
+                        lock_answer(status, &held, directory, state)
+                    }
+                    Err(Some(_)) => StatusCode::LOCKED.into_response(),
+                    Err(None) => StatusCode::INSUFFICIENT_STORAGE.into_response(),
+                }
+            }
+        },
+    }
+}
+
+/// The answer to a `LOCK` that worked: the lock in a header and in the body.
+fn lock_answer(status: StatusCode, held: &Lock, directory: bool, state: &WebDavState) -> Response {
+    let root_href = href_of(&state.config.mount_prefix, held.root.as_str(), directory);
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:prop xmlns:D=\"DAV:\">\
+         <D:lockdiscovery>{}</D:lockdiscovery></D:prop>\n",
+        held.activelock(&root_href)
+    );
+    Response::builder()
+        .status(status)
+        .header("Lock-Token", format!("<{}>", held.token))
+        .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+        .body(Body::from(xml))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Drops the lock named in the `Lock-Token` header.
+fn handle_unlock(state: &WebDavState, vfs_path: &VfsPath, headers: &HeaderMap) -> Response {
+    let token = headers
+        .get("Lock-Token")
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| raw.trim().trim_matches(['<', '>']));
+    match token {
+        Some(token) if state.locks.release(vfs_path, token) => {
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(_) => StatusCode::CONFLICT.into_response(),
+        None => (StatusCode::BAD_REQUEST, "missing Lock-Token header").into_response(),
+    }
+}
+
+/// The body of a request that carries something other than a file, or `413` once it is past
+/// `limit`.
+async fn read_up_to(body: Body, limit: usize) -> Result<Vec<u8>, Response> {
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                return Err(vfs_error_response(&VfsError::Backend(format!(
+                    "request body failed: {err}"
+                ))));
+            }
+        };
+        if bytes.len() + chunk.len() > limit {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 async fn handle_propfind(state: &WebDavState, vfs_path: &VfsPath, headers: &HeaderMap) -> Response {
@@ -166,7 +562,7 @@ async fn handle_propfind(state: &WebDavState, vfs_path: &VfsPath, headers: &Head
         }
     }
 
-    let xml = render_multistatus_xml(&state.config.mount_prefix, &items);
+    let xml = render_multistatus_xml(&state.config.mount_prefix, &items, &state.locks);
     Response::builder()
         .status(StatusCode::MULTI_STATUS)
         .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
@@ -206,8 +602,6 @@ async fn handle_get_or_head(
 
     let total = meta.size;
     let content_type = detect_content_type(&meta);
-    let etag_header = meta.etag.as_ref().map(|e| format!("\"{e}\""));
-    let content_disposition = force_download.then(|| build_attachment_disposition(&meta.name));
 
     if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         let Some((start, end)) = parse_byte_range(range_hdr, total) else {
@@ -220,42 +614,84 @@ async fn handle_get_or_head(
         let length = end - start + 1;
         let body = response_body(state, vfs_path, head_only, start, length);
 
-        let mut builder = Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_TYPE, &content_type)
-            .header(
-                header::CONTENT_RANGE,
-                format!("bytes {start}-{end}/{total}"),
-            )
-            .header(header::CONTENT_LENGTH, length.to_string());
-        if let Some(etag) = &etag_header {
-            builder = builder.header(header::ETAG, etag);
-        }
-        if let Some(disp) = &content_disposition {
-            builder = builder.header(header::CONTENT_DISPOSITION, disp);
-        }
-        return builder
-            .body(body)
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return describe_file(
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total}"),
+                )
+                .header(header::CONTENT_LENGTH, length.to_string()),
+            &meta,
+            &content_type,
+            force_download,
+        )
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
     let body = response_body(state, vfs_path, head_only, 0, total);
 
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
+    describe_file(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, total.to_string()),
+        &meta,
+        &content_type,
+        force_download,
+    )
+    .body(body)
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Names the file in the answer and says how a browser may take it. `/dav` sits in the
+/// console's own origin with the console's token at hand, so a file that would open as a page,
+/// and so run whatever is in it, is handed over as a download instead.
+fn describe_file(
+    builder: http::response::Builder,
+    meta: &EntryMeta,
+    content_type: &str,
+    force_download: bool,
+) -> http::response::Builder {
+    let builder = builder
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_TYPE, &content_type)
-        .header(header::CONTENT_LENGTH, total.to_string());
-    if let Some(etag) = &etag_header {
-        builder = builder.header(header::ETAG, etag);
+        .header(header::CONTENT_TYPE, content_type)
+        // The browser goes by the type named here and does not guess another one.
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    let builder = match &meta.etag {
+        Some(etag) => builder.header(header::ETAG, format!("\"{etag}\"")),
+        None => builder,
+    };
+    let builder = match meta.modified_at_ms.and_then(format_http_date) {
+        Some(date) => builder.header(header::LAST_MODIFIED, date),
+        None => builder,
+    };
+    if force_download || opens_as_a_page(content_type) {
+        builder
+            .header(
+                header::CONTENT_DISPOSITION,
+                build_attachment_disposition(&meta.name),
+            )
+            // For whatever still opens one of these, a page without origin, scripts or forms.
+            .header(header::CONTENT_SECURITY_POLICY, "sandbox")
+    } else {
+        builder
     }
-    if let Some(disp) = &content_disposition {
-        builder = builder.header(header::CONTENT_DISPOSITION, disp);
-    }
-    builder
-        .body(body)
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Whether a browser runs what is in a file when it opens the file as a page: pages, and
+/// every kind of XML, which can carry a page or turn into one.
+fn opens_as_a_page(content_type: &str) -> bool {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        essence.as_str(),
+        "text/html" | "application/xhtml+xml" | "multipart/related" | "message/rfc822" | "text/xsl"
+    ) || essence.ends_with("xml")
 }
 
 /// The bytes `[offset, offset + length)` of `path` as a response body, or none for `HEAD`.
@@ -282,11 +718,17 @@ fn response_body(
                 }
                 let range = ReadRange::slice(offset, GATEWAY_CHUNK.min(left));
                 match vfs.read_range(&path, range).await {
+                    Ok(chunk) if chunk.is_empty() => None,
                     Ok(chunk) => {
+                        let chunk = if (chunk.len() as u64) > left {
+                            chunk.slice(..left as usize)
+                        } else {
+                            chunk
+                        };
                         let read = chunk.len() as u64;
                         Some((
                             Ok::<_, std::io::Error>(chunk),
-                            (path, offset + read, left - read),
+                            (path, offset + read, left.saturating_sub(read)),
                         ))
                     }
                     // The status line and `Content-Length` are already sent: a failed read can
@@ -324,6 +766,7 @@ async fn handle_copy_or_move(
     state: &WebDavState,
     src_path: &VfsPath,
     headers: &HeaderMap,
+    precondition: Option<&Precondition>,
     is_move: bool,
 ) -> Response {
     let Some(dest_raw) = headers.get("Destination").and_then(|v| v.to_str().ok()) else {
@@ -339,6 +782,20 @@ async fn handle_copy_or_move(
         .and_then(|v| v.to_str().ok())
         .map(|v| !v.eq_ignore_ascii_case("F"))
         .unwrap_or(true);
+
+    // What goes away whole is the source of a move and the destination it replaces.
+    let mut changed = vec![dest_path.clone()];
+    if is_move {
+        changed.push(src_path.clone());
+    }
+    let stands_against = changed
+        .iter()
+        .flat_map(|path| state.locks.covering(path))
+        .chain(changed.iter().flat_map(|path| state.locks.below(path)))
+        .any(|held| !precondition.is_some_and(|p| p.shows(&held)));
+    if stands_against {
+        return StatusCode::LOCKED.into_response();
+    }
 
     let dest_existed = match state.vfs.stat(&dest_path).await {
         Ok(_) => true,
@@ -392,10 +849,18 @@ fn decode_vfs_path(raw: &str) -> VfsResult<VfsPath> {
 }
 
 fn parse_destination_header(raw: &str, mount_prefix: &str) -> VfsResult<VfsPath> {
-    let path_part = if let Some(rest) = raw
-        .strip_prefix("http://")
-        .or_else(|| raw.strip_prefix("https://"))
+    let path_part = if raw
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
     {
+        let rest = &raw[7..];
+        let idx = rest.find('/').unwrap_or(rest.len());
+        &rest[idx..]
+    } else if raw
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        let rest = &raw[8..];
         let idx = rest.find('/').unwrap_or(rest.len());
         &rest[idx..]
     } else {
@@ -404,7 +869,13 @@ fn parse_destination_header(raw: &str, mount_prefix: &str) -> VfsResult<VfsPath>
     let without_query = path_part.split(['?', '#']).next().unwrap_or(path_part);
     let prefix = mount_prefix.trim_end_matches('/');
     let stripped = if !prefix.is_empty() {
-        without_query.strip_prefix(prefix).unwrap_or(without_query)
+        let Some(rest) = without_query.strip_prefix(prefix) else {
+            return Err(VfsError::InvalidPath(raw.to_string()));
+        };
+        if !rest.is_empty() && !rest.starts_with('/') {
+            return Err(VfsError::InvalidPath(raw.to_string()));
+        }
+        rest
     } else {
         without_query
     };
@@ -515,7 +986,41 @@ fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
-fn render_multistatus_xml(mount_prefix: &str, entries: &[EntryMeta]) -> String {
+/// Formats Unix milliseconds as an RFC 1123 HTTP date (`Mon, 07 Dec 2026 12:00:00 GMT`).
+fn format_http_date(ms: i64) -> Option<String> {
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let weekday = WEEKDAYS[days.rem_euclid(7) as usize];
+    let (year, month, day) = civil_from_days(days);
+    let month_name = MONTHS[(month - 1) as usize];
+    let hour = day_secs / 3600;
+    let minute = (day_secs % 3600) / 60;
+    let second = day_secs % 60;
+    Some(format!(
+        "{weekday}, {day:02} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} GMT"
+    ))
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d)
+}
+
+fn render_multistatus_xml(mount_prefix: &str, entries: &[EntryMeta], locks: &LockTable) -> String {
     let prefix = mount_prefix.trim_end_matches('/');
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n",
@@ -529,6 +1034,36 @@ fn render_multistatus_xml(mount_prefix: &str, entries: &[EntryMeta]) -> String {
         out.push_str(&format!(
             "        <D:displayname>{display_name}</D:displayname>\n"
         ));
+        // What may be locked here, and what is (`vfs-semantics.md`, section 2).
+        out.push_str(
+            "        <D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope>\
+             <D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>\n",
+        );
+        let told = VfsPath::parse(&entry.path)
+            .ok()
+            .map(|path| {
+                locks
+                    .covering(&path)
+                    .into_iter()
+                    .map(|held| {
+                        let lock_href = if held.root == path {
+                            href.clone()
+                        } else {
+                            href_of(prefix, held.root.as_str(), true)
+                        };
+                        held.activelock(&lock_href)
+                    })
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "        <D:lockdiscovery>{told}</D:lockdiscovery>\n"
+        ));
+        if let Some(date) = entry.modified_at_ms.and_then(format_http_date) {
+            out.push_str(&format!(
+                "        <D:getlastmodified>{date}</D:getlastmodified>\n"
+            ));
+        }
         match entry.kind {
             EntryKind::Directory => {
                 out.push_str("        <D:resourcetype><D:collection/></D:resourcetype>\n");
@@ -562,16 +1097,21 @@ fn render_multistatus_xml(mount_prefix: &str, entries: &[EntryMeta]) -> String {
 }
 
 fn format_href(prefix: &str, entry: &EntryMeta) -> String {
-    let raw_full = if entry.path == "/" {
+    href_of(prefix, &entry.path, entry.kind == EntryKind::Directory)
+}
+
+/// Where the resource at `path` of the VFS lives under `mount_prefix`, its segments encoded.
+fn href_of(prefix: &str, path: &str, directory: bool) -> String {
+    let raw_full = if path == "/" {
         if prefix.is_empty() {
             "/".to_string()
         } else {
             format!("{prefix}/")
         }
     } else if prefix.is_empty() {
-        entry.path.clone()
+        path.to_string()
     } else {
-        format!("{prefix}{}", entry.path)
+        format!("{prefix}{path}")
     };
 
     let encoded_segments: Vec<String> = raw_full
@@ -582,7 +1122,7 @@ fn format_href(prefix: &str, entry: &EntryMeta) -> String {
 
     if encoded_segments.is_empty() {
         "/".to_string()
-    } else if entry.kind == EntryKind::Directory {
+    } else if directory {
         format!("/{}/", encoded_segments.join("/"))
     } else {
         format!("/{}", encoded_segments.join("/"))
@@ -633,6 +1173,10 @@ mod tests {
         reads: StdMutex<Vec<(u64, Option<u64>)>>,
         /// The chunk sizes of every streamed upload, in order, with the size hint it carried.
         uploads: StdMutex<(Vec<usize>, Vec<Option<u64>>)>,
+        /// The types the driver states for a file, whatever its name says.
+        mimes: RwLock<BTreeMap<String, String>>,
+        /// Set when nothing may be stored.
+        refuses_writes: StdMutex<bool>,
     }
 
     impl MockDriver {
@@ -644,7 +1188,22 @@ mod tests {
                 direct_url,
                 reads: StdMutex::new(Vec::new()),
                 uploads: StdMutex::new((Vec::new(), Vec::new())),
+                mimes: RwLock::new(BTreeMap::new()),
+                refuses_writes: StdMutex::new(false),
             }
+        }
+
+        /// Makes every store fail, or succeed again.
+        fn refuse_writes(&self, refuse: bool) {
+            *self.refuses_writes.lock().unwrap() = refuse;
+        }
+
+        /// Lets the driver state the type of a file, whatever its name says.
+        async fn state_mime(&self, path: &str, mime: &str) {
+            self.mimes
+                .write()
+                .await
+                .insert(path.to_string(), mime.to_string());
         }
 
         /// `(offset, length)` of every ranged read so far.
@@ -674,6 +1233,7 @@ mod tests {
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
+                supports_set_mtime: false,
             }
         }
 
@@ -698,7 +1258,7 @@ mod tests {
                     kind: EntryKind::File,
                     size: data.len() as u64,
                     etag: Some(format!("etag-{}", data.len())),
-                    mime_type: None,
+                    mime_type: self.mimes.read().await.get(path.as_str()).cloned(),
                     modified_at_ms: None,
                 },
             })
@@ -729,7 +1289,7 @@ mod tests {
                             kind: EntryKind::File,
                             size: data.len() as u64,
                             etag: Some(format!("etag-{}", data.len())),
-                            mime_type: None,
+                            mime_type: self.mimes.read().await.get(k).cloned(),
                             modified_at_ms: None,
                         },
                     });
@@ -760,6 +1320,11 @@ mod tests {
         }
 
         async fn write(&self, path: &VfsPath, data: Bytes) -> VfsResult<EntryMeta> {
+            if *self.refuses_writes.lock().unwrap() {
+                return Err(VfsError::PermissionDenied(
+                    "nothing may be stored".to_string(),
+                ));
+            }
             let mut guard = self.nodes.write().await;
             guard.insert(path.as_str().to_string(), Node::File(data.clone()));
             Ok(EntryMeta {
@@ -1130,6 +1695,110 @@ mod tests {
         assert_eq!(body.as_ref(), b"mp4");
     }
 
+    /// The log of this test binary, from the moment a test starts listening to it. A listener
+    /// for one thread alone loses what it is told while other threads log without one.
+    static LOG: StdMutex<Vec<u8>> = StdMutex::new(Vec::new());
+
+    /// Feeds the log of this test binary.
+    struct Log;
+
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            LOG.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
+        type Writer = Log;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            Log
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_are_logged_without_their_credentials() {
+        use base64::Engine as _;
+
+        const SECRET: &str = "SENTINEL-7f3a";
+        // The log listens for the rest of this test binary, spans included.
+        let _ = tracing_subscriber::fmt()
+            .with_writer(Log)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .with_ansi(false)
+            .try_init();
+        let heard_from = LOG.lock().unwrap().len();
+
+        let driver = Arc::new(MockDriver::new(Some(
+            "https://storage.invalid/hello.html".to_string(),
+        )));
+        driver
+            .write(
+                &VfsPath::parse("/hello.html").unwrap(),
+                Bytes::from_static(b"<p>hello</p>"),
+            )
+            .await
+            .unwrap();
+        let vfs = Arc::new(VfsService::new());
+        vfs.mount(VfsPath::parse("/demo").unwrap(), driver).unwrap();
+        let app = Router::new().nest_service(
+            "/dav",
+            webdav_router(
+                vfs,
+                WebDavConfig {
+                    mount_prefix: "/dav".to_string(),
+                    allow_direct_link: true,
+                    auth: GatewayAuth::new(Some(x_disk_spec::SecretString::new(format!(
+                        "{SECRET}-TOKEN"
+                    )))),
+                    ..WebDavConfig::default()
+                },
+            ),
+        );
+
+        // Every way there is to present the credential, and a wrong one.
+        let bearer = format!("Bearer {SECRET}-TOKEN");
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("user:{SECRET}-TOKEN"))
+        );
+        let cookie = format!("x_disk_session={SECRET}-COOKIE");
+        let wrong = format!("Bearer {SECRET}-WRONG");
+        for (method, uri, authorization) in [
+            ("GET", "/dav/demo/hello.html", bearer.as_str()),
+            ("GET", "/dav/demo/hello.html?download=1", basic.as_str()),
+            ("PROPFIND", "/dav/demo/", cookie.as_str()),
+            ("PUT", "/dav/demo/hello.html", wrong.as_str()),
+        ] {
+            let response = send(
+                &app,
+                method,
+                uri,
+                &[
+                    ("authorization", authorization.to_string()),
+                    ("cookie", cookie.clone()),
+                ],
+                Body::empty(),
+            )
+            .await;
+            eprintln!("{method} {uri} -> {}", response.status());
+        }
+
+        let text = String::from_utf8_lossy(&LOG.lock().unwrap()[heard_from..]).into_owned();
+        assert!(
+            text.contains("returning 302 direct link redirect"),
+            "nothing was captured: {text}"
+        );
+        assert!(text.contains("handle_webdav"), "{text}");
+        assert!(!text.contains(SECRET), "{text}");
+    }
+
     #[tokio::test]
     async fn webdav_suffix_range_and_download_disposition() {
         let vfs = Arc::new(VfsService::new());
@@ -1203,6 +1872,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_opens_as_a_page_is_handed_over_as_a_download() {
+        // `(name, the type the driver states, whether a browser opens it as a page)`
+        let files = [
+            ("page.html", None, true),
+            ("page.htm", None, true),
+            ("vector.svg", None, true),
+            ("feed.xml", None, true),
+            ("page.xhtml", None, true),
+            ("doc.pdf", None, false),
+            ("photo.png", None, false),
+            ("clip.mp4", None, false),
+            ("note.txt", None, false),
+            ("data.json", None, false),
+            // The type stated wins, whichever way it cuts.
+            ("report.pdf", Some("text/html"), true),
+            ("trap.html", Some("image/png"), false),
+            ("trap.svg", Some("image/png"), false),
+        ];
+        let driver = Arc::new(MockDriver::new(None));
+        for (name, stated, _) in files {
+            let path = format!("/site/{name}");
+            driver
+                .write(
+                    &VfsPath::parse(&path).unwrap(),
+                    Bytes::from_static(b"<script>take the token</script>"),
+                )
+                .await
+                .unwrap();
+            if let Some(stated) = stated {
+                driver.state_mime(&path, stated).await;
+            }
+        }
+        let app = dav_app(Arc::clone(&driver));
+
+        for (name, stated, opens_as_a_page) in files {
+            let expected_type = stated.unwrap_or_else(|| {
+                mime_guess::from_path(name)
+                    .first_raw()
+                    .unwrap_or("text/html")
+            });
+            for (method, range) in [("HEAD", None), ("GET", None), ("GET", Some("bytes=0-5"))] {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(format!("/dav/demo/site/{name}"));
+                if let Some(range) = range {
+                    request = request.header(header::RANGE, range);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let headers = response.headers().clone();
+                let expected = if range.is_some() {
+                    StatusCode::PARTIAL_CONTENT
+                } else {
+                    StatusCode::OK
+                };
+                assert_eq!(response.status(), expected, "{name} {range:?}");
+                assert_eq!(headers[header::CONTENT_TYPE], expected_type, "{name}");
+                assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{name}");
+                assert_eq!(headers[header::ACCEPT_RANGES], "bytes", "{name} {range:?}");
+                if opens_as_a_page {
+                    let disposition = headers[header::CONTENT_DISPOSITION]
+                        .to_str()
+                        .unwrap()
+                        .to_string();
+                    assert!(
+                        disposition.starts_with("attachment;"),
+                        "{name}: {disposition}"
+                    );
+                    assert!(
+                        disposition.contains(&format!("filename=\"{name}\"")),
+                        "{disposition}"
+                    );
+                    assert_eq!(
+                        headers[header::CONTENT_SECURITY_POLICY],
+                        "sandbox",
+                        "{name}"
+                    );
+                } else {
+                    assert!(!headers.contains_key(header::CONTENT_DISPOSITION), "{name}");
+                    assert!(
+                        !headers.contains_key(header::CONTENT_SECURITY_POLICY),
+                        "{name}"
+                    );
+                }
+            }
+        }
+
+        // Asking for a download still gives one, whatever the type.
+        for name in ["doc.pdf", "page.html"] {
+            let response = send(
+                &app,
+                "GET",
+                &format!("/dav/demo/site/{name}?download=1"),
+                &[],
+                Body::empty(),
+            )
+            .await;
+            let disposition = response.headers()[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert!(
+                disposition.starts_with("attachment;"),
+                "{name}: {disposition}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn webdav_guards_every_method_but_options_once_a_token_is_configured() {
         use base64::Engine as _;
 
@@ -1222,6 +2003,7 @@ mod tests {
                     mount_prefix: "/dav".to_string(),
                     allow_direct_link: false,
                     auth: auth.clone(),
+                    ..WebDavConfig::default()
                 },
             ),
         );
@@ -1252,6 +2034,8 @@ mod tests {
             ("DELETE", "/dav/demo/hello.txt"),
             ("COPY", "/dav/demo/hello.txt"),
             ("MOVE", "/dav/demo/hello.txt"),
+            ("LOCK", "/dav/demo/hello.txt"),
+            ("UNLOCK", "/dav/demo/hello.txt"),
         ] {
             let response = send(&app, method, uri, &[]).await;
             assert_eq!(
@@ -1271,6 +2055,12 @@ mod tests {
         }
         let probe = send(&app, "OPTIONS", "/dav/demo/", &[]).await;
         assert_eq!(probe.status(), StatusCode::OK);
+        let allowed = probe.headers()[header::ALLOW].to_str().unwrap();
+        assert_eq!(
+            allowed,
+            "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, PROPPATCH, COPY, MOVE, LOCK, UNLOCK"
+        );
+        assert_eq!(probe.headers()["DAV"], "1, 2");
 
         // WebDAV clients sign in with the token as the Basic password; the user name is free.
         let basic = format!(
@@ -1315,6 +2105,93 @@ mod tests {
         assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
         let removed = send(&app, "DELETE", "/dav/demo/hello.txt", &as_finder).await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    }
+
+    /// A drive that would not take its credentials any more: nothing can be asked of it.
+    struct LockedOutDriver;
+
+    fn locked_out<T>() -> VfsResult<T> {
+        Err(VfsError::CredentialExpired(
+            "baidu errno 110 on list".to_string(),
+        ))
+    }
+
+    #[async_trait]
+    impl StorageDriver for LockedOutDriver {
+        fn driver_id(&self) -> &str {
+            "locked-out"
+        }
+
+        fn driver_kind(&self) -> DriverKind {
+            DriverKind::Baidu
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+
+        async fn stat(&self, _path: &VfsPath) -> VfsResult<EntryMeta> {
+            locked_out()
+        }
+
+        async fn list(&self, _path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
+            locked_out()
+        }
+
+        async fn read_range(&self, _path: &VfsPath, _range: ReadRange) -> VfsResult<Bytes> {
+            locked_out()
+        }
+
+        async fn write(&self, _path: &VfsPath, _data: Bytes) -> VfsResult<EntryMeta> {
+            locked_out()
+        }
+
+        async fn mkdir(&self, _path: &VfsPath) -> VfsResult<EntryMeta> {
+            locked_out()
+        }
+
+        async fn delete(&self, _path: &VfsPath) -> VfsResult<()> {
+            locked_out()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drive_that_refused_its_credentials_is_not_the_caller_s_401() {
+        let token = "dav-token";
+        let auth = GatewayAuth::new(Some(x_disk_spec::SecretString::new(token)));
+        let vfs = Arc::new(VfsService::new());
+        vfs.mount(VfsPath::parse("/drive").unwrap(), Arc::new(LockedOutDriver))
+            .unwrap();
+        let app = Router::new().nest_service(
+            "/dav",
+            webdav_router(
+                vfs,
+                WebDavConfig {
+                    mount_prefix: "/dav".to_string(),
+                    allow_direct_link: false,
+                    auth,
+                    ..WebDavConfig::default()
+                },
+            ),
+        );
+
+        // Without the gateway's token it is the caller's own `401`, challenge included.
+        let anonymous = send(&app, "PROPFIND", "/dav/drive/", &[], Body::empty()).await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        assert!(anonymous.headers().get(header::WWW_AUTHENTICATE).is_some());
+
+        // With it, the drive's refusal is `502` and brings no challenge: another password
+        // would not help.
+        let as_gateway = [("Authorization", format!("Bearer {token}"))];
+        for (method, uri) in [("PROPFIND", "/dav/drive/"), ("GET", "/dav/drive/file.txt")] {
+            let refused = send(&app, method, uri, &as_gateway, Body::empty()).await;
+            assert_eq!(refused.status(), StatusCode::BAD_GATEWAY, "{method} {uri}");
+            assert!(refused.headers().get(header::WWW_AUTHENTICATE).is_none());
+            assert!(
+                text(refused).await.contains("drive credentials expired"),
+                "{method} {uri}"
+            );
+        }
     }
 
     fn dav_app(driver: Arc<MockDriver>) -> Router {
@@ -1611,5 +2488,697 @@ mod tests {
         )
         .await;
         assert_eq!(into_itself.status(), StatusCode::BAD_REQUEST);
+    }
+
+    const LOCKINFO: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+        <D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope>\
+        <D:locktype><D:write/></D:locktype><D:owner>tester</D:owner></D:lockinfo>";
+
+    /// Takes an exclusive write lock on `uri` and returns what shows it.
+    async fn take_lock(app: &Router, uri: &str, depth: &str, timeout: &str) -> String {
+        let response = send(
+            app,
+            "LOCK",
+            uri,
+            &[
+                ("Depth", depth.to_string()),
+                ("Timeout", timeout.to_string()),
+            ],
+            Body::from(LOCKINFO),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        response.headers()["Lock-Token"]
+            .to_str()
+            .unwrap()
+            .trim_matches(['<', '>'])
+            .to_string()
+    }
+
+    async fn put(
+        app: &Router,
+        uri: &str,
+        headers: &[(&str, String)],
+        content: &'static str,
+    ) -> StatusCode {
+        send(app, "PUT", uri, headers, Body::from(content))
+            .await
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_lock_lets_only_who_shows_its_token_write_until_it_is_dropped() {
+        let app = dav_app(Arc::new(MockDriver::new(None)));
+        let file = "/dav/demo/file.txt";
+        assert_eq!(put(&app, file, &[], "one").await, StatusCode::CREATED);
+
+        // What macOS asks for: the resource alone, for ten minutes.
+        let response = send(
+            &app,
+            "LOCK",
+            file,
+            &[
+                ("Depth", "0".to_string()),
+                ("Timeout", "Second-600".to_string()),
+            ],
+            Body::from(LOCKINFO),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let token = response.headers()["Lock-Token"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            token.starts_with("<opaquelocktoken:") && token.ends_with('>'),
+            "{token}"
+        );
+        let told = text(response).await;
+        assert!(told.contains("<D:lockdiscovery><D:activelock>"), "{told}");
+        assert!(
+            told.contains("<D:lockscope><D:exclusive/></D:lockscope>"),
+            "{told}"
+        );
+        assert!(
+            told.contains("<D:locktype><D:write/></D:locktype>"),
+            "{told}"
+        );
+        assert!(told.contains("<D:depth>0</D:depth>"), "{told}");
+        assert!(told.contains("<D:owner>tester</D:owner>"), "{told}");
+        assert!(told.contains("<D:timeout>Second-600</D:timeout>"), "{told}");
+        assert!(
+            told.contains(&format!(
+                "<D:locktoken><D:href>{}</D:href></D:locktoken>",
+                token.trim_matches(['<', '>'])
+            )),
+            "{told}"
+        );
+        assert!(
+            told.contains("<D:lockroot><D:href>/dav/demo/file.txt</D:href></D:lockroot>"),
+            "{told}"
+        );
+        let shown = format!("(<{}>)", token.trim_matches(['<', '>']));
+
+        // The lock is found by whoever looks.
+        let listing = send(
+            &app,
+            "PROPFIND",
+            file,
+            &[("Depth", "0".to_string())],
+            Body::empty(),
+        )
+        .await;
+        let listing = text(listing).await;
+        assert!(listing.contains("<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>"), "{listing}");
+        assert!(
+            listing.contains("<D:lockdiscovery><D:activelock>"),
+            "{listing}"
+        );
+        assert!(
+            listing.contains(&format!(
+                "<D:href>{}</D:href>",
+                token.trim_matches(['<', '>'])
+            )),
+            "{listing}"
+        );
+
+        // A second locker is refused, and so are the kinds of lock not given.
+        let response = send(
+            &app,
+            "LOCK",
+            file,
+            &[("Depth", "0".to_string())],
+            Body::from(LOCKINFO),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::LOCKED);
+        let shared = LOCKINFO.replace("<D:exclusive/>", "<D:shared/>");
+        let response = send(
+            &app,
+            "LOCK",
+            "/dav/demo/other.txt",
+            &[("Depth", "0".to_string())],
+            Body::from(shared),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let response = send(&app, "LOCK", file, &[], Body::from(LOCKINFO)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = send(
+            &app,
+            "LOCK",
+            file,
+            &[("Depth", "0".to_string())],
+            Body::from("<lockinfo>"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // Writing without the token, or with one that is not this lock's, changes nothing.
+        assert_eq!(put(&app, file, &[], "two").await, StatusCode::LOCKED);
+        let unknown = send(
+            &app,
+            "PUT",
+            file,
+            &[("If", "(<opaquelocktoken:nobody>)".to_string())],
+            Body::from("two"),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(
+            send(&app, "DELETE", file, &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::LOCKED
+        );
+        assert_eq!(
+            send(
+                &app,
+                "MOVE",
+                "/dav/demo/file.txt",
+                &[("Destination", "/dav/demo/moved.txt".to_string())],
+                Body::empty()
+            )
+            .await
+            .status(),
+            StatusCode::LOCKED
+        );
+        assert_eq!(
+            text(send(&app, "GET", file, &[], Body::empty()).await).await,
+            "one"
+        );
+
+        // Showing the token lets the write through.
+        assert_eq!(
+            put(&app, file, &[("If", shown.clone())], "two").await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            text(send(&app, "GET", file, &[], Body::empty()).await).await,
+            "two"
+        );
+
+        // A lock is extended by asking for it again with an empty body, and only then.
+        let shorter = "Timeout";
+        let response = send(
+            &app,
+            "LOCK",
+            file,
+            &[
+                ("If", "(<opaquelocktoken:nobody>)".to_string()),
+                (shorter, "Second-1200".to_string()),
+            ],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        let response = send(
+            &app,
+            "LOCK",
+            file,
+            &[("If", shown.clone()), (shorter, "Second-1200".to_string())],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(text(response)
+            .await
+            .contains("<D:timeout>Second-1200</D:timeout>"));
+
+        // Dropping the lock takes its token.
+        let wrong = [("Lock-Token", "<opaquelocktoken:nobody>".to_string())];
+        assert_eq!(
+            send(&app, "UNLOCK", file, &wrong, Body::empty())
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            send(&app, "UNLOCK", file, &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let right = [("Lock-Token", token.to_string())];
+        assert_eq!(
+            send(&app, "UNLOCK", file, &right, Body::empty())
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(&app, "UNLOCK", file, &right, Body::empty())
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(put(&app, file, &[], "three").await, StatusCode::NO_CONTENT);
+        let listing = text(
+            send(
+                &app,
+                "PROPFIND",
+                file,
+                &[("Depth", "0".to_string())],
+                Body::empty(),
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            listing.contains("<D:lockdiscovery></D:lockdiscovery>"),
+            "{listing}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lock_on_a_collection_reaches_its_members_one_level_below() {
+        let app = dav_app(Arc::new(MockDriver::new(None)));
+        assert_eq!(
+            send(&app, "MKCOL", "/dav/demo/dir", &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+        let token = take_lock(&app, "/dav/demo/dir", "1", "Second-36000").await;
+        let shown = [("If", format!("(<{}>)", token.trim_matches(['<', '>'])))];
+
+        // The collection, and what is one level below it.
+        assert_eq!(
+            put(&app, "/dav/demo/dir/x.txt", &[], "x").await,
+            StatusCode::LOCKED
+        );
+        assert_eq!(
+            put(&app, "/dav/demo/dir/x.txt", &shown, "x").await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            put(&app, "/dav/demo/outside.txt", &[], "o").await,
+            StatusCode::CREATED
+        );
+        let response = send(
+            &app,
+            "LOCK",
+            "/dav/demo/dir/x.txt",
+            &[("Depth", "0".to_string())],
+            Body::from(LOCKINFO),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::LOCKED);
+
+        // Two levels below is out of its reach, once the level between exists.
+        assert_eq!(
+            send(&app, "MKCOL", "/dav/demo/dir/sub", &shown, Body::empty())
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            put(&app, "/dav/demo/dir/sub/y.txt", &[], "y").await,
+            StatusCode::CREATED
+        );
+
+        // Taking all of it away takes a locked member with it.
+        assert_eq!(
+            send(&app, "DELETE", "/dav/demo/dir", &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::LOCKED
+        );
+
+        // The time asked for is capped at an hour.
+        let response = send(
+            &app,
+            "LOCK",
+            "/dav/demo/dir",
+            &[
+                ("If", shown[0].1.clone()),
+                ("Timeout", "Infinite".to_string()),
+            ],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            text(response)
+                .await
+                .contains("<D:timeout>Second-3600</D:timeout><D:locktoken>"),
+            "{}",
+            shown[0].1
+        );
+        let listing = text(
+            send(
+                &app,
+                "PROPFIND",
+                "/dav/demo/dir",
+                &[("Depth", "0".to_string())],
+                Body::empty(),
+            )
+            .await,
+        )
+        .await;
+        assert!(listing.contains("<D:depth>1</D:depth>"), "{listing}");
+        assert!(
+            listing.contains("<D:lockroot><D:href>/dav/demo/dir/</D:href></D:lockroot>"),
+            "{listing}"
+        );
+
+        let right = [("Lock-Token", token.to_string())];
+        assert_eq!(
+            send(&app, "UNLOCK", "/dav/demo/dir", &right, Body::empty())
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            put(&app, "/dav/demo/dir/z.txt", &[], "z").await,
+            StatusCode::CREATED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_move_needs_the_tokens_of_what_it_takes_away_and_what_it_replaces() {
+        let app = dav_app(Arc::new(MockDriver::new(None)));
+        for (name, content) in [("a.txt", "a"), ("b.txt", "b")] {
+            let uri = format!("/dav/demo/{name}");
+            assert_eq!(put(&app, &uri, &[], content).await, StatusCode::CREATED);
+        }
+        let held_b = take_lock(&app, "/dav/demo/b.txt", "0", "Second-600").await;
+        let held_a = take_lock(&app, "/dav/demo/a.txt", "0", "Second-600").await;
+        let bare = |held: &str| held.trim_matches(['<', '>']).to_string();
+        let to_b = ("Destination", "/dav/demo/b.txt".to_string());
+        let shown = |held: &str| ("If", format!("(<{}>)", bare(held)));
+
+        // The destination's lock has to be shown too.
+        let response = send(
+            &app,
+            "MOVE",
+            "/dav/demo/a.txt",
+            std::slice::from_ref(&to_b),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::LOCKED);
+        // A token named for a resource its lock is not on holds nothing.
+        let response = send(
+            &app,
+            "MOVE",
+            "/dav/demo/a.txt",
+            &[to_b.clone(), shown(&held_b)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        let response = send(
+            &app,
+            "MOVE",
+            "/dav/demo/a.txt",
+            &[to_b.clone(), shown(&held_a)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::LOCKED);
+        // Each token named for the resource its lock is on.
+        let both = (
+            "If",
+            format!(
+                "(<{}>) </dav/demo/b.txt> (<{}>)",
+                bare(&held_a),
+                bare(&held_b)
+            ),
+        );
+        let response = send(
+            &app,
+            "MOVE",
+            "/dav/demo/a.txt",
+            &[to_b.clone(), both],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            text(send(&app, "GET", "/dav/demo/b.txt", &[], Body::empty()).await).await,
+            "a"
+        );
+
+        // A lock stays where it was taken: it does not follow the resource that moved away,
+        // and what took that resource's place is covered by it.
+        assert_eq!(
+            put(&app, "/dav/demo/b.txt", &[], "x").await,
+            StatusCode::LOCKED
+        );
+        let to_c = ("Destination", "/dav/demo/c.txt".to_string());
+        let response = send(
+            &app,
+            "MOVE",
+            "/dav/demo/b.txt",
+            &[to_c, shown(&held_b)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            put(&app, "/dav/demo/c.txt", &[], "c").await,
+            StatusCode::NO_CONTENT
+        );
+
+        // A copy only reads its source, and writes its destination.
+        let to_d = ("Destination", "/dav/demo/d.txt".to_string());
+        let response = send(&app, "COPY", "/dav/demo/c.txt", &[to_d], Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            put(&app, "/dav/demo/d.txt", &[], "d").await,
+            StatusCode::NO_CONTENT
+        );
+        let response = send(
+            &app,
+            "COPY",
+            "/dav/demo/c.txt",
+            std::slice::from_ref(&to_b),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::LOCKED);
+        let tagged = ("If", format!("</dav/demo/b.txt> (<{}>)", bare(&held_b)));
+        let response = send(
+            &app,
+            "COPY",
+            "/dav/demo/c.txt",
+            &[to_b, tagged],
+            Body::empty(),
+        )
+        .await;
+        // The place was empty since the move took its resource away.
+        assert_eq!(response.status(), StatusCode::CREATED);
+        // What arrived there is covered by the lock that stayed on it.
+        assert_eq!(
+            put(&app, "/dav/demo/b.txt", &[], "x").await,
+            StatusCode::LOCKED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lock_on_what_is_not_there_brings_it_into_being_empty() {
+        let app = dav_app(Arc::new(MockDriver::new(None)));
+        let response = send(
+            &app,
+            "LOCK",
+            "/dav/demo/new.txt",
+            &[("Depth", "0".to_string())],
+            Body::from(LOCKINFO),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let empty = send(&app, "GET", "/dav/demo/new.txt", &[], Body::empty()).await;
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert_eq!(empty.headers()[header::CONTENT_LENGTH], "0");
+        assert_eq!(
+            put(&app, "/dav/demo/new.txt", &[], "x").await,
+            StatusCode::LOCKED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lock_goes_again_when_nothing_can_be_brought_into_being() {
+        let driver = Arc::new(MockDriver::new(None));
+        driver.refuse_writes(true);
+        let app = dav_app(Arc::clone(&driver));
+        let response = send(
+            &app,
+            "LOCK",
+            "/dav/demo/new.txt",
+            &[("Depth", "0".to_string())],
+            Body::from(LOCKINFO),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // Nothing is left behind: neither a resource nor the lock on it.
+        driver.refuse_writes(false);
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/new.txt", &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            put(&app, "/dav/demo/new.txt", &[], "x").await,
+            StatusCode::CREATED
+        );
+        let listing = send(
+            &app,
+            "PROPFIND",
+            "/dav/demo/new.txt",
+            &[("Depth", "0".to_string())],
+            Body::empty(),
+        )
+        .await;
+        let listing = text(listing).await;
+        assert!(
+            listing.contains("<D:lockdiscovery></D:lockdiscovery>"),
+            "{listing}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_if_header_is_a_condition_on_whatever_the_method() {
+        let app = dav_app(Arc::new(MockDriver::new(None)));
+        assert_eq!(
+            put(&app, "/dav/demo/f.txt", &[], "0123456789").await,
+            StatusCode::CREATED
+        );
+
+        // The entity tag of the resource decides.
+        let holds = [("If", "([\"etag-10\"])".to_string())];
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/f.txt", &holds, Body::empty())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let stale = [("If", "([\"etag-1\"])".to_string())];
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/f.txt", &stale, Body::empty())
+                .await
+                .status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        let either = [("If", "([\"etag-1\"]) ([\"etag-10\"])".to_string())];
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/f.txt", &either, Body::empty())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let negated = [("If", "(Not [\"etag-1\"])".to_string())];
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/f.txt", &negated, Body::empty())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // A token nobody holds does not hold, and a header not written as the standard has it
+        // is refused outright.
+        let nobody = [("If", "(<opaquelocktoken:nobody>)".to_string())];
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/f.txt", &nobody, Body::empty())
+                .await
+                .status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        let broken = [("If", "(<opaquelocktoken:nobody>".to_string())];
+        assert_eq!(
+            send(&app, "GET", "/dav/demo/f.txt", &broken, Body::empty())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_options_ignores_if_header_and_read_only_blocks_writes() {
+        let auth = GatewayAuth::new(Some(x_disk_spec::SecretString::new("dav-token")));
+        let vfs = Arc::new(VfsService::new());
+        let driver = Arc::new(MockDriver::new(None));
+        driver
+            .write(
+                &VfsPath::parse("/secret.txt").unwrap(),
+                Bytes::from_static(b"hi"),
+            )
+            .await
+            .unwrap();
+        vfs.mount(VfsPath::parse("/demo").unwrap(), driver).unwrap();
+
+        let app = Router::new().nest_service(
+            "/dav",
+            webdav_router(
+                Arc::clone(&vfs),
+                WebDavConfig {
+                    mount_prefix: "/dav".to_string(),
+                    allow_direct_link: false,
+                    auth,
+                    read_only: false,
+                },
+            ),
+        );
+        // Unauthenticated OPTIONS with an If header must return 200 (not 412/400 oracle).
+        let opts = send(
+            &app,
+            "OPTIONS",
+            "/dav/demo/secret.txt",
+            &[("If", "([\"etag-2\"])".to_string())],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(opts.status(), StatusCode::OK);
+
+        // read_only WebDAV rejects mutations with 403 Forbidden.
+        let ro_app = Router::new().nest_service(
+            "/dav",
+            webdav_router(
+                vfs,
+                WebDavConfig {
+                    mount_prefix: "/dav".to_string(),
+                    allow_direct_link: false,
+                    auth: GatewayAuth::default(),
+                    read_only: true,
+                },
+            ),
+        );
+        for (method, uri) in [
+            ("PUT", "/dav/demo/new.txt"),
+            ("MKCOL", "/dav/demo/dir"),
+            ("DELETE", "/dav/demo/secret.txt"),
+            ("PROPPATCH", "/dav/demo/secret.txt"),
+        ] {
+            let res = send(&ro_app, method, uri, &[], Body::from("x")).await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+        }
+        assert_eq!(
+            send(&ro_app, "GET", "/dav/demo/secret.txt", &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn modified_at_ms_of_parses_utc_rfc3339_and_negative_rfc1123_offsets() {
+        let z = modified_at_ms_of("2026-12-07T12:00:00Z").unwrap();
+        let z_frac = modified_at_ms_of("2026-12-07T12:00:00.123Z").unwrap();
+        assert_eq!(z, z_frac);
+        let plus = modified_at_ms_of("2026-12-07T14:00:00+02:00").unwrap();
+        assert_eq!(z, plus);
+        let neg_rfc1123 = modified_at_ms_of("Mon, 07 Dec 2026 07:00:00 -0500").unwrap();
+        assert_eq!(z, neg_rfc1123);
+        let formatted = format_http_date(z).unwrap();
+        assert_eq!(formatted, "Mon, 07 Dec 2026 12:00:00 GMT");
+    }
+
+    #[test]
+    fn parse_destination_header_rejects_paths_outside_mount_prefix() {
+        assert!(parse_destination_header("HTTPS://example.com/dav/demo/a.txt", "/dav").is_ok());
+        assert!(parse_destination_header("http://example.com/other/a.txt", "/dav").is_err());
+        assert!(parse_destination_header("/dav2/demo/a.txt", "/dav").is_err());
     }
 }

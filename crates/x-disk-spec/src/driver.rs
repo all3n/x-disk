@@ -11,7 +11,7 @@ use crate::error::{VfsError, VfsResult};
 use crate::vfs::DriverCapabilities;
 
 const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
-const SECRET_REF_PREFIX: &str = "secret://";
+pub const SECRET_REF_PREFIX: &str = "secret://";
 
 /// Wrapper for sensitive credentials (tokens, keys, cookies) that never leaks raw values
 /// through `Debug` formatting or `Serialize` output.
@@ -297,6 +297,19 @@ impl DriverConfig {
         }
     }
 
+    /// Whether one of the credential fields is the secret `key` stands for: the control plane
+    /// builds the mount again when that secret is saved again.
+    pub fn uses_secret(&self, key: &str) -> bool {
+        let uses = |secret: &SecretString| is_secret_ref(secret, key);
+        match self {
+            Self::S3(cfg) => uses(&cfg.secret_access_key),
+            Self::GDrive(cfg) => uses(&cfg.client_secret) || uses(&cfg.refresh_token),
+            Self::Baidu(cfg) => uses(&cfg.secret_key) || uses(&cfg.refresh_token),
+            Self::Quark(cfg) => uses(&cfg.cookie),
+            Self::Memory(_) | Self::Local(_) => false,
+        }
+    }
+
     /// Exports a UI-safe configuration JSON for form pre-filling:
     /// non-secret fields and `secret://<key>` references are preserved verbatim,
     /// while raw inline secrets are blanked and listed in `redacted_secret_fields`.
@@ -422,6 +435,15 @@ fn merge_secret(incoming: &SecretString, existing: &SecretString) -> SecretStrin
     }
 }
 
+/// Whether `secret` is the reference to the secret `key` stands for.
+pub(crate) fn is_secret_ref(secret: &SecretString, key: &str) -> bool {
+    secret
+        .expose_secret()
+        .strip_prefix(SECRET_REF_PREFIX)
+        .map(str::trim)
+        == Some(key)
+}
+
 pub(crate) async fn resolve_secret_field<F, Fut>(
     secret: &SecretString,
     resolver: &F,
@@ -534,7 +556,8 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
-            },
+        supports_set_mtime: false,
+    },
             supports_proxy: false,
             setup_guide: Some(DriverSetupGuide {
                 summary: "零配置内存临时存储源，适合功能演示、WebDAV 联调与自动化测试。".to_string(),
@@ -559,6 +582,7 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: local_drive_ignores_case,
+                supports_set_mtime: true,
             },
             supports_proxy: false,
             setup_guide: Some(DriverSetupGuide {
@@ -585,7 +609,8 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
-            },
+        supports_set_mtime: false,
+    },
             supports_proxy: true,
             setup_guide: Some(DriverSetupGuide {
                 summary: "通过 Apache OpenDAL S3 驱动接入 Cloudflare R2、AWS S3 或本地 MinIO，支持 302 预签名直链。".to_string(),
@@ -612,7 +637,8 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
-            },
+        supports_set_mtime: false,
+    },
             supports_proxy: true,
             setup_guide: Some(DriverSetupGuide {
                 summary: "使用 OAuth 2.0 Refresh Token 自动轮换凭据接入 Google Drive，配合 moka 缓存降低 API 配额消耗。".to_string(),
@@ -653,7 +679,8 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
-            },
+        supports_set_mtime: false,
+    },
             supports_proxy: true,
             setup_guide: Some(DriverSetupGuide {
                 summary: "原生 Rust 百度网盘驱动：使用开放平台 OAuth2 Refresh Token，强制走 Proxy Stream 注入固定 User-Agent 并按 4–8 MB 并发 Range 分块拉取以缓解单连接限速。".to_string(),
@@ -698,7 +725,8 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
-            },
+        supports_set_mtime: false,
+    },
             supports_proxy: true,
             setup_guide: Some(DriverSetupGuide {
                 summary: "原生 Rust 夸克网盘驱动：支持定时 Cookie 心跳保活与失效告警，强制走 Proxy Stream 补齐 Referer / Cookie 头，适配视频拖动播放。".to_string(),

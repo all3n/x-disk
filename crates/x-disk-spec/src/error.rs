@@ -25,8 +25,13 @@ pub enum VfsError {
     InvalidRange { offset: u64, size: u64 },
     #[error("upstream rate limited")]
     RateLimited { retry_after_secs: Option<u64> },
+    /// The gateway's own check of the caller did not pass (section 9 of `vfs-semantics.md`).
     #[error("authentication expired: {0}")]
     AuthExpired(String),
+    /// The drive would not take the credentials it was given any more: the mount has to be
+    /// authorized again. It is the drive's answer, so it is not the caller's `401`.
+    #[error("drive credentials expired: {0}")]
+    CredentialExpired(String),
     #[error("unsupported operation: {0}")]
     Unsupported(String),
     #[error("storage backend error: {0}")]
@@ -48,6 +53,7 @@ impl VfsError {
             Self::InvalidRange { .. } => "VFS_INVALID_RANGE",
             Self::RateLimited { .. } => "VFS_RATE_LIMITED",
             Self::AuthExpired(_) => "VFS_AUTH_EXPIRED",
+            Self::CredentialExpired(_) => "VFS_CREDENTIAL_EXPIRED",
             Self::Unsupported(_) => "VFS_UNSUPPORTED",
             Self::Backend(_) => "VFS_BACKEND_ERROR",
             Self::Internal(_) => "VFS_INTERNAL_ERROR",
@@ -64,6 +70,7 @@ impl VfsError {
             Self::InvalidRange { .. } => 416,
             Self::RateLimited { .. } => 429,
             Self::AuthExpired(_) => 401,
+            Self::CredentialExpired(_) => 502,
             Self::Unsupported(_) => 501,
             Self::Backend(_) => 502,
             Self::Internal(_) => 500,
@@ -86,4 +93,25 @@ pub struct ApiError {
     pub code: String,
     pub message: String,
     pub trace_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gateway's own check and the drive's are told apart, by code and by status: a client
+    /// that is shown `401` asks for a password, and no password of the gateway's would help.
+    #[test]
+    fn an_expired_drive_credential_is_not_the_caller_s_401() {
+        let drive = VfsError::CredentialExpired("baidu errno 110".to_string());
+        assert_eq!(drive.code(), "VFS_CREDENTIAL_EXPIRED");
+        assert_eq!(drive.http_status_code(), 502);
+        let caller = VfsError::AuthExpired("invalid API token".to_string());
+        assert_eq!(caller.code(), "VFS_AUTH_EXPIRED");
+        assert_eq!(caller.http_status_code(), 401);
+
+        let body = drive.to_api_error(Some("trace-1".to_string()));
+        assert_eq!(body.code, "VFS_CREDENTIAL_EXPIRED");
+        assert_eq!(body.message, "drive credentials expired: baidu errno 110");
+    }
 }

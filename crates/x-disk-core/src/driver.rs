@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::{stream::BoxStream, StreamExt};
 use x_disk_spec::{
-    BlockCacheStats, DriverCapabilities, DriverConfig, DriverKind, EntryMeta, ProxyProfile,
-    ReadRange, VfsError, VfsResult,
+    BlockCacheStats, CredentialStatus, DriverCapabilities, DriverConfig, DriverKind, EntryMeta,
+    ProxyProfile, ReadRange, SecretString, VfsError, VfsResult,
 };
 
 use crate::path::VfsPath;
@@ -85,6 +85,46 @@ pub trait StorageDriver: Send + Sync {
     /// Drops any internal metadata / identity caches so subsequent operations revalidate against
     /// the backend. Invoked by the VFS forced-refresh path; stateless drivers may keep the default.
     async fn invalidate_cache(&self) {}
+
+    /// Begins what the driver does in the background. The VFS calls it when the driver is
+    /// mounted, and nothing calls it for a driver that is only built; what it began ends with
+    /// the driver (`vfs-semantics.md`, section 15).
+    fn start(&self) {}
+
+    /// Names where the driver hands a credential its drive replaced in place of one it was
+    /// built with, for the process to keep. Called before [`start`](Self::start).
+    fn set_credential_sink(&self, _sink: Arc<dyn CredentialSink>) {}
+
+    /// What the drive said of the credentials the driver is given, for the control plane;
+    /// `None` for a drive that is given none (`vfs-semantics.md`, section 15).
+    fn credentials(&self) -> Option<CredentialStatus> {
+        None
+    }
+
+    /// Sets the modified time of `path`, for the callers that carry it with their content.
+    /// The gateways call it only when [`DriverCapabilities::supports_set_mtime`] says the
+    /// drive keeps one; what a caller is told when it does not is the gateway's own answer,
+    /// which is to accept the request and drop it (section 4).
+    async fn set_mtime(&self, path: &VfsPath, modified_at_ms: i64) -> VfsResult<()> {
+        let _ = (path, modified_at_ms);
+        Err(VfsError::Unsupported(
+            "the drive does not keep a modified time that is set".to_string(),
+        ))
+    }
+
+    /// Asks the drive whether it takes the credentials the driver was built with. The control
+    /// plane asks before it puts a freshly built driver in place of a running one
+    /// (`vfs-semantics.md`, section 15): a drive that refuses them is `CredentialExpired`, and
+    /// a driver that is given none has nothing to ask.
+    async fn check_credentials(&self) -> VfsResult<()> {
+        Ok(())
+    }
+}
+
+/// Where a driver hands a credential its drive replaced in place of one it was built with.
+pub trait CredentialSink: Send + Sync {
+    /// The drive replaced the credential of the mount's configuration field `field` by `value`.
+    fn rotated(&self, field: &str, value: SecretString);
 }
 
 /// Abstract factory invoked by the control plane (`x-disk-api`) to instantiate

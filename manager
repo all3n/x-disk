@@ -460,7 +460,7 @@ cmd_test_db() {
 
 cmd_deps_check() {
   # 协议层只向下依赖 x-disk-spec / x-disk-core，不得触达驱动层；新增协议 crate 时加入此列表。
-  local protocol_crates="x-disk-proto-webdav x-disk-proto-fuse"
+  local protocol_crates="x-disk-proto-webdav x-disk-proto-fuse x-disk-proto-smb x-disk-proto-nfs"
   local crate tree
   for crate in $protocol_crates; do
     tree="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p "$crate" -e normal)"

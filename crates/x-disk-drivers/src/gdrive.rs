@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -15,18 +15,18 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::RwLock;
 use tracing::debug;
-use x_disk_core::{ByteStream, StorageDriver, VfsPath};
+use x_disk_core::{ByteStream, CredentialSink, StorageDriver, VfsPath};
 use x_disk_spec::{
-    DriverCapabilities, DriverKind, EntryKind, EntryMeta, GDriveDriverConfig, ProxyProfile,
-    ReadRange, SecretString, VfsError, VfsResult,
+    CredentialStatus, DriverCapabilities, DriverKind, EntryKind, EntryMeta, GDriveDriverConfig,
+    ProxyProfile, ReadRange, VfsError, VfsResult,
 };
 
 use crate::opendal_adapter::{map_opendal_err, OpenDalDriver};
-use crate::proxy::build_http_client;
+use crate::proxy::{build_http_client, request_failed};
 use crate::spool::{spool_body, StagingFile};
+use crate::token::{send_again, TokenManager, TokenProvider};
 
 const DEFAULT_GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
-const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 /// Base URL of the Google Drive v3 REST API.
 const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 /// `File` fields requested for entries created or rewritten natively.
@@ -46,140 +46,6 @@ const LISTED_CHILDREN_TTL: Duration = Duration::from_secs(5 * 60);
 const RESUMABLE_CHUNK: usize = 8 * 1024 * 1024;
 /// How often one piece of a resumable upload is sent when Drive answers with a hiccup.
 const RESUMABLE_ATTEMPTS: usize = 3;
-
-#[derive(Debug, Clone)]
-struct CachedToken {
-    access_token: String,
-    expires_at: Instant,
-}
-
-#[derive(Debug, Deserialize)]
-struct OAuthTokenResponse {
-    access_token: String,
-    #[serde(default = "default_expires_in")]
-    expires_in: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct OAuthErrorResponse {
-    error: Option<String>,
-    error_description: Option<String>,
-}
-
-fn default_expires_in() -> u64 {
-    3600
-}
-
-/// Manages Google OAuth 2.0 access token caching and automatic refresh-token rotation.
-pub struct OAuthTokenManager {
-    client_id: String,
-    client_secret: SecretString,
-    refresh_token: SecretString,
-    token_endpoint: String,
-    http: Client,
-    cached: RwLock<Option<CachedToken>>,
-}
-
-impl OAuthTokenManager {
-    /// Creates a token manager targeting the standard Google OAuth 2.0 token endpoint.
-    pub fn from_config(cfg: &GDriveDriverConfig) -> Self {
-        Self::with_endpoint(cfg, DEFAULT_GOOGLE_TOKEN_ENDPOINT)
-    }
-
-    /// Creates a token manager targeting a custom OAuth 2.0 token endpoint (useful for tests).
-    pub fn with_endpoint(cfg: &GDriveDriverConfig, token_endpoint: impl Into<String>) -> Self {
-        Self::with_endpoint_and_client(cfg, token_endpoint, Client::new())
-    }
-
-    /// Creates a token manager targeting `token_endpoint` using an explicit `reqwest::Client`.
-    pub fn with_endpoint_and_client(
-        cfg: &GDriveDriverConfig,
-        token_endpoint: impl Into<String>,
-        http: Client,
-    ) -> Self {
-        Self {
-            client_id: cfg.client_id.clone(),
-            client_secret: cfg.client_secret.clone(),
-            refresh_token: cfg.refresh_token.clone(),
-            token_endpoint: token_endpoint.into(),
-            http,
-            cached: RwLock::new(None),
-        }
-    }
-
-    /// Returns a valid OAuth 2.0 access token, refreshing it automatically when expired or absent.
-    pub async fn access_token(&self) -> VfsResult<String> {
-        {
-            let guard = self.cached.read().await;
-            if let Some(tok) = &*guard {
-                if Instant::now() + TOKEN_REFRESH_MARGIN < tok.expires_at {
-                    return Ok(tok.access_token.clone());
-                }
-            }
-        }
-        self.force_refresh().await
-    }
-
-    /// Invalidates any cached access token and exchanges the refresh token for a fresh one.
-    pub async fn force_refresh(&self) -> VfsResult<String> {
-        let mut guard = self.cached.write().await;
-        if let Some(tok) = &*guard {
-            if Instant::now() + TOKEN_REFRESH_MARGIN < tok.expires_at {
-                return Ok(tok.access_token.clone());
-            }
-        }
-
-        let resp = self
-            .http
-            .post(&self.token_endpoint)
-            .form(&[
-                ("client_id", self.client_id.as_str()),
-                ("client_secret", self.client_secret.expose_secret()),
-                ("refresh_token", self.refresh_token.expose_secret()),
-                ("grant_type", "refresh_token"),
-            ])
-            .send()
-            .await
-            .map_err(|e| VfsError::Backend(format!("oauth token request failed: {e}")))?;
-
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| VfsError::Backend(format!("oauth token body read failed: {e}")))?;
-
-        if !status.is_success() {
-            let parsed = serde_json::from_str::<OAuthErrorResponse>(&body).ok();
-            let err_code = parsed.as_ref().and_then(|e| e.error.as_deref());
-            if status.as_u16() == 401 || err_code == Some("invalid_grant") {
-                return Err(VfsError::AuthExpired(
-                    parsed
-                        .and_then(|e| e.error_description)
-                        .unwrap_or_else(|| "Google OAuth refresh token expired".to_string()),
-                ));
-            }
-            return Err(VfsError::Backend(format!(
-                "oauth token endpoint returned HTTP {status}"
-            )));
-        }
-
-        let parsed: OAuthTokenResponse = serde_json::from_str(&body)
-            .map_err(|e| VfsError::Backend(format!("invalid oauth token JSON: {e}")))?;
-        let ttl = Duration::from_secs(parsed.expires_in);
-        let entry = CachedToken {
-            access_token: parsed.access_token.clone(),
-            expires_at: Instant::now() + ttl,
-        };
-        *guard = Some(entry);
-        Ok(parsed.access_token)
-    }
-
-    /// Clears the in-memory cached token so the next request triggers a fresh exchange.
-    pub async fn invalidate(&self) {
-        let mut guard = self.cached.write().await;
-        *guard = None;
-    }
-}
 
 /// Per-path Google Drive identity and metadata (path is relative to the mount root).
 #[derive(Debug, Clone)]
@@ -271,7 +137,7 @@ struct DriveSizeOnly {
 pub struct GDriveDriver {
     id: String,
     root_folder_id: Option<String>,
-    token_manager: OAuthTokenManager,
+    token_manager: TokenManager,
     /// Drive API base URL; only overridden by tests pointing at a mock server.
     api_base: String,
     /// Upload endpoint that belongs to `api_base` (Drive splits metadata and media endpoints).
@@ -337,9 +203,9 @@ impl GDriveDriver {
         Ok(Self {
             id: id.into(),
             root_folder_id: cfg.root_folder_id.clone(),
-            token_manager: OAuthTokenManager::with_endpoint_and_client(
-                cfg,
-                token_endpoint,
+            token_manager: TokenManager::new(
+                TokenProvider::google(cfg, token_endpoint),
+                cfg.refresh_token.clone(),
                 http.clone(),
             ),
             api_base,
@@ -351,7 +217,10 @@ impl GDriveDriver {
                 .max_capacity(NATIVE_ENTRY_CAPACITY)
                 .time_to_live(NATIVE_ENTRY_TTL)
                 .build(),
-            dir_children: Cache::builder().time_to_live(LISTED_CHILDREN_TTL).build(),
+            dir_children: Cache::builder()
+                .max_capacity(16_000)
+                .time_to_live(LISTED_CHILDREN_TTL)
+                .build(),
         })
     }
 
@@ -408,9 +277,9 @@ impl GDriveDriver {
     {
         let driver = self.operator().await?;
         match op(driver).await {
-            Err(VfsError::AuthExpired(_)) | Err(VfsError::PermissionDenied(_)) => {
+            Err(VfsError::CredentialExpired(_)) | Err(VfsError::PermissionDenied(_)) => {
                 self.token_manager.invalidate().await;
-                let fresh_token = self.token_manager.force_refresh().await?;
+                let fresh_token = self.token_manager.access_token().await?;
                 let retry_driver = self.build_operator(&fresh_token)?;
                 *self.operator.write().await = Some((fresh_token, Arc::clone(&retry_driver)));
                 op(retry_driver).await
@@ -540,15 +409,20 @@ impl GDriveDriver {
                     .header(reqwest::header::CONTENT_LENGTH, content_length)
                     .body(payload.into_body());
             }
-            let resp = request
-                .send()
-                .await
-                .map_err(|e| VfsError::Backend(format!("google drive request failed: {e}")))?;
-            if refreshed || !matches!(resp.status().as_u16(), 401 | 403) {
+            // A read means the same when it is sent again: it is, while the drive is too busy.
+            let resp = if method == reqwest::Method::GET {
+                send_again(request, "google drive request").await?
+            } else {
+                request
+                    .send()
+                    .await
+                    .map_err(|e| request_failed("google drive request failed", e))?
+            };
+            if refreshed || resp.status().as_u16() != 401 {
                 return Ok(resp);
             }
+            // The loop asks for the token again, and so gets a new one.
             self.token_manager.invalidate().await;
-            self.token_manager.force_refresh().await?;
             refreshed = true;
         }
     }
@@ -562,7 +436,7 @@ impl GDriveDriver {
         }
         resp.bytes()
             .await
-            .map_err(|e| VfsError::Backend(format!("google drive response body failed: {e}")))
+            .map_err(|e| request_failed("google drive response body failed", e))
     }
 
     /// Decodes the `File` resource a successful create, upload or rewrite answers with.
@@ -915,7 +789,7 @@ impl GDriveDriver {
             let file = self.store_at(&target, path, Bytes::new()).await?;
             return self.finish_write(&target, path, file).await;
         }
-        let session = self.open_session(&target, size).await?;
+        let session = self.open_session(&target, path, size).await?;
         let file = self
             .upload_resumable(&session, path, &mut body, size)
             .await?;
@@ -1008,7 +882,12 @@ impl GDriveDriver {
     }
 
     /// Opens a resumable upload session for `total` bytes at the target and returns its URI.
-    async fn open_session(&self, target: &WriteTarget<'_>, total: u64) -> VfsResult<String> {
+    async fn open_session(
+        &self,
+        target: &WriteTarget<'_>,
+        path: &VfsPath,
+        total: u64,
+    ) -> VfsResult<String> {
         let query = [
             ("uploadType", "resumable"),
             ("fields", DRIVE_FILE_FIELDS),
@@ -1028,7 +907,7 @@ impl GDriveDriver {
             // A rewrite needs no metadata; an empty patch body is still a JSON document.
             Some(entry) => {
                 let url = format!("{}/files/{}", self.upload_base, entry.id);
-                self.session_uri(reqwest::Method::PATCH, &url, &query, &headers, "{}")
+                self.session_uri(reqwest::Method::PATCH, &url, &query, &headers, "{}", path)
                     .await
             }
             None => {
@@ -1043,6 +922,7 @@ impl GDriveDriver {
                     &query,
                     &headers,
                     &metadata.to_string(),
+                    path,
                 )
                 .await
             }
@@ -1057,6 +937,7 @@ impl GDriveDriver {
         query: &[(&str, &str)],
         headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
         metadata: &str,
+        path: &VfsPath,
     ) -> VfsResult<String> {
         let resp = self
             .send_with_token(
@@ -1075,7 +956,7 @@ impl GDriveDriver {
             .map(str::to_string);
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(drive_error(status, &body, &VfsPath::root()));
+            return Err(drive_error(status, &body, path));
         }
         location.ok_or_else(|| {
             VfsError::Backend(
@@ -1519,9 +1400,9 @@ fn escape_drive_query(name: &str) -> String {
 fn drive_error(status: reqwest::StatusCode, body: &str, path: &VfsPath) -> VfsError {
     match status.as_u16() {
         404 => VfsError::NotFound(path.to_string()),
-        401 => {
-            VfsError::AuthExpired("google drive rejected the access token (HTTP 401)".to_string())
-        }
+        401 => VfsError::CredentialExpired(
+            "google drive rejected the access token (HTTP 401)".to_string(),
+        ),
         403 if is_drive_rate_limited(body) => VfsError::RateLimited {
             retry_after_secs: None,
         },
@@ -1573,6 +1454,7 @@ impl StorageDriver for GDriveDriver {
             supports_write: true,
             supports_range_read: true,
             case_insensitive: false,
+            supports_set_mtime: false,
         }
     }
 
@@ -1653,6 +1535,22 @@ impl StorageDriver for GDriveDriver {
         self.delete_native(path).await
     }
 
+    fn start(&self) {
+        self.token_manager.renew_ahead();
+    }
+
+    fn set_credential_sink(&self, sink: Arc<dyn CredentialSink>) {
+        self.token_manager.set_sink(sink);
+    }
+
+    fn credentials(&self) -> Option<CredentialStatus> {
+        Some(self.token_manager.credentials())
+    }
+
+    async fn check_credentials(&self) -> VfsResult<()> {
+        self.token_manager.check().await
+    }
+
     async fn invalidate_cache(&self) {
         self.drop_operator().await;
         self.entries.invalidate_all();
@@ -1680,52 +1578,7 @@ mod tests {
 
     use super::*;
     use crate::spool::test_support::{assert_staging_removed, staging_files};
-
-    #[tokio::test]
-    async fn oauth_token_manager_fetches_caches_and_rotates_via_local_mock() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let app = Router::new()
-            .route(
-                "/token",
-                post(|State(cnt): State<Arc<AtomicUsize>>| async move {
-                    let n = cnt.fetch_add(1, Ordering::SeqCst) + 1;
-                    (
-                        StatusCode::OK,
-                        Json(serde_json::json!({
-                            "access_token": format!("access-tok-{n}"),
-                            "expires_in": 3600
-                        })),
-                    )
-                }),
-            )
-            .with_state(Arc::clone(&counter));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock oauth");
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let cfg = GDriveDriverConfig {
-            client_id: "cid".to_string(),
-            client_secret: SecretString::new("csecret"),
-            refresh_token: SecretString::new("rtoken"),
-            root_folder_id: None,
-        };
-        let mgr = OAuthTokenManager::with_endpoint(&cfg, format!("http://{addr}/token"));
-
-        assert_eq!(mgr.access_token().await.unwrap(), "access-tok-1");
-        assert_eq!(mgr.access_token().await.unwrap(), "access-tok-1");
-        assert_eq!(counter.load(Ordering::SeqCst), 1);
-
-        mgr.invalidate().await;
-        assert_eq!(mgr.access_token().await.unwrap(), "access-tok-2");
-        assert_eq!(counter.load(Ordering::SeqCst), 2);
-
-        server.abort();
-    }
+    use x_disk_spec::SecretString;
 
     /// Routes OpenDAL's hard-coded `googleapis.com` requests to a local mock server.
     #[derive(Clone)]
@@ -1867,6 +1720,9 @@ mod tests {
         copies: Arc<AtomicUsize>,
         /// Answers the next session piece with a `503` and keeps nothing of it.
         fail_next_piece: Arc<AtomicBool>,
+        /// Answers this many more reads, and this many more changes, with a `503`.
+        busy_reads: Arc<AtomicUsize>,
+        busy_writes: Arc<AtomicUsize>,
         /// Origin the URIs of upload sessions point back at.
         origin: Arc<Mutex<String>>,
     }
@@ -1990,6 +1846,24 @@ mod tests {
                 .lock()
                 .await
                 .push(format!("{} {target}", req.method()));
+        }
+        // Too busy to answer, for as long as `busy_reads` or `busy_writes` says.
+        let busy = if req.method() == axum::http::Method::GET {
+            &drive.busy_reads
+        } else {
+            &drive.busy_writes
+        };
+        if busy
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": { "message": "busy" } })),
+            )
+                .into_response();
         }
         next.run(req).await
     }
@@ -3162,6 +3036,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_the_drive_was_too_busy_for_is_sent_again_and_a_change_is_not() {
+        let (driver, drive) = mock_gdrive_driver_with(HashMap::new()).await;
+        driver.token_manager.seed("g-tok", 3600).await;
+
+        // Too busy once: the listing is asked for again, and the caller sees none of it.
+        drive.busy_reads.store(1, Ordering::SeqCst);
+        assert!(driver.list(&VfsPath::root()).await.unwrap().is_empty());
+        let (_, _, answered, _) = drive.counts();
+        assert_eq!(answered, 1, "answered once");
+        let asked = drive
+            .requests()
+            .await
+            .iter()
+            .filter(|line| line.starts_with("GET /drive/v3/files"))
+            .count();
+        assert_eq!(asked, 2, "asked twice");
+
+        // A change is not made again: it may have been taken.
+        drive.busy_writes.store(1, Ordering::SeqCst);
+        let error = driver
+            .mkdir(&VfsPath::parse("/dir").unwrap())
+            .await
+            .expect_err("the drive stayed too busy");
+        assert!(matches!(error, VfsError::Backend(_)), "{error}");
+        let made = drive
+            .requests()
+            .await
+            .iter()
+            .filter(|line| line.starts_with("POST /drive/v3/files"))
+            .count();
+        assert_eq!(made, 1, "made once");
+    }
+
+    #[tokio::test]
     async fn gdrive_routes_oauth_and_drive_api_traffic_through_the_bound_proxy() {
         let (proxy_port, proxy_log) = spawn_mock_proxy().await;
         let profile = ProxyProfile {
@@ -3201,10 +3109,7 @@ mod tests {
 
         // 2) Drive API traffic issued by the OpenDAL operator uses the very same proxy.
         proxy_log.lock().await.clear();
-        *driver.token_manager.cached.write().await = Some(CachedToken {
-            access_token: "g-tok".to_string(),
-            expires_at: Instant::now() + Duration::from_secs(3600),
-        });
+        driver.token_manager.seed("g-tok", 3600).await;
         let error = driver
             .list(&VfsPath::root())
             .await
@@ -3482,5 +3387,100 @@ mod tests {
                 .unwrap(),
             Bytes::from_static(b"leaf")
         );
+    }
+
+    #[tokio::test]
+    async fn gdrive_failures_never_carry_credentials() {
+        use crate::test_support::{refused_address, serve};
+
+        const SECRET: &str = "SENTINEL-7f3a";
+
+        // The token endpoint answers; every other call is hung up on.
+        let base = serve(Arc::new(|request: &str| {
+            if !request.starts_with("POST /token") {
+                return None;
+            }
+            Some(
+                serde_json::json!({
+                    "access_token": format!("{SECRET}-ACCESS"),
+                    "expires_in": 3600
+                })
+                .to_string(),
+            )
+        }))
+        .await;
+
+        // Every credential is a sentinel, so that one is recognized wherever it shows up.
+        let cfg = GDriveDriverConfig {
+            client_id: format!("{SECRET}-CLIENT"),
+            client_secret: SecretString::new(format!("{SECRET}-SECRET")),
+            refresh_token: SecretString::new(format!("{SECRET}-REFRESH")),
+            root_folder_id: None,
+        };
+        let offline = TokenManager::new(
+            TokenProvider::google(&cfg, refused_address().await),
+            cfg.refresh_token.clone(),
+            reqwest::Client::new(),
+        );
+        let mut failures = vec![offline.access_token().await.map(|_| ())];
+
+        let dead = refused_address().await;
+        let http = reqwest::Client::new();
+        let half_online = GDriveDriver::with_components(
+            "gdrive-half-online",
+            &cfg,
+            format!("{base}/token"),
+            dead,
+            http.clone(),
+            HttpClient::with(MockGoogleFetcher {
+                inner: http,
+                base: base.clone(),
+            }),
+        )
+        .unwrap();
+        let root = VfsPath::parse("/").unwrap();
+        let file = VfsPath::parse("/clip.bin").unwrap();
+        let mut more = vec![
+            half_online.list(&root).await.map(|_| ()),
+            half_online.stat(&file).await.map(|_| ()),
+            half_online
+                .read_range(
+                    &file,
+                    ReadRange {
+                        offset: 0,
+                        length: Some(10),
+                    },
+                )
+                .await
+                .map(|_| ()),
+            half_online
+                .write(&file, Bytes::from_static(b"0123456789"))
+                .await
+                .map(|_| ()),
+            half_online
+                .mkdir(&VfsPath::parse("/dir").unwrap())
+                .await
+                .map(|_| ()),
+        ];
+        failures.append(&mut more);
+
+        let mut texts = Vec::new();
+        for failure in failures {
+            let error = failure.expect_err("a call against this Drive must fail");
+            let text = error.to_string();
+            eprintln!("{text}");
+            assert!(!text.contains(SECRET), "{text}");
+            // OpenDAL describes its own failures itself; the native calls do not name addresses.
+            if text.contains("google drive request failed") {
+                assert!(!text.contains("127.0.0.1"), "{text}");
+            }
+            texts.push(text);
+        }
+        for expected in ["google oauth request failed", "google drive request failed"] {
+            assert!(
+                texts.iter().any(|text| text.contains(expected)),
+                "no failure from {expected}"
+            );
+        }
     }
 }

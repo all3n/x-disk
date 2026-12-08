@@ -4,7 +4,9 @@
 //! Reads take the proxy-stream route, so they go through the block cache when one is inserted;
 //! writes are staged in a local file and uploaded as a whole when the application flushes or
 //! closes the file; the metadata macOS Finder writes next to every file is answered here and
-//! never reaches a drive.
+//! never reaches a drive. What is staged is told to the VFS, so every gateway of the process
+//! sees a file as its last edit left it, and nothing that is deleted comes back
+//! (`vfs-semantics.md`, section 12).
 //!
 //! The kernel side is `unifuse`: rfuse3 on Linux and macOS, WinFsp on Windows. Without a working
 //! FUSE platform [`check_environment`] says what is missing, and the other gateways of x-disk
@@ -12,7 +14,6 @@
 
 pub mod fs;
 mod preflight;
-mod spool;
 
 pub use fs::{FuseOptions, VfsFuse};
 pub use preflight::{check_environment, Environment};
@@ -26,6 +27,7 @@ use std::{path::Path, sync::Arc};
 use std::time::Duration;
 
 use unifuse::{MountOptions as PlatformOptions, UniFuseHost};
+use x_disk_cache::sweep_leftovers;
 use x_disk_core::VfsService;
 
 /// The name the platform shows for the mount.
@@ -89,6 +91,9 @@ pub async fn mount(
     mounts: &MountOptions,
 ) -> Result<(), String> {
     check_mount_point(target)?;
+    // The mount never hears that it is over (`UniFuseFilesystem::destroy` is not called), so
+    // the staging files of mounts that ended are swept here, by the next one.
+    sweep_leftovers(&options.spool_dir).await;
     let fs = VfsFuse::new(vfs, options.clone());
     let platform = PlatformOptions {
         fs_name: FILESYSTEM_NAME.to_owned(),
@@ -101,7 +106,7 @@ pub async fn mount(
     // The platform reports its own failures at once; one that says nothing is not waited on for good.
     #[cfg(unix)]
     let result = {
-        let before = device_of(target);
+        let before = device_of(target).await;
         tokio::select! {
             result = &mut session => result,
             mounted = mounted_within(target, before, MOUNT_TIMEOUT) => match mounted {
@@ -127,7 +132,7 @@ pub async fn mount(
 async fn mounted_within(target: &Path, before: Option<u64>, limit: Duration) -> Result<(), ()> {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
-        if let (Some(now), Some(before)) = (device_of(target), before) {
+        if let (Some(now), Some(before)) = (device_of(target).await, before) {
             if now != before {
                 return Ok(());
             }
@@ -141,10 +146,10 @@ async fn mounted_within(target: &Path, before: Option<u64>, limit: Duration) -> 
 
 /// The device a path lives on.
 #[cfg(unix)]
-fn device_of(path: &Path) -> Option<u64> {
+async fn device_of(path: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
 
-    std::fs::metadata(path).ok().map(|meta| meta.dev())
+    tokio::fs::metadata(path).await.ok().map(|meta| meta.dev())
 }
 
 #[cfg(test)]
@@ -195,7 +200,7 @@ mod tests {
             let started = Instant::now();
             let limit = Duration::from_millis(300);
             assert_eq!(
-                mounted_within(dir.path(), device_of(dir.path()), limit).await,
+                mounted_within(dir.path(), device_of(dir.path()).await, limit).await,
                 Err(())
             );
             assert!(
@@ -207,7 +212,7 @@ mod tests {
         #[tokio::test]
         async fn a_directory_on_another_device_than_before_is_mounted_on() {
             let dir = tempfile::TempDir::new().expect("a temp dir");
-            let before = device_of(dir.path()).map(|dev| dev + 1);
+            let before = device_of(dir.path()).await.map(|dev| dev + 1);
             assert_eq!(
                 mounted_within(dir.path(), before, Duration::from_secs(5)).await,
                 Ok(())

@@ -6,6 +6,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard, PoisonError,
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -35,6 +36,42 @@ struct Drive {
     read_only: bool,
     /// Fail uploads, the way an outage would.
     fail_uploads: AtomicBool,
+    /// Fail deletes, the way an outage would.
+    fail_deletes: AtomicBool,
+    /// Keeps every upload in progress until a test lets it finish.
+    gate: Mutex<Option<Arc<UploadGate>>>,
+}
+
+/// Lets a test keep an upload of the drive in progress.
+#[derive(Default)]
+struct UploadGate {
+    /// Uploads that reached the drive.
+    entered: AtomicUsize,
+    open: AtomicBool,
+}
+
+impl UploadGate {
+    fn hold(&self) {
+        self.open.store(false, Ordering::SeqCst);
+    }
+
+    /// Called by the drive in place of finishing an upload.
+    async fn pass(&self) {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        while !self.open.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    async fn wait_entered(&self) {
+        while self.entered.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    fn release(&self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Drive {
@@ -58,7 +95,17 @@ impl Drive {
             served: AtomicUsize::new(0),
             read_only: false,
             fail_uploads: AtomicBool::new(false),
+            fail_deletes: AtomicBool::new(false),
+            gate: Mutex::new(None),
         }
+    }
+
+    /// Holds the uploads of this drive from now on; the gate lets them go again.
+    fn hold_uploads(&self) -> Arc<UploadGate> {
+        let gate = Arc::new(UploadGate::default());
+        gate.hold();
+        *self.gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&gate));
+        gate
     }
 
     fn objects(&self) -> MutexGuard<'_, BTreeMap<String, Node>> {
@@ -130,6 +177,7 @@ impl StorageDriver for Drive {
             supports_write: !self.read_only,
             supports_range_read: true,
             case_insensitive: false,
+            supports_set_mtime: false,
         }
     }
 
@@ -195,6 +243,14 @@ impl StorageDriver for Drive {
         if self.fail_uploads.load(Ordering::SeqCst) {
             return Err(VfsError::Backend("the drive is unreachable".to_owned()));
         }
+        let gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
         let mut objects = self.objects();
         let parent = path.parent().unwrap_or_else(VfsPath::root);
         match objects.get(parent.as_str()) {
@@ -257,6 +313,9 @@ impl StorageDriver for Drive {
         self.hit(&self.calls);
         self.hit(&self.writes);
         self.refuse_changes(path)?;
+        if self.fail_deletes.load(Ordering::SeqCst) {
+            return Err(VfsError::Backend("the drive is unreachable".to_owned()));
+        }
         let mut objects = self.objects();
         if !objects.contains_key(path.as_str()) {
             return Err(missing(path));
@@ -320,6 +379,7 @@ mod kernel {
     use unifuse::rfuse3_adapter::Rfuse3Adapter;
     use unifuse::{CompatSessionFs, MountContext, OpenFlags, SessionPathFs, ROOT_INODE};
     use x_disk_core::{VfsService, GATEWAY_CHUNK};
+    use x_disk_spec::ReadRoute;
 
     use super::*;
 
@@ -541,7 +601,12 @@ mod kernel {
         }
 
         fn open_handles(&self) -> usize {
-            lock(&self.fuse.handles).len()
+            lock(&self.fuse.open.handles).len()
+        }
+
+        /// The VFS behind the mount, the way the other gateways of the process reach it.
+        fn vfs(&self) -> Arc<VfsService> {
+            Arc::clone(&self.fuse.open.vfs)
         }
 
         fn staged_files(&self) -> Vec<String> {
@@ -1039,7 +1104,7 @@ mod kernel {
         assert_eq!(m.drive.content("/.DS_Store").unwrap(), b"finder state");
         assert_eq!(m.drive.content("/docs/._hello.txt").unwrap(), b"xattrs");
         // The answer the rename left ready for the platform goes with the next sweep.
-        m.fuse.sweep(Duration::ZERO);
+        m.fuse.open.sweep(Duration::ZERO);
         assert_eq!(m.open_handles(), 0);
         assert!(m.staged_files().is_empty());
     }
@@ -1121,9 +1186,9 @@ mod kernel {
             .expect("create");
         assert_eq!(m.open_handles(), 2);
         assert_eq!(m.staged_files().len(), 2);
-        m.fuse.sweep(UNSWEPT_CREATE);
+        m.fuse.open.sweep(UNSWEPT_CREATE);
         assert_eq!(m.open_handles(), 2, "nothing is a minute old yet");
-        m.fuse.sweep(Duration::ZERO);
+        m.fuse.open.sweep(Duration::ZERO);
         assert_eq!(m.open_handles(), 0);
         assert!(
             m.staged_files().is_empty(),
@@ -1223,5 +1288,349 @@ mod kernel {
         m.remove("drive/box", true).await.expect("rmdir");
         assert!(!m.drive.exists("/box"));
         assert!(!m.drive.exists("/box/new.txt"));
+    }
+
+    /// How long a change of the namespace is given to show that it waits for an upload.
+    const HELD: Duration = Duration::from_millis(300);
+
+    #[tokio::test]
+    async fn a_file_renamed_away_and_back_still_answers_its_handle_after_unlink() {
+        let m = mounted(drive(&[("/a.txt", "old")]), false).await;
+        let fh = m.open("drive/a.txt", O_WRONLY).await.expect("open");
+        m.rename("drive/a.txt", "drive/b.txt", 0)
+            .await
+            .expect("rename away");
+        m.rename("drive/b.txt", "drive/a.txt", 0)
+            .await
+            .expect("rename back");
+        let inode = m.inode("drive/a.txt").await;
+        m.remove("drive/a.txt", false)
+            .await
+            .expect("unlink while open");
+        // The platform asks about the file under the name it had when it was opened, at every
+        // flush of the handle; a name that is both former and current must not send that
+        // question round in circles.
+        m.flush(inode, fh)
+            .await
+            .expect("the handle of the unlinked file still flushes");
+        m.release(inode, fh).await.expect("release");
+        assert_eq!(m.drive.content("/a.txt"), None);
+        assert_eq!(m.drive.content("/b.txt"), None);
+    }
+
+    #[tokio::test]
+    async fn unlinking_waits_for_an_upload_in_flight() {
+        let m = mounted(drive(&[("/a.txt", "old")]), false).await;
+        let inode = m.inode("drive/a.txt").await;
+        let fh = m.open("drive/a.txt", O_WRONLY).await.expect("open");
+        m.write(fh, 0, b"new").await.expect("write");
+        let gate = m.drive.hold_uploads();
+        let (flushed, unlinked) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(m.flush(inode, fh), async {
+                gate.wait_entered().await;
+                let early = tokio::time::timeout(HELD, m.remove("drive/a.txt", false)).await;
+                assert!(early.is_err(), "the unlink did not wait for the upload");
+                gate.release();
+                m.remove("drive/a.txt", false).await
+            })
+        })
+        .await
+        .expect("neither call hangs");
+        flushed.expect("flush");
+        unlinked.expect("unlink");
+        assert_eq!(
+            m.drive.content("/a.txt"),
+            None,
+            "the upload in flight did not bring the file back"
+        );
+        m.release(inode, fh).await.expect("release");
+    }
+
+    #[tokio::test]
+    async fn unlinking_waits_for_the_upload_a_release_has_started() {
+        let m = mounted(drive(&[("/a.txt", "old")]), false).await;
+        let inode = m.inode("drive/a.txt").await;
+        let fh = m.open("drive/a.txt", O_WRONLY).await.expect("open");
+        m.write(fh, 0, b"new").await.expect("write");
+        let gate = m.drive.hold_uploads();
+        let (released, unlinked) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(m.release(inode, fh), async {
+                gate.wait_entered().await;
+                let early = tokio::time::timeout(HELD, m.remove("drive/a.txt", false)).await;
+                assert!(early.is_err(), "the unlink did not wait for the upload");
+                gate.release();
+                m.remove("drive/a.txt", false).await
+            })
+        })
+        .await
+        .expect("neither call hangs");
+        released.expect("release");
+        unlinked.expect("unlink");
+        assert_eq!(
+            m.drive.content("/a.txt"),
+            None,
+            "the upload a closing handle started did not bring the file back"
+        );
+        assert_eq!(m.open_handles(), 0);
+        assert!(m.staged_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn renaming_over_a_file_waits_for_its_upload_in_flight() {
+        let m = mounted(drive(&[("/a.txt", "new"), ("/b.txt", "old")]), false).await;
+        let inode = m.inode("drive/b.txt").await;
+        let editing = m.open("drive/b.txt", O_WRONLY).await.expect("open");
+        m.write(editing, 0, b"stale edits").await.expect("write");
+        let gate = m.drive.hold_uploads();
+        let (flushed, renamed) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(m.flush(inode, editing), async {
+                gate.wait_entered().await;
+                let early =
+                    tokio::time::timeout(HELD, m.rename("drive/a.txt", "drive/b.txt", 0)).await;
+                assert!(early.is_err(), "the rename did not wait for the upload");
+                gate.release();
+                m.rename("drive/a.txt", "drive/b.txt", 0).await
+            })
+        })
+        .await
+        .expect("neither call hangs");
+        flushed.expect("flush");
+        renamed.expect("rename");
+        assert_eq!(
+            m.drive.content("/b.txt").unwrap(),
+            b"new",
+            "the upload in flight did not write over the new file"
+        );
+        assert_eq!(m.drive.content("/a.txt"), None);
+        m.close(editing).await;
+        assert_eq!(m.drive.content("/b.txt").unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn a_refused_unlink_leaves_the_open_file_able_to_upload() {
+        let m = mounted(drive(&[("/a.txt", "old")]), false).await;
+        let fh = m.open("drive/a.txt", O_WRONLY).await.expect("open");
+        m.write(fh, 0, b"edited").await.expect("write");
+        m.drive.fail_deletes.store(true, Ordering::SeqCst);
+        refused(
+            m.remove("drive/a.txt", false).await,
+            FsError::Other(String::new()),
+        );
+        m.drive.fail_deletes.store(false, Ordering::SeqCst);
+        m.close(fh).await;
+        assert_eq!(
+            m.drive.content("/a.txt").unwrap(),
+            b"edited",
+            "a handle the drive refused to orphan still uploads its edits"
+        );
+    }
+
+    fn at(path: &str) -> VfsPath {
+        VfsPath::parse(path).expect("a VFS path")
+    }
+
+    /// What `vfs` gives for the whole of `path`.
+    async fn shown(vfs: &VfsService, path: &str) -> Bytes {
+        vfs.read_range(&at(path), ReadRange::full())
+            .await
+            .expect("read through the VFS")
+    }
+
+    /// The names and lengths `vfs` lists in `dir`, in order.
+    async fn listed(vfs: &VfsService, dir: &str) -> Vec<(String, u64)> {
+        let mut listed: Vec<(String, u64)> = vfs
+            .list(&at(dir))
+            .await
+            .expect("list through the VFS")
+            .into_iter()
+            .map(|meta| (meta.name, meta.size))
+            .collect();
+        listed.sort();
+        listed
+    }
+
+    #[tokio::test]
+    async fn what_the_mount_stages_is_what_every_gateway_sees() {
+        let m = mounted(drive(&[("/docs/a.txt", "old")]), false).await;
+        let vfs = m.vfs();
+        let a = m.open("drive/docs/a.txt", O_WRONLY).await.expect("open");
+        m.write(a, 0, b"edited").await.expect("write");
+        let fresh = m
+            .create("drive/fresh.txt", O_WRONLY | O_CREAT)
+            .await
+            .expect("create");
+        m.write(fresh, 0, b"new").await.expect("write");
+        // Not one of it reached the drive.
+        assert_eq!(m.drive.content("/docs/a.txt").unwrap(), b"old");
+        assert_eq!(m.drive.content("/fresh.txt"), None);
+
+        // Whoever asks the VFS, as the other gateways of the process do, finds what the mount
+        // staged: the length, the listing, the content.
+        let meta = vfs.stat(&at("/drive/docs/a.txt")).await.expect("stat");
+        assert_eq!((meta.kind, meta.size), (EntryKind::File, 6));
+        assert_eq!(
+            listed(&vfs, "/drive").await,
+            [("docs".to_owned(), 0), ("fresh.txt".to_owned(), 3)]
+        );
+        assert_eq!(shown(&vfs, "/drive/docs/a.txt").await, &b"edited"[..]);
+        assert_eq!(shown(&vfs, "/drive/fresh.txt").await, &b"new"[..]);
+        // A direct link would give what the drive holds: the read goes through the gateway.
+        assert_eq!(
+            vfs.resolve_read_route(&at("/drive/docs/a.txt"), true)
+                .await
+                .expect("the route"),
+            ReadRoute::ProxyStream
+        );
+
+        // Once the drive holds what was staged, that is what the VFS shows.
+        m.close(a).await;
+        m.close(fresh).await;
+        assert_eq!(m.drive.content("/docs/a.txt").unwrap(), b"edited");
+        assert_eq!(m.drive.content("/fresh.txt").unwrap(), b"new");
+        let meta = vfs.stat(&at("/drive/docs/a.txt")).await.expect("stat");
+        assert_eq!(meta.size, 6);
+        assert_eq!(shown(&vfs, "/drive/fresh.txt").await, &b"new"[..]);
+    }
+
+    #[tokio::test]
+    async fn a_write_through_the_vfs_replaces_what_the_mount_staged_for_good() {
+        let m = mounted(drive(&[("/a.txt", "old")]), false).await;
+        let vfs = m.vfs();
+        let fh = m.open("drive/a.txt", O_WRONLY).await.expect("open");
+        m.write(fh, 0, b"stale edit").await.expect("write");
+        assert_eq!(shown(&vfs, "/drive/a.txt").await, &b"stale edit"[..]);
+
+        // Another gateway replaces the file.
+        vfs.write(&at("/drive/a.txt"), Bytes::from_static(b"from the web"))
+            .await
+            .expect("write through the VFS");
+        assert_eq!(m.drive.content("/a.txt").unwrap(), b"from the web");
+        assert_eq!(shown(&vfs, "/drive/a.txt").await, &b"from the web"[..]);
+        assert_eq!(m.attr("drive/a.txt").await.size, 12);
+
+        // The handle still open on the old file uploads nothing over it whenever it closes.
+        m.close(fh).await;
+        assert_eq!(m.drive.content("/a.txt").unwrap(), b"from the web");
+        assert!(m.staged_files().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_delete_through_the_vfs_stops_the_mounts_edits_for_good() {
+        let m = mounted(drive(&[("/a.txt", "old")]), false).await;
+        let vfs = m.vfs();
+        let fh = m.open("drive/a.txt", O_WRONLY).await.expect("open");
+        m.write(fh, 0, b"edited").await.expect("write");
+        let fresh = m
+            .create("drive/fresh.txt", O_WRONLY | O_CREAT)
+            .await
+            .expect("create");
+        m.write(fresh, 0, b"half written").await.expect("write");
+
+        // Another gateway deletes both: one the drive holds, and one that is staged only.
+        vfs.delete(&at("/drive/a.txt")).await.expect("delete");
+        vfs.delete(&at("/drive/fresh.txt"))
+            .await
+            .expect("delete a file that is staged only");
+        assert_eq!(m.drive.content("/a.txt"), None);
+        assert_eq!(m.drive.content("/fresh.txt"), None);
+
+        // Whoever still holds the files finds them until they close, and nothing comes back.
+        assert_eq!(m.attr("drive/a.txt").await.size, 6);
+        assert_eq!(m.read(fh, 0, 100).await.expect("read"), b"edited");
+        m.close(fh).await;
+        m.close(fresh).await;
+        assert_eq!(
+            m.drive.content("/a.txt"),
+            None,
+            "the edit did not bring the file back"
+        );
+        assert_eq!(m.drive.content("/fresh.txt"), None);
+        m.missing("drive/a.txt").await;
+    }
+
+    #[tokio::test]
+    async fn a_rename_through_the_vfs_uploads_what_is_staged_and_the_handle_follows() {
+        let m = mounted(
+            drive(&[("/dir/x.txt", "old"), ("/dir/kept.txt", "kept")]),
+            false,
+        )
+        .await;
+        let vfs = m.vfs();
+        let fh = m.open("drive/dir/x.txt", O_WRONLY).await.expect("open");
+        m.write(fh, 0, b"saved").await.expect("write");
+
+        // Another gateway renames the file an application is editing.
+        vfs.rename(&at("/drive/dir/x.txt"), &at("/drive/y.txt"))
+            .await
+            .expect("rename through the VFS");
+        assert_eq!(
+            m.drive.content("/y.txt").unwrap(),
+            b"saved",
+            "what was staged went up first"
+        );
+        assert_eq!(m.drive.content("/dir/x.txt"), None);
+
+        // A platform that keeps asking under the old name finds the file where it is now.
+        assert_eq!(m.attr("drive/dir/x.txt").await.size, 5);
+        assert_eq!(m.attr("drive/y.txt").await.size, 5);
+
+        // The handle is at the new name: what is written through it lands there.
+        m.write(fh, 5, b"!").await.expect("write");
+        m.close(fh).await;
+        assert_eq!(m.drive.content("/y.txt").unwrap(), b"saved!");
+        assert_eq!(m.drive.content("/dir/x.txt"), None);
+    }
+
+    #[tokio::test]
+    async fn rename_onto_self_succeeds_and_rename_into_subtree_is_rejected_without_deleting() {
+        let m = mounted(drive(&[("/dir/sub/a.txt", "a")]), false).await;
+        m.fuse
+            .rename(Path::new("drive/dir"), Path::new("drive/dir"), 0)
+            .await
+            .expect("self rename");
+        assert!(m.drive.content("/dir/sub/a.txt").is_some());
+
+        let err = m
+            .fuse
+            .rename(Path::new("drive/dir"), Path::new("drive/dir/sub"), 0)
+            .await
+            .expect_err("cannot rename into own child");
+        assert!(
+            matches!(err, FsError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+            "{err:?}"
+        );
+        assert!(m.drive.content("/dir/sub/a.txt").is_some());
+    }
+
+    #[tokio::test]
+    async fn staged_mtime_survives_flush_and_read_only_mount_rejects_setattr_mtime() {
+        let m = mounted(drive(&[]), false).await;
+        let fh = m
+            .create("drive/timed.txt", O_WRONLY | O_CREAT)
+            .await
+            .expect("create");
+        m.write(fh, 0, b"payload").await.expect("write");
+        let target = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        m.fuse
+            .setattr(Path::new("drive/timed.txt"), None, None, Some(target), None)
+            .await
+            .expect("setattr mtime");
+        m.close(fh).await;
+        assert_eq!(
+            m.drive
+                .stat(&at("/timed.txt"))
+                .await
+                .unwrap()
+                .modified_at_ms,
+            Some(1_700_000_000_000)
+        );
+
+        let ro = mounted(drive(&[("/ro.txt", "hi")]), true).await;
+        let err = ro
+            .fuse
+            .setattr(Path::new("drive/ro.txt"), None, None, Some(target), None)
+            .await
+            .expect_err("read-only rejects mtime");
+        assert!(matches!(err, FsError::ReadOnly), "{err:?}");
     }
 }

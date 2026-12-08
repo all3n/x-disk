@@ -10,9 +10,11 @@ export interface TelemetryPoint {
 
 interface MetricsChartProps {
   points: TelemetryPoint[];
+  /** What the vertical axis counts; the series must share one unit for it to make sense. */
+  yAxisTitle?: string;
 }
 
-export function MetricsChart({ points }: MetricsChartProps) {
+export function MetricsChart({ points, yAxisTitle = "实时计数" }: MetricsChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<Chart | null>(null);
 
@@ -48,7 +50,7 @@ export function MetricsChart({ points }: MetricsChartProps) {
       },
       axis: {
         x: { title: false },
-        y: { title: "实时计数" },
+        y: { title: yAxisTitle },
       },
       legend: {
         color: { position: "top" },
@@ -63,7 +65,7 @@ export function MetricsChart({ points }: MetricsChartProps) {
     };
     // Initial mount creates the G2 instance; updates flow via changeData below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [yAxisTitle]);
 
   useEffect(() => {
     if (chartRef.current && points.length > 0) {

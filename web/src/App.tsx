@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   CloudServerOutlined,
   DashboardOutlined,
@@ -7,6 +7,7 @@ import {
   KeyOutlined,
   LockOutlined,
   PieChartOutlined,
+  WarningOutlined,
 } from "@ant-design/icons";
 import {
   Badge,
@@ -26,17 +27,22 @@ import {
   fetchAuthStatus,
   fetchHealth,
   fetchMounts,
+  fetchSystemStatus,
   loginWithToken,
   logoutSession,
   subscribeMetrics,
 } from "./api/client";
 import type {
   AuthStatusResponse,
+  CredentialEvent,
+  CredentialState,
   HealthResponse,
   MetricsSnapshot,
   MountInfo,
+  ServerStatus,
 } from "./api/types";
 import type { TelemetryPoint } from "./components/MetricsChart";
+import { splitDirtyVersion } from "./utils/format";
 import { FilesPage } from "./pages/FilesPage";
 import { MountsPage } from "./pages/MountsPage";
 import { ProxiesPage } from "./pages/ProxiesPage";
@@ -70,7 +76,14 @@ export function App() {
   const [mounts, setMounts] = useState<MountInfo[]>([]);
   const [latestMetric, setLatestMetric] = useState<MetricsSnapshot | null>(null);
   const [telemetryPoints, setTelemetryPoints] = useState<TelemetryPoint[]>([]);
+  const [resourcePoints, setResourcePoints] = useState<TelemetryPoint[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
+  // What each mount's drive last said of its credentials, so that a refusal is told once, and
+  // the mounts saved again with new credentials, to tell how the drive took them.
+  const toldCredentials = useRef(new Map<string, CredentialState | undefined>());
+  const waitingForTheDrive = useRef(new Set<string>());
+  // The build the gateway runs, for the version at the bottom of the sidebar.
+  const [systemStatus, setSystemStatus] = useState<ServerStatus | null>(null);
 
   const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const [tokenDraft, setTokenDraft] = useState("");
@@ -98,9 +111,10 @@ export function App() {
 
   const refreshGlobal = useCallback(async () => {
     try {
-      const [h, m] = await Promise.all([fetchHealth(), fetchMounts()]);
+      const [h, m, s] = await Promise.all([fetchHealth(), fetchMounts(), fetchSystemStatus()]);
       setHealth(h);
       setMounts(m);
+      setSystemStatus(s);
     } catch {
       setHealth(null);
     }
@@ -111,10 +125,45 @@ export function App() {
     void refreshAuth();
   }, [refreshGlobal, refreshAuth]);
 
+  // A mount's drive said something of its credentials: it is shown on the mount, a refusal
+  // the stream has not told before is said out loud, and a mount that was authorized again is
+  // told either way. What the stream tells when it opens is the state of things, not news.
+  const tellCredentials = useCallback((event: CredentialEvent, news: boolean) => {
+    const was = toldCredentials.current.get(event.mount_path);
+    toldCredentials.current.set(event.mount_path, event.credential?.state);
+    setMounts((prev) =>
+      prev.map((mount) =>
+        mount.mount_path === event.mount_path ? { ...mount, credential: event.credential } : mount
+      )
+    );
+    const said = event.credential?.reason ? `（${event.credential.reason}）` : "";
+    if (event.credential?.state === "expired" && was !== "expired") {
+      if (waitingForTheDrive.current.delete(event.mount_path)) {
+        message.error(`${event.mount_path}：网盘仍然拒绝新的凭据${said}`);
+      } else if (news) {
+        message.error(`${event.mount_path} 的凭据已失效${said}，请在「挂载管理」里重新授权`);
+      }
+    } else if (
+      event.credential?.state === "valid" &&
+      waitingForTheDrive.current.delete(event.mount_path)
+    ) {
+      message.success(`${event.mount_path}：网盘接受了新的凭据`);
+    }
+  }, []);
+
+  // The mount was saved again with new credentials: how the drive takes them is told once it
+  // says.
+  const authorizedAgain = useCallback((mountPath: string) => {
+    waitingForTheDrive.current.add(mountPath);
+  }, []);
+
   // Re-subscribed whenever the session changes: an unauthenticated stream is refused with 401.
   useEffect(() => {
+    // The stream tells of every mount before its first snapshot; that is not news.
+    let opened = false;
     const unsubscribe = subscribeMetrics(
       (snap) => {
+        opened = true;
         setSseConnected(true);
         setLatestMetric(snap);
         const label = new Date(snap.timestamp_ms).toLocaleTimeString("zh-CN", {
@@ -128,13 +177,21 @@ export function App() {
           ];
           return next.slice(-MAX_TELEMETRY_SAMPLES * 2);
         });
+        setResourcePoints((prev) =>
+          [
+            ...prev,
+            { time: label, metric: "进程内存 (MB)", value: snap.resources.memory_rss_bytes / 1048576 },
+            { time: label, metric: "进程 CPU (%)", value: snap.resources.cpu_percent },
+          ].slice(-MAX_TELEMETRY_SAMPLES * 2)
+        );
       },
       () => {
         setSseConnected(false);
-      }
+      },
+      (event) => tellCredentials(event, opened)
     );
     return unsubscribe;
-  }, [authRevision]);
+  }, [authRevision, tellCredentials]);
 
   const handleLogin = async () => {
     const trimmed = tokenDraft.trim();
@@ -181,6 +238,25 @@ export function App() {
   const needsLogin =
     authStatus?.auth_required === true && authStatus.authenticated === false;
 
+  // The tag when the build is on one, else what the build made of the tag, the commit and the
+  // version; until the gateway said which, the version the health check carries.
+  const build = systemStatus?.build ?? null;
+  // Mounts whose drive refused its credentials: nothing can be asked of them until they are
+  // authorized again.
+  const refusedMounts = mounts.filter((mount) => mount.credential?.state === "expired");
+  const { version, dirty } = splitDirtyVersion(build?.display ?? health?.version ?? "");
+  const versionDetails = build
+    ? [
+        build.commit ? `提交 ${build.commit}` : null,
+        build.tag ? `标签 ${build.tag}` : "尚无标签",
+        `构建于 ${build.built_at}`,
+        build.rustc,
+        build.target,
+      ]
+        .filter(Boolean)
+        .join("\n")
+    : undefined;
+
   return (
     <ConfigProvider
       locale={zhCN}
@@ -217,6 +293,19 @@ export function App() {
               </button>
             ))}
           </nav>
+
+          <div className="xd-sidebar-foot">
+            <Space size={4}>
+              <Typography.Text className="xd-mono xd-version" type="secondary" title={versionDetails}>
+                {version || "x-disk"}
+              </Typography.Text>
+              {dirty && (
+                <Tag color="warning" style={{ marginInlineEnd: 0 }}>
+                  dirty
+                </Tag>
+              )}
+            </Space>
+          </div>
         </aside>
 
         <header className="xd-header">
@@ -233,6 +322,16 @@ export function App() {
               <Tag color="cyan">DB: {health.database_kind}</Tag>
             )}
             <Tag color="blue">挂载: {mounts.length}</Tag>
+            {refusedMounts.length > 0 && (
+              <Button
+                size="small"
+                danger
+                icon={<WarningOutlined />}
+                onClick={() => setActiveTab("mounts")}
+              >
+                凭据失效: {refusedMounts.length}
+              </Button>
+            )}
           </Space>
 
           <Space>
@@ -294,8 +393,10 @@ export function App() {
               <OverviewPage
                 health={health}
                 mounts={mounts}
+                systemStatus={systemStatus}
                 latestMetric={latestMetric}
                 telemetryPoints={telemetryPoints}
+                resourcePoints={resourcePoints}
                 sseConnected={sseConnected}
               />
             </Suspense>
@@ -311,13 +412,19 @@ export function App() {
               key={`mounts-${authRevision}`}
               mounts={mounts}
               onRefreshMounts={refreshGlobal}
+              onAuthorizedAgain={authorizedAgain}
             />
           )}
           {authChecked && !needsLogin && activeTab === "proxies" && (
             <ProxiesPage key={`proxies-${authRevision}`} />
           )}
           {authChecked && !needsLogin && activeTab === "secrets" && (
-            <SecretsPage key={`secrets-${authRevision}`} />
+            <SecretsPage
+              key={`secrets-${authRevision}`}
+              onMountsChanged={() => {
+                void refreshGlobal();
+              }}
+            />
           )}
           {authChecked && !needsLogin && activeTab === "analytics" && (
             <Suspense fallback={<Spin />}>

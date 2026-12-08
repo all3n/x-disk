@@ -6,6 +6,7 @@
         "case_insensitive": false,
         "supports_direct_link": false,
         "supports_range_read": true,
+        "supports_set_mtime": false,
         "supports_write": true
       },
       "config_schema": {
@@ -42,6 +43,7 @@
         "case_insensitive": false,
         "supports_direct_link": false,
         "supports_range_read": true,
+        "supports_set_mtime": true,
         "supports_write": true
       },
       "config_schema": {
@@ -85,6 +87,7 @@
         "case_insensitive": false,
         "supports_direct_link": true,
         "supports_range_read": true,
+        "supports_set_mtime": false,
         "supports_write": true
       },
       "config_schema": {
@@ -167,6 +170,7 @@
         "case_insensitive": false,
         "supports_direct_link": false,
         "supports_range_read": true,
+        "supports_set_mtime": false,
         "supports_write": true
       },
       "config_schema": {
@@ -250,6 +254,7 @@
         "case_insensitive": false,
         "supports_direct_link": false,
         "supports_range_read": true,
+        "supports_set_mtime": false,
         "supports_write": true
       },
       "config_schema": {
@@ -363,6 +368,7 @@
         "case_insensitive": false,
         "supports_direct_link": false,
         "supports_range_read": true,
+        "supports_set_mtime": false,
         "supports_write": true
       },
       "config_schema": {

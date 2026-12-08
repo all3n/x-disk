@@ -35,7 +35,11 @@ interface SecretFormValues {
   description?: string;
 }
 
-export function SecretsPage() {
+interface SecretsPageProps {
+  onMountsChanged?: () => void;
+}
+
+export function SecretsPage({ onMountsChanged }: SecretsPageProps) {
   const [secrets, setSecrets] = useState<SecretSummary[]>([]);
   const [dbKind, setDbKind] = useState<DatabaseKind | null>(null);
   const [loading, setLoading] = useState(false);
@@ -76,8 +80,31 @@ export function SecretsPage() {
     try {
       const values = await form.validateFields();
       setSaving(true);
-      await putSecret(values.key.trim(), values.value, values.description);
-      message.success(`已加密保存密钥 ${values.key.trim()}`);
+      const key = values.key.trim();
+      const saved = await putSecret(key, values.value, values.description);
+      if (saved.mounts.length === 0) {
+        message.success(`已加密保存密钥 ${key}`);
+      } else {
+        // Every mount that takes a credential from the secret was built again on the new
+        // value, unless its drive refused it: say what became of each.
+        onMountsChanged?.();
+        message.open({
+          type: saved.mounts.some((mount) => !mount.rebuilt) ? "warning" : "success",
+          duration: 8,
+          content: (
+            <Space direction="vertical" size={0}>
+              <span>已加密保存密钥 {key}</span>
+              {saved.mounts.map((mount) => (
+                <span key={mount.mount_path}>
+                  {mount.rebuilt
+                    ? `${mount.mount_path} 已以新值重建${mount.reason ? `（未能核对：${mount.reason}）` : ""}`
+                    : `${mount.mount_path} 保持原样${mount.reason ? `：${mount.reason}` : ""}`}
+                </span>
+              ))}
+            </Space>
+          ),
+        });
+      }
       setModalOpen(false);
       form.resetFields();
       await loadSecrets();

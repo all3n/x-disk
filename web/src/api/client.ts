@@ -2,6 +2,7 @@ import type {
   ApiError,
   AuthStatusResponse,
   CreateMountPayload,
+  CredentialEvent,
   DriverSchemasResponse,
   EntryMeta,
   ExchangeCredentialCodeResponse,
@@ -12,10 +13,11 @@ import type {
   MountInfo,
   ParseCredentialFileResponse,
   ProxyListResponse,
+  PutSecretResponse,
   ProxySummary,
   PutProxyPayload,
   SecretListResponse,
-  SecretSummary,
+  ServerStatus,
 } from "./types";
 
 const TOKEN_STORAGE_KEY = "x_disk_api_token";
@@ -93,6 +95,11 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
 
 export function fetchHealth(): Promise<HealthResponse> {
   return apiFetch<HealthResponse>("/api/v1/health");
+}
+
+/** The gateway process, the machine it runs on and the build it is. */
+export function fetchSystemStatus(): Promise<ServerStatus> {
+  return apiFetch<ServerStatus>("/api/v1/system/status");
 }
 
 export function fetchAuthStatus(): Promise<AuthStatusResponse> {
@@ -186,8 +193,8 @@ export function putSecret(
   key: string,
   value: string,
   description?: string
-): Promise<SecretSummary> {
-  return apiFetch<SecretSummary>(`/api/v1/secrets/${encodeURIComponent(key)}`, {
+): Promise<PutSecretResponse> {
+  return apiFetch<PutSecretResponse>(`/api/v1/secrets/${encodeURIComponent(key)}`, {
     method: "PUT",
     body: JSON.stringify({
       value,
@@ -469,7 +476,8 @@ export async function davReadText(vfsPath: string): Promise<string> {
 
 export function subscribeMetrics(
   onMessage: (snap: MetricsSnapshot) => void,
-  onError?: () => void
+  onError?: () => void,
+  onCredential?: (event: CredentialEvent) => void
 ): () => void {
   const es = new EventSource("/api/v1/metrics/stream");
   const listener = (ev: MessageEvent<string>) => {
@@ -480,12 +488,23 @@ export function subscribeMetrics(
       // Ignore malformed frames.
     }
   };
+  // The same stream tells of a mount's credentials: every mount when it opens, then each
+  // time its drive's word about them changes.
+  const credentialListener = (ev: MessageEvent<string>) => {
+    try {
+      onCredential?.(JSON.parse(ev.data) as CredentialEvent);
+    } catch {
+      // Ignore malformed frames.
+    }
+  };
   es.addEventListener("metrics", listener as EventListener);
+  es.addEventListener("credential", credentialListener as EventListener);
   es.onerror = () => {
     onError?.();
   };
   return () => {
     es.removeEventListener("metrics", listener as EventListener);
+    es.removeEventListener("credential", credentialListener as EventListener);
     es.close();
   };
 }

@@ -18,10 +18,12 @@ use bytes::{Bytes, BytesMut};
 use futures::future::join_all;
 use moka::future::Cache;
 use tokio::sync::OnceCell;
-use x_disk_core::{BlockCacheObserver, ByteStream, DriverFactory, StorageDriver, VfsPath};
+use x_disk_core::{
+    BlockCacheObserver, ByteStream, CredentialSink, DriverFactory, StorageDriver, VfsPath,
+};
 use x_disk_spec::{
-    BlockCacheStats, DriverCapabilities, DriverConfig, DriverKind, EntryKind, EntryMeta,
-    ProxyProfile, ReadRange, VfsError, VfsResult,
+    BlockCacheStats, CredentialStatus, DriverCapabilities, DriverConfig, DriverKind, EntryKind,
+    EntryMeta, ProxyProfile, ReadRange, VfsError, VfsResult,
 };
 
 use crate::store::{block_key, file_id_of, BlockKey, BlockStore, FileId};
@@ -703,13 +705,34 @@ impl StorageDriver for ReadAheadCache {
         self.files.invalidate_all();
         self.inner.invalidate_cache().await;
     }
+
+    // What is asked of the mounted driver about its credentials reaches the drive's driver.
+    fn start(&self) {
+        self.inner.start();
+    }
+
+    fn set_credential_sink(&self, sink: Arc<dyn CredentialSink>) {
+        self.inner.set_credential_sink(sink);
+    }
+
+    fn credentials(&self) -> Option<CredentialStatus> {
+        self.inner.credentials()
+    }
+
+    async fn check_credentials(&self) -> VfsResult<()> {
+        self.inner.check_credentials().await
+    }
+
+    async fn set_mtime(&self, path: &VfsPath, modified_at_ms: i64) -> VfsResult<()> {
+        self.inner.set_mtime(path, modified_at_ms).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicI64};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
     use std::sync::MutexGuard;
 
     use tempfile::TempDir;
@@ -717,6 +740,7 @@ mod tests {
     use x_disk_core::conformance::{
         run_conformance_suite, run_copy_move_conformance, run_streaming_conformance,
     };
+    use x_disk_core::VfsService;
 
     use super::*;
 
@@ -858,6 +882,113 @@ mod tests {
         }
     }
 
+    /// A driver that notes what is asked of it about its credentials, and nothing else.
+    struct Noted {
+        starts: AtomicUsize,
+        asks: AtomicUsize,
+        sink: StdMutex<Option<Arc<dyn CredentialSink>>>,
+    }
+
+    #[async_trait]
+    impl StorageDriver for Noted {
+        fn driver_id(&self) -> &str {
+            "noted"
+        }
+
+        fn driver_kind(&self) -> DriverKind {
+            DriverKind::Memory
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+
+        async fn stat(&self, _path: &VfsPath) -> VfsResult<EntryMeta> {
+            Err(VfsError::NotFound("nothing here".to_string()))
+        }
+
+        async fn list(&self, _path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
+            Ok(vec![])
+        }
+
+        async fn read_range(&self, _path: &VfsPath, _range: ReadRange) -> VfsResult<Bytes> {
+            Ok(Bytes::new())
+        }
+
+        async fn write(&self, path: &VfsPath, _data: Bytes) -> VfsResult<EntryMeta> {
+            Err(VfsError::PermissionDenied(path.to_string()))
+        }
+
+        async fn mkdir(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
+            Err(VfsError::PermissionDenied(path.to_string()))
+        }
+
+        async fn delete(&self, path: &VfsPath) -> VfsResult<()> {
+            Err(VfsError::PermissionDenied(path.to_string()))
+        }
+
+        fn start(&self) {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn set_credential_sink(&self, sink: Arc<dyn CredentialSink>) {
+            *self.sink.lock().unwrap() = Some(sink);
+        }
+
+        async fn check_credentials(&self) -> VfsResult<()> {
+            self.asks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Rotations(StdMutex<Vec<(String, String)>>);
+
+    impl CredentialSink for Rotations {
+        fn rotated(&self, field: &str, value: x_disk_spec::SecretString) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((field.to_owned(), value.expose_secret().to_owned()));
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_asked_of_the_cache_about_a_driver_s_credentials_reaches_the_driver() {
+        let not_a_dir = tempfile::tempdir().expect("a temp dir");
+        let cache = BlockCache::open(CacheConfig::new(not_a_dir.path())).await;
+        let noted = Arc::new(Noted {
+            starts: AtomicUsize::new(0),
+            asks: AtomicUsize::new(0),
+            sink: StdMutex::new(None),
+        });
+        let mounted = cache.wrap(Arc::clone(&noted) as Arc<dyn StorageDriver>);
+
+        // The VFS asks the mounted driver, which is the cache: the driver begins all the same.
+        let vfs = VfsService::new();
+        vfs.mount(VfsPath::parse("/drive").unwrap(), mounted.clone())
+            .unwrap();
+        assert_eq!(noted.starts.load(Ordering::SeqCst), 1);
+
+        let rotations = Arc::new(Rotations::default());
+        mounted.set_credential_sink(Arc::clone(&rotations) as Arc<dyn CredentialSink>);
+        noted
+            .sink
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the driver was given the sink")
+            .rotated("refresh_token", x_disk_spec::SecretString::new("rt-1"));
+        assert_eq!(
+            *rotations.0.lock().unwrap(),
+            [("refresh_token".to_string(), "rt-1".to_string())]
+        );
+
+        // So is the question whether the drive takes the driver's credentials.
+        mounted.check_credentials().await.unwrap();
+        assert_eq!(noted.asks.load(Ordering::SeqCst), 1);
+    }
+
     #[async_trait]
     impl StorageDriver for Stub {
         fn driver_id(&self) -> &str {
@@ -874,6 +1005,7 @@ mod tests {
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: false,
+                supports_set_mtime: false,
             }
         }
 

@@ -16,6 +16,7 @@ export interface DriverCapabilities {
   supports_write: boolean;
   supports_range_read: boolean;
   case_insensitive: boolean;
+  supports_set_mtime?: boolean;
 }
 
 export interface JsonSchemaProperty {
@@ -24,6 +25,10 @@ export interface JsonSchemaProperty {
   default?: unknown;
   description?: string;
   $ref?: string;
+  /** The gateway exports a field that is a named type as a reference inside `allOf`. */
+  allOf?: JsonSchemaProperty[];
+  anyOf?: JsonSchemaProperty[];
+  oneOf?: JsonSchemaProperty[];
 }
 
 export interface JsonSchemaObject {
@@ -149,12 +154,32 @@ export interface AuthStatusResponse {
   auth_method: string | null;
 }
 
+/** What a mount's drive said of the credentials it is given (`vfs-semantics.md`, section 15). */
+export type CredentialState = "valid" | "expiring" | "expired" | "unknown";
+
+export interface CredentialStatus {
+  state: CredentialState;
+  /** Why the state is not `valid`, in the drive's words, when it said anything. */
+  reason?: string;
+  /** When the access token runs out, in milliseconds since the Unix epoch, when the drive said. */
+  expires_at_ms?: number;
+}
+
+/** What the credentials of a mount came to, told on the metrics stream whenever it changes. */
+export interface CredentialEvent {
+  mount_path: string;
+  /** Absent for a mount whose drive is given no credentials, and for one that is gone. */
+  credential?: CredentialStatus;
+}
+
 export interface MountInfo {
   mount_path: string;
   driver_kind: DriverKind;
   driver_id: string;
   proxy_id?: string | null;
   capabilities: DriverCapabilities;
+  /** Absent for a drive that is given no credentials. */
+  credential?: CredentialStatus;
 }
 
 export interface EntryMeta {
@@ -176,6 +201,20 @@ export interface SecretSummary {
   key: string;
   description: string | null;
   updated_at_ms: number;
+}
+
+/** What became of a mount that takes a credential from the secret that was saved. */
+export interface SecretMountUpdate {
+  mount_path: string;
+  /** Whether the mount now runs on the new value. */
+  rebuilt: boolean;
+  /** Why the mount was left as it was, or why the new value could not be checked first. */
+  reason?: string;
+}
+
+export interface PutSecretResponse extends SecretSummary {
+  /** Empty when no saved mount takes a credential from the secret. */
+  mounts: SecretMountUpdate[];
 }
 
 export interface SecretListResponse {
@@ -210,6 +249,59 @@ export interface MetricsSnapshot {
   cache_entry_count: number;
   /** Only there while the server runs with a cache directory. */
   block_cache?: BlockCacheStats;
+  resources: ResourceUsage;
+}
+
+/** How, when and from what the gateway binary was built. */
+export interface BuildInfo {
+  /** The version in the workspace Cargo.toml. */
+  version: string;
+  /** The tag; else the tag, how many commits past it and the commit; else the version and the commit. Ends in `-dirty` when the tree had uncommitted changes. */
+  display: string;
+  commit: string | null;
+  tag: string | null;
+  commits_since_tag: number | null;
+  dirty: boolean;
+  /** RFC 3339, in UTC. */
+  built_at: string;
+  rustc: string;
+  target: string;
+}
+
+/** The machine the gateway runs on. */
+export interface HostInfo {
+  os_name: string;
+  os_version: string;
+  kernel_version: string | null;
+  arch: string;
+  hostname: string | null;
+  cpu: string;
+  cpu_cores: number;
+  memory_total_bytes: number;
+}
+
+/** What the gateway process and its host are using; processor figures in percent of one processor. */
+export interface ResourceUsage {
+  uptime_ms: number;
+  memory_rss_bytes: number;
+  cpu_percent: number;
+  host_memory_used_bytes: number;
+  host_memory_total_bytes: number;
+  host_cpu_percent: number;
+}
+
+export interface ProcessInfo {
+  pid: number;
+  started_at_ms: number;
+  memory_virtual_bytes: number;
+  cpu_time_ms: number;
+  resources: ResourceUsage;
+}
+
+export interface ServerStatus {
+  build: BuildInfo;
+  host: HostInfo;
+  process: ProcessInfo;
 }
 
 export interface ApiError {
