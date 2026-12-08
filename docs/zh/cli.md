@@ -7,6 +7,42 @@
 
 ---
 
+## 0. 一键安装与自动升级 Wrapper
+
+在 macOS（`darwin-arm64` / `darwin-x86_64`）与 Linux（`linux-x86_64` / `linux-aarch64`）上，可直接通过官方安装脚本安装预编译 Release 包（含 `x-disk` 二进制与 `web/` 控制台资源）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/all3n/x-disk/main/scripts/install.sh | bash
+```
+
+### Wrapper 工作机制
+
+- **安装位置**：包装脚本安装在 `~/.local/bin/x-disk`（`X_DISK_BIN_DIR` 可改），多版本目录与 `current` 软链保存在 `~/.local/share/x-disk/`（`X_DISK_HOME` 可改）。
+- **自动检测与 SHA-256 校验**：默认开启（`X_DISK_AUTO_UPDATE=1`），每 24 小时（`X_DISK_UPDATE_INTERVAL=86400`）最多探测一次 GitHub Latest Release（短超时 2–4 秒，离线/限流时自动降级并继续执行本地已安装版本，所有更新日志输出到 `stderr` 不污染 `stdout`）；发现新版本时下载校验 `SHA256SUMS.txt` 后原子切换 `current` 并保留最近 1 个历史版本。
+- **内置 Web 控制台自动生效**：若未显式设置 `X_DISK_WEB_DIR`，Wrapper 会自动指向 `$X_DISK_HOME/current/web`，在任意目录执行 `x-disk serve` 即可访问控制台。
+
+### 手动升级、指定版本与卸载
+
+```bash
+# 仅检查是否有新版本（不修改本地文件）
+x-disk upgrade --check
+
+# 立即升级到最新 Release（或使用 x-disk self-update）
+x-disk upgrade
+
+# 安装/回退到指定 Tag 版本
+x-disk upgrade --version v0.1.0
+
+# 安装期直接指定版本或关闭自动更新
+X_DISK_VERSION=v0.1.0 X_DISK_AUTO_UPDATE=0 \
+  curl -fsSL https://raw.githubusercontent.com/all3n/x-disk/main/scripts/install.sh | bash
+
+# 卸载包装脚本及全部已下载版本
+x-disk self-uninstall
+```
+
+---
+
 ## 1. 命令总览
 
 `x-disk` 是集成了**服务端守护进程**、**本地挂载器**、**HTTP 远程管理客户端**及 **契约工具** 的单二进制程序：
@@ -262,4 +298,9 @@ x-disk mounts add-quark \
 | `X_DISK_SMB_PASSWORD` | SMB 密码（未设置时沿用 `X_DISK_API_TOKEN`） | - |
 | `X_DISK_SMB_READ_ONLY` | 是否开启 SMB 只读模式 | `false` |
 | `X_DISK_SMB_LEASES` | 是否开启 SMB 客户端租约读缓存 | `false` |
+| `X_DISK_BIN_DIR` | 一键安装脚本生成的 Wrapper 路径目录 | `~/.local/bin` |
+| `X_DISK_HOME` | 多版本二进制与 `current` 软链存放目录 | `~/.local/share/x-disk` |
+| `X_DISK_AUTO_UPDATE` | Wrapper 是否自动检测新版本（`1` 开启 / `0` 关闭） | `1` |
+| `X_DISK_UPDATE_INTERVAL` | Wrapper 自动检测最小间隔（秒） | `86400` |
+| `X_DISK_VERSION` | 安装期固定下载的 Release Tag（如 `v0.1.0`） | 最新 Release |
 | `RUST_LOG` | 日志过滤级别（如 `info`、`x_disk_drivers=debug`） | `info` |

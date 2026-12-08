@@ -164,3 +164,15 @@ X_DISK_TEST_MYSQL_URL="mysql://user:pass@127.0.0.1:3306/xdisk" ./manager test-db
 | `make web-install` / `make web-dev` / `make web-build` | `./manager web-*` | 前端依赖、热更新与打包 |
 | `make spec` | `./manager spec` | 导出 `specs/` 契约 |
 | `make check` | `./manager check` | 运行全部本地质量门禁（与 GitHub Actions `Gate` 一致） |
+
+---
+
+## 9. 发布多平台 Release（GitHub Actions）
+
+仓库 [.github/workflows/release.yml](../../.github/workflows/release.yml) 会在推送 `v*` 标签或手动触发 `workflow_dispatch` 时自动构建并发布多平台归档（当前覆盖 `darwin-arm64`、`darwin-x86_64`、`linux-x86_64`、`linux-aarch64`，含 `web/` 静态资源与 `SHA256SUMS.txt`）：
+
+```bash
+# 确认 CI 通过、Cargo.toml 版本与待发布版本一致后打 Tag 并推送
+git tag v0.1.0
+git push origin v0.1.0
+```

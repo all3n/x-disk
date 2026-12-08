@@ -1,5 +1,11 @@
 # x-disk
 
+[![Release](https://img.shields.io/github/v/release/all3n/x-disk?display_name=tag)](https://github.com/all3n/x-disk/releases)
+[![CI](https://github.com/all3n/x-disk/actions/workflows/ci.yml/badge.svg)](https://github.com/all3n/x-disk/actions/workflows/ci.yml)
+[![Release Workflow](https://github.com/all3n/x-disk/actions/workflows/release.yml/badge.svg)](https://github.com/all3n/x-disk/actions/workflows/release.yml)
+[![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./Cargo.toml)
+
 **简体中文** | [English](./README.en.md)
 
 基于 **Rust** 与 **Spec-Driven（契约驱动）** 的跨平台（Linux / macOS / Windows）多云统一存储网关。通过异步 VFS 内核与分块预读/写入暂存引擎，将多种云盘与本地存储统一映射为 **WebDAV**、**FUSE**、**SMB 2/3**、**NFSv3** 与 **Web 控制台** 入口。
@@ -44,9 +50,17 @@
 
 请根据你的使用方式选择对应入口：
 
-### 场景 A：使用 `x-disk` CLI（安装或编译后直接运行）
+### 场景 A：使用 `x-disk` CLI（一键安装与自动升级）
 
 > 完整命令、参数与各系统挂载前置条件请参阅 [x-disk CLI 使用指南](./docs/zh/cli.md)。
+
+0. **一键安装（macOS / Linux，带自动更新 Wrapper）**：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/all3n/x-disk/main/scripts/install.sh | bash
+```
+
+安装后 `~/.local/bin/x-disk` 是一个轻量级包装脚本：默认每 24 小时自动检测 GitHub Release 并完成 SHA-256 校验与原子升级，同时自动加载随包分发的 Web 控制台静态资源；也可手动运行 `x-disk upgrade` 或设置 `X_DISK_AUTO_UPDATE=0` 关闭自动检测。
 
 1. **启动服务端**（示例使用本地 SQLite + 控制面 Token + 块预读缓存 + SMB 共享）：
 

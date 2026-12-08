@@ -1,5 +1,11 @@
 # x-disk
 
+[![Release](https://img.shields.io/github/v/release/all3n/x-disk?display_name=tag)](https://github.com/all3n/x-disk/releases)
+[![CI](https://github.com/all3n/x-disk/actions/workflows/ci.yml/badge.svg)](https://github.com/all3n/x-disk/actions/workflows/ci.yml)
+[![Release Workflow](https://github.com/all3n/x-disk/actions/workflows/release.yml/badge.svg)](https://github.com/all3n/x-disk/actions/workflows/release.yml)
+[![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./Cargo.toml)
+
 [简体中文](./README.md) | **English**
 
 A cross-platform (Linux / macOS / Windows) multi-cloud unified storage gateway built with **Rust** and a **Spec-Driven** workflow. Through an asynchronous VFS core, block read-ahead caching, and a shared write-staging engine, `x-disk` exposes local and cloud storage uniformly over **WebDAV**, **FUSE**, **SMB 2/3**, **NFSv3**, and a **Web Console**.
@@ -44,9 +50,17 @@ To clearly separate end-user `x-disk` CLI workflows from repository development 
 
 Choose the workflow that matches how you are using `x-disk`:
 
-### Workflow A: End-User `x-disk` CLI
+### Workflow A: End-User `x-disk` CLI (One-Click Install & Auto-Upgrade)
 
 > See the [x-disk CLI User Guide](./docs/en/cli.md) for all subcommands, flags, and OS prerequisites.
+
+0. **One-click install (macOS / Linux, with self-updating wrapper)**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/all3n/x-disk/main/scripts/install.sh | bash
+```
+
+This installs a lightweight `~/.local/bin/x-disk` wrapper that checks GitHub Releases every 24 hours (with SHA-256 verification and atomic symlink switching) and automatically exports `X_DISK_WEB_DIR` for the bundled Web Console. Run `x-disk upgrade` to update manually, or set `X_DISK_AUTO_UPDATE=0` to disable automatic checks.
 
 1. **Start the server** (local SQLite + Bearer token + block cache + SMB 2/3 share):
 

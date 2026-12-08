@@ -163,3 +163,14 @@ The root [Makefile](../../Makefile) forwards common commands to `./manager`:
 | `make web-install` / `make web-dev` / `make web-build` | `./manager web-*` | Frontend deps, HMR dev server, production build |
 | `make spec` | `./manager spec` | Export `specs/` contracts |
 | `make check` | `./manager check` | Run all quality gates (mirrors GitHub Actions `Gate`) |
+
+---
+
+## 9. Publishing Multi-Platform Releases
+
+Pushing any `v*` tag (or running `workflow_dispatch`) triggers [.github/workflows/release.yml](../../.github/workflows/release.yml) to build the Web Console, compile native binaries for `darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, and `linux-aarch64`, generate `SHA256SUMS.txt`, and publish a GitHub Release:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```

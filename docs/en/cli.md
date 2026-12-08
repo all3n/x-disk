@@ -7,6 +7,42 @@ For repository development, `./manager` / `Makefile` workflows, Vite HMR debuggi
 
 ---
 
+## 0. One-Click Install & Self-Updating Wrapper
+
+On macOS (`darwin-arm64` / `darwin-x86_64`) and Linux (`linux-x86_64` / `linux-aarch64`), install prebuilt release archives (bundling both `x-disk` and `web/` static assets) with:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/all3n/x-disk/main/scripts/install.sh | bash
+```
+
+### How the Wrapper Works
+
+- **Layout**: Installs the wrapper script to `~/.local/bin/x-disk` (`X_DISK_BIN_DIR`) and versioned releases plus the `current` symlink under `~/.local/share/x-disk/` (`X_DISK_HOME`).
+- **Auto-update & SHA-256 verification**: Enabled by default (`X_DISK_AUTO_UPDATE=1`), checking GitHub's latest release at most once every 24 hours (`X_DISK_UPDATE_INTERVAL=86400`) with short timeouts (`2s` connect / `4s` total). Offline or rate-limited environments fail open cleanly and execute the existing binary immediately; status messages go strictly to `stderr`. New versions must pass `SHA256SUMS.txt` verification before atomically switching `current` (keeping 1 previous version).
+- **Automatic Web Console discovery**: Unless `X_DISK_WEB_DIR` is already set, the wrapper exports `X_DISK_WEB_DIR="$X_DISK_HOME/current/web"` so `x-disk serve` serves the UI from any working directory.
+
+### Manual Upgrade, Pinning & Uninstall
+
+```bash
+# Check for newer releases without modifying local files
+x-disk upgrade --check
+
+# Upgrade to the latest release immediately (alias: x-disk self-update)
+x-disk upgrade
+
+# Install or roll back to a specific tag
+x-disk upgrade --version v0.1.0
+
+# Pin a version at install time or disable automatic updates
+X_DISK_VERSION=v0.1.0 X_DISK_AUTO_UPDATE=0 \
+  curl -fsSL https://raw.githubusercontent.com/all3n/x-disk/main/scripts/install.sh | bash
+
+# Remove wrapper and all downloaded releases
+x-disk self-uninstall
+```
+
+---
+
 ## 1. Command Overview
 
 `x-disk` ships as a single binary combining the **gateway server**, **local directory mounter**, **HTTP control-plane CLI**, and **contract tooling**:
@@ -255,4 +291,9 @@ x-disk mounts add-quark \
 | `X_DISK_SMB_PASSWORD` | SMB password (falls back to `X_DISK_API_TOKEN`) | - |
 | `X_DISK_SMB_READ_ONLY` | Expose SMB share read-only | `false` |
 | `X_DISK_SMB_LEASES` | Enable SMB client read leases | `false` |
+| `X_DISK_BIN_DIR` | Directory where the wrapper script is installed | `~/.local/bin` |
+| `X_DISK_HOME` | Directory storing versioned releases and `current` symlink | `~/.local/share/x-disk` |
+| `X_DISK_AUTO_UPDATE` | Enable automatic update checks in wrapper (`1` on / `0` off) | `1` |
+| `X_DISK_UPDATE_INTERVAL` | Minimum seconds between automatic checks | `86400` |
+| `X_DISK_VERSION` | Explicit tag to install via `install.sh` (e.g. `v0.1.0`) | latest release |
 | `RUST_LOG` | Tracing filter (e.g., `info`, `x_disk_drivers=debug`) | `info` |

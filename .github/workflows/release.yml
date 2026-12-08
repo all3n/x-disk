@@ -1,0 +1,155 @@
+# Multi-platform release pipeline: triggered by pushing a `v*` tag (or manually via workflow_dispatch).
+# Builds the React web console once, compiles native `x-disk` binaries per platform, packages archives
+# with `web/` static assets, computes SHA256SUMS.txt, and publishes a GitHub Release.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag override (defaults to ref name)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build-web:
+    name: Build Web Console
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.10.0
+          run_install: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install and build web console
+        run: |
+          ./manager web-install
+          ./manager web-build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  build-binaries:
+    name: Build (${{ matrix.asset_target }})
+    needs: build-web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_target: darwin-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset_target: darwin-x86_64
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset_target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset_target: linux-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.asset_target }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Build release binary
+        run: cargo build --release --locked -p x-disk-cli --target ${{ matrix.target }}
+
+      - name: Package release archive
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          ASSET_TARGET: ${{ matrix.asset_target }}
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          PKG_DIR="x-disk-${TAG}-${ASSET_TARGET}"
+          rm -rf "dist/${PKG_DIR}"
+          mkdir -p "dist/${PKG_DIR}/web"
+          cp "target/${RUST_TARGET}/release/x-disk" "dist/${PKG_DIR}/x-disk"
+          chmod +x "dist/${PKG_DIR}/x-disk"
+          cp -R web/dist/. "dist/${PKG_DIR}/web/"
+          cp README.md README.en.md "dist/${PKG_DIR}/"
+          mkdir -p out
+          tar -C dist -czf "out/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_target }}
+          path: out/*.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: artifacts
+
+      - name: Generate SHA256SUMS.txt
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          (cd artifacts && sha256sum x-disk-*.tar.gz | sort -k2 > SHA256SUMS.txt)
+          cat artifacts/SHA256SUMS.txt
+          echo "RELEASE_TAG=${TAG}" >> "${GITHUB_ENV}"
+          if [[ "${TAG}" == *-* ]]; then
+            echo "IS_PRERELEASE=true" >> "${GITHUB_ENV}"
+          else
+            echo "IS_PRERELEASE=false" >> "${GITHUB_ENV}"
+          fi
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: x-disk ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          prerelease: ${{ env.IS_PRERELEASE }}
+          files: |
+            artifacts/x-disk-*.tar.gz
+            artifacts/SHA256SUMS.txt
