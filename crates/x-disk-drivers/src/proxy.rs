@@ -167,14 +167,19 @@ mod tests {
         let VfsError::Backend(text) = request_failed("baidu list failed", err) else {
             panic!("{what} is not a backend error");
         };
+        let expected_refusal =
+            std::io::Error::from(std::io::ErrorKind::ConnectionRefused).to_string();
         assert!(
             text.starts_with("baidu list failed: error sending request: "),
             "{what}: {text}"
         );
         assert!(
-            text.ends_with("Connection refused (os error 61)"),
+            text.ends_with(&expected_refusal)
+                || text.to_ascii_lowercase().contains("connection refused"),
             "{what}: {text}"
         );
+        assert!(!text.contains("SENTINEL"), "{what}: {text}");
+        assert!(!text.contains("127.0.0.1"), "{what}: {text}");
 
         assert_eq!(failures.len(), 4);
         for (what, err) in failures {

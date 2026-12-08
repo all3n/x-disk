@@ -5,12 +5,13 @@
 
 use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::warn;
 use x_disk_core::CredentialSink;
 use x_disk_spec::{
@@ -127,13 +128,24 @@ enum Last {
     Nothing,
     Renewed,
     /// The provider would not take the refresh token.
-    Refused,
+    Refused(String),
     /// The provider could not be asked, or did not answer well: `tries` times in a row, the
     /// last one at `at`.
     Failed {
         tries: u32,
         at: Instant,
     },
+}
+
+/// When `Kept::renew` may reuse the cached access token instead of asking the provider.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenewPolicy {
+    /// Foreground request: reuse as long as the token has more than `kept_for` left.
+    OnDemand,
+    /// Background proactive renewal: reuse only if the token has not yet reached 3/4 of its life.
+    Ahead,
+    /// Explicit credential check: always ask the provider.
+    Check,
 }
 
 /// What a provider answers, whether it grants a token or says why it does not.
@@ -178,11 +190,17 @@ impl TokenManager {
         self.kept.invalidate().await;
     }
 
+    /// Drops the access token only if it is still `stale`, avoiding wiping a fresher token
+    /// acquired concurrently by another caller.
+    pub async fn invalidate_if(&self, stale: &str) {
+        self.kept.invalidate_if(stale).await;
+    }
+
     /// Asks the provider whether it takes the refresh token the manager was built with. The
     /// control plane asks before the driver is mounted in place of a running one
     /// (`vfs-semantics.md`, section 15); what the provider rotates is handed over all the same.
     pub async fn check(&self) -> VfsResult<()> {
-        self.kept.renew().await.map(|_| ())
+        self.kept.renew(RenewPolicy::Check).await.map(|_| ())
     }
 
     /// What the drive said of the credentials, for the control plane.
@@ -247,6 +265,42 @@ impl TokenManager {
             other => other,
         }
     }
+
+    /// Runs `call` with the current access token, and once more with a fresh token if the drive
+    /// rejected that specific token, without clobbering a token concurrently refreshed by another
+    /// request.
+    pub async fn authorized_with_token<T, F, Fut>(&self, call: F) -> VfsResult<T>
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = VfsResult<T>>,
+    {
+        let token = self.access_token().await?;
+        match call(token.clone()).await {
+            Err(err @ VfsError::CredentialExpired(_)) => {
+                self.invalidate_if(&token).await;
+                if self.kept.last_is_refused() {
+                    return Err(err);
+                }
+                let fresh = self.access_token().await?;
+                call(fresh).await
+            }
+            other => other,
+        }
+    }
+}
+
+impl Drop for TokenManager {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .kept
+            .ahead
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+    }
 }
 
 impl Kept {
@@ -254,11 +308,21 @@ impl Kept {
         if let Some(token) = self.held().await {
             return Ok(token);
         }
-        self.renew().await
+        self.renew(RenewPolicy::OnDemand).await
     }
 
     async fn invalidate(&self) {
         *self.token.write().await = None;
+    }
+
+    async fn invalidate_if(&self, stale: &str) {
+        let mut token = self.token.write().await;
+        if token
+            .as_ref()
+            .is_some_and(|cached| cached.access_token == stale)
+        {
+            *token = None;
+        }
     }
 
     /// The access token while it is worth handing out.
@@ -272,11 +336,33 @@ impl Kept {
         }
     }
 
-    async fn renew(&self) -> VfsResult<String> {
+    /// The access token while it has not yet reached its proactive 3/4 renewal deadline.
+    async fn held_ahead(&self) -> Option<String> {
+        let token = self.token.read().await;
+        match token.as_ref() {
+            Some(token) if Instant::now() < ahead_due(token) => Some(token.access_token.clone()),
+            _ => None,
+        }
+    }
+
+    async fn renew(&self, policy: RenewPolicy) -> VfsResult<String> {
         // One at a time: whoever waited finds the token the one before it obtained.
         let _renewing = self.renewing.lock().await;
-        if let Some(token) = self.held().await {
-            return Ok(token);
+        if let Last::Refused(reason) = &*self.last.read().unwrap_or_else(PoisonError::into_inner) {
+            return Err(VfsError::CredentialExpired(reason.clone()));
+        }
+        match policy {
+            RenewPolicy::OnDemand => {
+                if let Some(token) = self.held().await {
+                    return Ok(token);
+                }
+            }
+            RenewPolicy::Ahead => {
+                if let Some(token) = self.held_ahead().await {
+                    return Ok(token);
+                }
+            }
+            RenewPolicy::Check => {}
         }
 
         let refresh_token = self.refresh_token.read().await.clone();
@@ -288,7 +374,8 @@ impl Kept {
                     error = %said,
                     "the drive would not renew the access token; the mount has to be authorized again"
                 );
-                *self.last.write().unwrap_or_else(PoisonError::into_inner) = Last::Refused;
+                *self.last.write().unwrap_or_else(PoisonError::into_inner) =
+                    Last::Refused(said.clone());
                 // Whatever token is left still runs out at its time, and renewing it is over.
                 self.tell(CredentialStatus {
                     state: CredentialState::Expired,
@@ -321,8 +408,12 @@ impl Kept {
         // What the provider rotated is used from here on, and kept where the old one came from.
         if let Some(rotated) = rotated {
             *self.refresh_token.write().await = rotated.clone();
-            let sink = self.sink.read().unwrap_or_else(PoisonError::into_inner);
-            if let Some(sink) = sink.as_ref() {
+            let sink = self
+                .sink
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(sink) = sink {
                 sink.rotated(REFRESH_TOKEN_FIELD, rotated);
             }
         }
@@ -388,7 +479,17 @@ impl Kept {
         let answer: Answer = serde_json::from_str(&body).unwrap_or_default();
         let code = answer.error.as_deref();
         if !status.is_success() || code.is_some() {
-            if status.as_u16() == 401 || matches!(code, Some("invalid_grant" | "expired_token")) {
+            if status.as_u16() == 401
+                || matches!(
+                    code,
+                    Some(
+                        "invalid_grant"
+                            | "expired_token"
+                            | "invalid_client"
+                            | "unauthorized_client"
+                    )
+                )
+            {
                 return Err(VfsError::CredentialExpired(
                     answer
                         .error_description
@@ -446,7 +547,7 @@ impl Kept {
     fn last_is_refused(&self) -> bool {
         matches!(
             &*self.last.read().unwrap_or_else(PoisonError::into_inner),
-            Last::Refused
+            Last::Refused(_)
         )
     }
 
@@ -459,7 +560,7 @@ impl Kept {
             Last::Nothing => None,
             Last::Renewed => Some(None),
             // Nothing would bring it back but the user; the driver is rebuilt instead.
-            Last::Refused => Some(Some(now + Duration::from_secs(365 * 24 * 60 * 60))),
+            Last::Refused(_) => Some(Some(now + Duration::from_secs(365 * 24 * 60 * 60))),
             Last::Failed { tries, at, .. } => Some(Some(wait_for(*at, *tries))),
         };
         match when {
@@ -469,14 +570,16 @@ impl Kept {
                 // With no token left there is one to get at once: the drive refused it, or it
                 // was dropped.
                 let token = self.token.read().await;
-                token
-                    .as_ref()
-                    .map(|token| token.issued + (token.expires - token.issued) * 3 / 4)
-                    .unwrap_or(now)
-                    .max(now)
+                token.as_ref().map(ahead_due).unwrap_or(now).max(now)
             }
         }
     }
+}
+
+/// Three quarters through `token`'s life, when proactive renewal starts.
+fn ahead_due(token: &Cached) -> Instant {
+    let life = token.expires.saturating_duration_since(token.issued);
+    token.issued + life * 3 / 4
 }
 
 /// A moment on the wall clock as milliseconds since the Unix epoch.
@@ -487,7 +590,7 @@ fn unix_ms(at: SystemTime) -> u64 {
 
 /// How long before it runs out that `token` is no longer handed out.
 fn kept_for(token: &Cached) -> Duration {
-    MARGIN.min((token.expires - token.issued) / 4)
+    MARGIN.min(token.expires.saturating_duration_since(token.issued) / 4)
 }
 
 /// When a renewal that failed `tries` times in a row, the last time at `at`, is tried again.
@@ -500,18 +603,26 @@ fn wait_for(at: Instant, tries: u32) -> Instant {
 async fn keep_ahead(kept: Weak<Kept>) {
     loop {
         let due = match kept.upgrade() {
-            Some(kept) => kept.due().await,
+            Some(kept) => {
+                if kept.last_is_refused() {
+                    return;
+                }
+                kept.due().await
+            }
             None => return,
         };
-        tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+        tokio::time::sleep_until(due).await;
         let Some(kept) = kept.upgrade() else {
             return;
         };
+        if kept.last_is_refused() {
+            return;
+        }
         // A request renewed it meanwhile, or made it due later.
         if kept.due().await > Instant::now() {
             continue;
         }
-        let _ = kept.renew().await;
+        let _ = kept.renew(RenewPolicy::Ahead).await;
     }
 }
 
@@ -1286,5 +1397,87 @@ mod tests {
             "{error}"
         );
         assert!(!error.to_string().contains("127.0.0.1"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn proactive_renewal_of_long_lived_token_runs_once_at_three_quarters_without_spinning() {
+        tokio::time::pause();
+        let (base, asked) = provider(grants(3600), Duration::ZERO).await;
+        let manager = manager_with(format!("{base}/token"), Client::new());
+        manager.seed("seeded", 3600).await;
+        manager.renew_ahead();
+        tokio::task::yield_now().await;
+        assert_eq!(count(&asked), 0);
+
+        // Before 3/4 life (2700s): not renewed yet.
+        tokio::time::advance(Duration::from_secs(2690)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(count(&asked), 0);
+
+        // At 3/4 life (2700s): renewed exactly once, even though MARGIN is only 60s.
+        tokio::time::advance(Duration::from_secs(15)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if count(&asked) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(count(&asked), 1);
+
+        // Advance past the old token's 3540s MARGIN boundary (before the new token's 3/4 mark):
+        // must NOT spin or renew again.
+        tokio::time::advance(Duration::from_secs(900)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(count(&asked), 1);
+    }
+
+    #[tokio::test]
+    async fn refused_refresh_token_and_invalid_client_short_circuit_foreground_calls() {
+        let (base, asked) = provider(
+            Arc::new(|_, line: &str| {
+                if path_of(line) == "/invalid_client" {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({
+                            "error": "invalid_client",
+                            "error_description": "bad client secret",
+                        }),
+                    )
+                } else {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({
+                            "error": "invalid_grant",
+                            "error_description": "revoked",
+                        }),
+                    )
+                }
+            }),
+            Duration::ZERO,
+        )
+        .await;
+
+        let manager = manager_with(format!("{base}/refused"), Client::new());
+        assert!(matches!(
+            manager.access_token().await,
+            Err(VfsError::CredentialExpired(_))
+        ));
+        // Second foreground request must short-circuit without contacting the provider again.
+        assert!(matches!(
+            manager.access_token().await,
+            Err(VfsError::CredentialExpired(_))
+        ));
+        assert_eq!(count(&asked), 1);
+
+        // HTTP 400 `invalid_client` is classified as CredentialExpired.
+        let bad_client = manager_with(format!("{base}/invalid_client"), Client::new());
+        assert!(matches!(
+            bad_client.check().await,
+            Err(VfsError::CredentialExpired(msg)) if msg == "bad client secret"
+        ));
     }
 }

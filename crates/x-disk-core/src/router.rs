@@ -522,7 +522,9 @@ impl VfsService {
     pub async fn read_range(&self, path: &VfsPath, range: ReadRange) -> VfsResult<Bytes> {
         ensure_not_os_noise(path)?;
         if let Some(size) = self.staged_size(path) {
-            if range.offset > size || (size > 0 && range.offset == size && range.length.is_some()) {
+            if range.offset > size
+                || (size > 0 && range.offset == size && range.length.is_some_and(|len| len > 0))
+            {
                 return Err(VfsError::InvalidRange {
                     offset: range.offset,
                     size,
@@ -791,12 +793,12 @@ impl VfsService {
         for held in replaced {
             held.keep_out();
         }
-        // What was stopped at the source goes free where the files went: whatever is uploaded
-        // from there lands under the new name.
-        drop(moving);
+        // What was stopped at the source goes free where the files went: relocate before
+        // unsealing so no upload lands back on the old name in between.
         if remove_source {
             self.relocate_staged(from, to).await;
         }
+        drop(moving);
         Ok(meta)
     }
 

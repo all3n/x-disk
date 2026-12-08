@@ -21,7 +21,7 @@ static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 /// The local copy of one file while a gateway writes it.
 pub struct StagingFile {
     on_disk: PathBuf,
-    file: tokio::fs::File,
+    file: Option<tokio::fs::File>,
     /// Bytes staged so far.
     len: u64,
 }
@@ -45,7 +45,7 @@ impl StagingFile {
                 Ok(file) => {
                     return Ok(Self {
                         on_disk,
-                        file,
+                        file: Some(file),
                         len: 0,
                     })
                 }
@@ -92,6 +92,12 @@ impl StagingFile {
         limit: Option<u64>,
     ) -> Result<(), VfsError> {
         let want = limit.unwrap_or(u64::MAX).min(size);
+        {
+            let file = self.file_mut()?;
+            file.set_len(0).await.map_err(staging)?;
+            file.rewind().await.map_err(staging)?;
+        }
+        self.len = 0;
         let mut offset = 0;
         while offset < want {
             let asked = GATEWAY_CHUNK.min(want - offset);
@@ -101,27 +107,38 @@ impl StagingFile {
             if chunk.is_empty() {
                 break;
             }
-            self.file.write_all(&chunk).await.map_err(staging)?;
+            if (chunk.len() as u64) > asked {
+                return Err(VfsError::Internal(format!(
+                    "{path} returned more bytes than requested while it is being fetched"
+                )));
+            }
+            self.file_mut()?.write_all(&chunk).await.map_err(staging)?;
             offset += chunk.len() as u64;
         }
-        if offset < want {
+        if offset != want {
             return Err(VfsError::Internal(format!(
                 "{path} holds fewer bytes than it reports while it is being fetched"
             )));
         }
+        let file = self.file_mut()?;
+        file.flush().await.map_err(staging)?;
+        file.rewind().await.map_err(staging)?;
         self.len = offset;
-        self.file.rewind().await.map_err(staging)?;
         Ok(())
     }
 
     /// Overwrites the bytes at `offset`; a gap left between the end of the file and `offset`
     /// reads back as zeros.
     pub async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), VfsError> {
-        self.file
-            .seek(io::SeekFrom::Start(offset))
+        if data.is_empty() {
+            return Ok(());
+        }
+        let file = self.file_mut()?;
+        file.seek(io::SeekFrom::Start(offset))
             .await
             .map_err(staging)?;
-        self.file.write_all(data).await.map_err(staging)?;
+        file.write_all(data).await.map_err(staging)?;
+        file.flush().await.map_err(staging)?;
         self.len = self.len.max(offset.saturating_add(data.len() as u64));
         Ok(())
     }
@@ -133,17 +150,19 @@ impl StagingFile {
             return Ok(Vec::new());
         }
         let mut data = vec![0; want as usize];
-        self.file
-            .seek(io::SeekFrom::Start(offset))
+        let file = self.file_mut()?;
+        file.seek(io::SeekFrom::Start(offset))
             .await
             .map_err(staging)?;
-        self.file.read_exact(&mut data).await.map_err(staging)?;
+        file.read_exact(&mut data).await.map_err(staging)?;
         Ok(data)
     }
 
     /// Grows (with zeros) or cuts the staged content to `len` bytes.
     pub async fn resize(&mut self, len: u64) -> Result<(), VfsError> {
-        self.file.set_len(len).await.map_err(staging)?;
+        let file = self.file_mut()?;
+        file.set_len(len).await.map_err(staging)?;
+        file.flush().await.map_err(staging)?;
         self.len = len;
         Ok(())
     }
@@ -158,10 +177,18 @@ impl StagingFile {
         vfs.write_back(path, Box::pin(chunks(file, self.len)), Some(self.len))
             .await
     }
+
+    fn file_mut(&mut self) -> Result<&mut tokio::fs::File, VfsError> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| VfsError::Internal("local staging file is already closed".to_string()))
+    }
 }
 
 impl Drop for StagingFile {
     fn drop(&mut self) {
+        // Close the open file handle before unlinking (required on Windows).
+        drop(self.file.take());
         // Whatever a crash leaves behind is swept when the staging is next opened.
         let _ = std::fs::remove_file(&self.on_disk);
     }
@@ -185,7 +212,14 @@ fn chunks(
         let mut filled = 0;
         while filled < chunk.len() {
             match file.read(&mut chunk[filled..]).await {
-                Ok(0) => break,
+                Ok(0) => {
+                    return Some((
+                        Err(VfsError::Internal(
+                            "local staging file ended before expected length".to_string(),
+                        )),
+                        (file, 0),
+                    ));
+                }
                 Ok(read) => filled += read,
                 Err(err) => return Some((Err(staging(err)), (file, 0))),
             }
@@ -412,5 +446,43 @@ mod tests {
         assert!(on_disk.exists());
         drop(staged);
         assert!(!on_disk.exists(), "{on_disk:?} is still there");
+    }
+
+    #[tokio::test]
+    async fn empty_write_past_eof_is_a_no_op_and_large_write_flushes_before_upload() {
+        let (vfs, drive) = drive();
+        let dir = tempfile::tempdir().unwrap();
+        let file = VfsPath::parse("/drive/file").unwrap();
+
+        let mut staged = StagingFile::create(dir.path()).await.unwrap();
+        staged.write_at(1024, b"").await.unwrap();
+        assert_eq!(staged.size(), 0);
+        staged.upload(&vfs, &file).await.unwrap();
+        assert!(drive.content.lock().unwrap().is_empty());
+
+        let payload = vec![0x5a_u8; 3 * 1024 * 1024];
+        staged.write_at(0, &payload).await.unwrap();
+        staged.upload(&vfs, &file).await.unwrap();
+        assert_eq!(*drive.content.lock().unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn chunks_errors_on_premature_eof_instead_of_looping_forever() {
+        use futures::StreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut staged = StagingFile::create(dir.path()).await.unwrap();
+        staged.write_at(0, b"abc").await.unwrap();
+        // Truncate the underlying file on disk behind `staged.len`.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(staged.on_disk())
+            .unwrap()
+            .set_len(1)
+            .unwrap();
+        let reader = tokio::fs::File::open(staged.on_disk()).await.unwrap();
+        let results: Vec<_> = chunks(reader, 3).collect().await;
+        assert_eq!(results.len(), 1);
+        assert!(matches!(results[0], Err(VfsError::Internal(_))));
     }
 }

@@ -18,7 +18,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard, PoisonError,
     },
     time::{Duration, Instant},
@@ -33,7 +33,7 @@ use tokio::{
 };
 use tracing::{debug, warn};
 use x_disk_core::{CacheMode, Sealed, StagedView, VfsPath, VfsService};
-use x_disk_spec::{VfsError, VfsResult};
+use x_disk_spec::{EntryKind, VfsError, VfsResult};
 
 /// How often the staged files are looked at for one that has been left alone long enough.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
@@ -117,16 +117,27 @@ impl Staging {
         } else {
             Staged::fetched(&self.vfs, path, &self.dir, Arc::clone(&self.room)).await?
         });
-        let mut files = lock(&self.files);
-        Ok(match files.get(path).filter(|held| !held.is_orphaned()) {
-            // Whoever staged the path in the meantime keeps the one copy of it.
-            Some(held) => Arc::clone(held),
-            // A copy on its way out is not the file a writer is given.
-            None => {
-                files.insert(path.clone(), Arc::clone(&made));
-                made
+        let (chosen, displaced) = {
+            let mut files = lock(&self.files);
+            match files.get(path).filter(|held| !held.is_hidden()) {
+                // Whoever staged the path in the meantime keeps the one copy of it.
+                Some(held) => (Arc::clone(held), Some(made)),
+                // A sealed or orphaned copy on its way out is replaced; if it was temporarily
+                // sealed and later un-sealed, it is displaced and must not resurface.
+                None => {
+                    let old = files.insert(path.clone(), Arc::clone(&made));
+                    if let Some(ref old) = old {
+                        old.orphaned.store(true, Ordering::SeqCst);
+                    }
+                    (made, old)
+                }
             }
-        })
+        };
+        drop(displaced);
+        if create && chosen.size() > 0 {
+            chosen.resize(0).await?;
+        }
+        Ok(chosen)
     }
 
     /// Uploads what is staged at `path` and below it, each upload waiting for one in flight.
@@ -143,12 +154,30 @@ impl Staging {
     /// drive has its content.
     pub async fn close(&self, staged: Arc<Staged>) -> VfsResult<()> {
         staged.upload(&self.vfs).await?;
-        let mut files = lock(&self.files);
-        let listed = files.values().any(|held| Arc::ptr_eq(held, &staged));
-        // The table holds one reference, the caller the other.
-        if listed && Arc::strong_count(&staged) == 2 {
-            files.retain(|_, held| !Arc::ptr_eq(held, &staged));
-        }
+        let removed = {
+            let mut files = lock(&self.files);
+            let listed = files.values().any(|held| Arc::ptr_eq(held, &staged));
+            // The table holds one reference, the caller the other; never drop a newly dirtied
+            // copy before it has reached the drive.
+            if listed
+                && Arc::strong_count(&staged) == 2
+                && (staged.is_orphaned() || !staged.is_dirty())
+            {
+                let mut dropped = Vec::new();
+                files.retain(|_, held| {
+                    if Arc::ptr_eq(held, &staged) {
+                        dropped.push(Arc::clone(held));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                dropped
+            } else {
+                Vec::new()
+            }
+        };
+        drop(removed);
         Ok(())
     }
 
@@ -157,19 +186,18 @@ impl Staging {
     /// [`Departing`] gives the files back when it is dropped, and drops them for good when
     /// [`keep_them_out`](Departing::keep_them_out) is called first.
     pub async fn seal(&self, path: &VfsPath) -> Departing {
-        let departing = Departing {
-            sealed: self
-                .within(path)
-                .into_iter()
-                .map(|staged| {
-                    let orphaned = staged.orphaned.swap(true, Ordering::SeqCst);
-                    (staged, orphaned)
-                })
-                .collect(),
-        };
+        let sealed: Vec<Arc<Staged>> = self
+            .within(path)
+            .into_iter()
+            .filter(|staged| !staged.is_orphaned())
+            .inspect(|staged| {
+                staged.seal_count.fetch_add(1, Ordering::SeqCst);
+            })
+            .collect();
+        let departing = Departing { sealed };
         // Made before anything is waited for, so that a caller cancelled meanwhile gives the
         // files back. The content stays locked for as long as an upload of it runs.
-        for (staged, _) in &departing.sealed {
+        for staged in &departing.sealed {
             let _content = staged.content.lock().await;
         }
         departing
@@ -179,8 +207,11 @@ impl Staging {
     /// there lands under the new name.
     pub async fn relocate(&self, from: &VfsPath, to: &VfsPath) {
         for staged in self.within(from) {
-            // Held while the name changes: no upload is in flight, and none starts on the old
-            // name.
+            if staged.is_orphaned() {
+                continue;
+            }
+            // Held while the name changes and the table is updated: no upload is in flight, and
+            // no concurrent `open_write` at `moved` can race with the table swap.
             let content = staged.content.lock().await;
             let Some(rest) = staged.path().strip_prefix(from) else {
                 continue;
@@ -197,17 +228,26 @@ impl Staging {
                     continue;
                 }
             };
-            let before = std::mem::replace(&mut *lock(&staged.path), moved.clone());
+            let displaced = {
+                let mut files = lock(&self.files);
+                let before = std::mem::replace(&mut *lock(&staged.path), moved.clone());
+                // It leaves its old name only while it is still what answers to it.
+                if files
+                    .get(&before)
+                    .is_some_and(|held| Arc::ptr_eq(held, &staged))
+                {
+                    files.remove(&before);
+                }
+                let old = files.insert(moved, Arc::clone(&staged));
+                if let Some(ref old) = old {
+                    if !Arc::ptr_eq(old, &staged) {
+                        old.orphaned.store(true, Ordering::SeqCst);
+                    }
+                }
+                old
+            };
             drop(content);
-            let mut files = lock(&self.files);
-            // It leaves its old name only while it is still what answers to it.
-            if files
-                .get(&before)
-                .is_some_and(|held| Arc::ptr_eq(held, &staged))
-            {
-                files.remove(&before);
-            }
-            files.insert(moved, Arc::clone(&staged));
+            drop(displaced);
         }
     }
 
@@ -221,7 +261,7 @@ impl Staging {
         lock(&self.files)
             .iter()
             .filter(|(path, staged)| {
-                path.parent().is_some_and(|parent| parent == *dir) && !staged.is_orphaned()
+                path.parent().is_some_and(|parent| parent == *dir) && !staged.is_hidden()
             })
             .map(|(path, staged)| {
                 (
@@ -253,7 +293,7 @@ impl Staging {
     fn live_at(&self, path: &VfsPath) -> Option<Arc<Staged>> {
         lock(&self.files)
             .get(path)
-            .filter(|staged| !staged.is_orphaned())
+            .filter(|staged| !staged.is_hidden())
             .cloned()
     }
 
@@ -271,13 +311,16 @@ impl Staging {
     async fn upload_the_idle(&self) {
         let idle: Vec<Arc<Staged>> = lock(&self.files).values().cloned().collect();
         for staged in idle {
-            if staged.is_orphaned() {
+            if staged.is_hidden() {
                 continue;
             }
             let Ok(mut content) = staged.content.try_lock() else {
                 continue;
             };
-            if !content.dirty || content.last_write.elapsed() < self.config.idle_after {
+            if staged.is_hidden()
+                || !content.dirty
+                || content.last_write.elapsed() < self.config.idle_after
+            {
                 continue;
             }
             let path = staged.path();
@@ -289,10 +332,26 @@ impl Staging {
                 );
             }
         }
-        // An orphan is never uploaded: once nobody holds it, it is forgotten.
-        lock(&self.files).retain(|_, staged| {
-            !staged.is_orphaned() && (staged.is_dirty() || Arc::strong_count(staged) > 1)
-        });
+        // Temporarily sealed entries stay in the table until their namespace operation finishes;
+        // permanently orphaned entries are forgotten once nobody holds them.
+        let mut evicted = Vec::new();
+        {
+            let mut files = lock(&self.files);
+            files.retain(|_, staged| {
+                let keep = if staged.is_sealed() {
+                    true
+                } else if staged.is_orphaned() {
+                    Arc::strong_count(staged) > 1
+                } else {
+                    staged.is_dirty() || Arc::strong_count(staged) > 1
+                };
+                if !keep {
+                    evicted.push(Arc::clone(staged));
+                }
+                keep
+            });
+        }
+        drop(evicted);
     }
 
     fn start_uploader(self: &Arc<Self>) {
@@ -323,8 +382,7 @@ impl Drop for Staging {
 /// before the namespace changes. Dropped as it is, it gives the files back what they were, so a
 /// change that was refused costs them nothing.
 pub struct Departing {
-    /// Each staged file with whether it was an orphan already.
-    sealed: Vec<(Arc<Staged>, bool)>,
+    sealed: Vec<Arc<Staged>>,
 }
 
 impl Departing {
@@ -341,7 +399,10 @@ impl Departing {
     /// The files are gone for good: what was stopped stays orphaned, never uploaded, and is
     /// forgotten by the table once nobody holds it.
     pub fn keep_them_out(mut self) {
-        self.sealed.clear();
+        for staged in self.sealed.drain(..) {
+            staged.orphaned.store(true, Ordering::SeqCst);
+            staged.seal_count.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -390,8 +451,8 @@ impl StagedView for Staging {
 
 impl Drop for Departing {
     fn drop(&mut self) {
-        for (staged, orphaned) in &self.sealed {
-            staged.orphaned.store(*orphaned, Ordering::SeqCst);
+        for staged in &self.sealed {
+            staged.seal_count.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -404,7 +465,9 @@ pub struct Staged {
     path: Mutex<VfsPath>,
     /// The length of the staged content, as last told by whoever changed it.
     len: AtomicU64,
-    /// The file left the namespace: nothing is uploaded from here.
+    /// Active temporary seals pausing uploads during namespace changes.
+    seal_count: AtomicUsize,
+    /// The file permanently left the namespace: nothing is uploaded from here.
     orphaned: AtomicBool,
     content: Locked<Content>,
     room: Arc<Room>,
@@ -454,6 +517,7 @@ impl Staged {
             on_disk: file.on_disk().to_path_buf(),
             path: Mutex::new(path.clone()),
             len: AtomicU64::new(0),
+            seal_count: AtomicUsize::new(0),
             orphaned: AtomicBool::new(false),
             content: Locked::new(Content {
                 file,
@@ -472,21 +536,22 @@ impl Staged {
         room: Arc<Room>,
     ) -> Result<Self, VfsError> {
         // The size comes from the drive itself: a stale cached one would take the wrong room.
-        let size = vfs.stat_with(path, CacheMode::Bypass).await?.size;
-        if !room.take(size) {
-            return Err(VfsError::Backend(NO_ROOM.to_string()));
+        let meta = vfs.stat_with(path, CacheMode::Bypass).await?;
+        if meta.kind != EntryKind::File {
+            return Err(VfsError::IsADirectory(path.to_string()));
         }
+        let size = meta.size;
+        let reservation = Reservation::take(&room, size)?;
         let mut file = StagingFile::create(dir)
             .await
             .map_err(|err| cannot_stage("create a staging file", &err))?;
-        if let Err(err) = file.fetch_sized(vfs, path, size, None).await {
-            room.give_back(size);
-            return Err(err);
-        }
+        file.fetch_sized(vfs, path, size, None).await?;
+        reservation.commit();
         Ok(Self {
             on_disk: file.on_disk().to_path_buf(),
             path: Mutex::new(path.clone()),
             len: AtomicU64::new(size),
+            seal_count: AtomicUsize::new(0),
             orphaned: AtomicBool::new(false),
             content: Locked::new(Content {
                 file,
@@ -507,9 +572,19 @@ impl Staged {
         self.len.load(Ordering::SeqCst)
     }
 
-    /// Whether the file left the namespace, so that nothing staged here is uploaded.
+    /// Whether the file permanently left the namespace, so that nothing staged here is uploaded.
     pub fn is_orphaned(&self) -> bool {
         self.orphaned.load(Ordering::SeqCst)
+    }
+
+    /// Whether a namespace mutation currently holds this entry sealed.
+    fn is_sealed(&self) -> bool {
+        self.seal_count.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether this staged entry is hidden from readers and idle uploads.
+    fn is_hidden(&self) -> bool {
+        self.is_orphaned() || self.is_sealed()
     }
 
     /// The bytes at `offset`, at most `size` of them, cut at the end of the staged content.
@@ -520,17 +595,16 @@ impl Staged {
     /// Writes at `offset`; a gap left between the end of the content and `offset` reads back
     /// as zeros.
     pub async fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), VfsError> {
+        if data.is_empty() {
+            return Ok(());
+        }
         let mut content = self.content.lock().await;
         let before = content.file.size();
         let after = offset.saturating_add(data.len() as u64).max(before);
         let more = after - before;
-        if !self.room.take(more) {
-            return Err(VfsError::Backend(NO_ROOM.to_string()));
-        }
-        if let Err(err) = content.file.write_at(offset, data).await {
-            self.room.give_back(more);
-            return Err(err);
-        }
+        let reservation = Reservation::take(&self.room, more)?;
+        content.file.write_at(offset, data).await?;
+        reservation.commit();
         self.edited(&mut content);
         Ok(())
     }
@@ -540,13 +614,9 @@ impl Staged {
         let mut content = self.content.lock().await;
         let before = content.file.size();
         let more = len.saturating_sub(before);
-        if !self.room.take(more) {
-            return Err(VfsError::Backend(NO_ROOM.to_string()));
-        }
-        if let Err(err) = content.file.resize(len).await {
-            self.room.give_back(more);
-            return Err(err);
-        }
+        let reservation = Reservation::take(&self.room, more)?;
+        content.file.resize(len).await?;
+        reservation.commit();
         self.room.give_back(before.saturating_sub(len));
         self.edited(&mut content);
         Ok(())
@@ -557,7 +627,7 @@ impl Staged {
     pub async fn upload(&self, vfs: &VfsService) -> VfsResult<bool> {
         let mut content = self.content.lock().await;
         // Judged under the lock: the file may have left the namespace while this waited.
-        if self.is_orphaned() {
+        if self.is_hidden() {
             return Ok(false);
         }
         content.upload(vfs, &self.path()).await
@@ -565,7 +635,9 @@ impl Staged {
 
     /// Whether staged content is waiting to reach the drive.
     fn is_dirty(&self) -> bool {
-        self.content.try_lock().is_ok_and(|content| content.dirty)
+        self.content
+            .try_lock()
+            .map_or(true, |content| content.dirty)
     }
 
     /// Notes that the staged content changed.
@@ -576,19 +648,53 @@ impl Staged {
     }
 
     /// [`read_at`](Self::read_at) straight from the staging file, for whoever must not wait
-    /// for a writer: the first `want` bytes from `offset` are known to be there.
+    /// for a writer: up to `want` bytes from `offset`, ending early if truncated concurrently.
     async fn read_on_disk(&self, offset: u64, want: u64) -> Result<Bytes, VfsError> {
+        let take =
+            usize::try_from(want).map_err(|_| VfsError::InvalidRange { offset, size: want })?;
         let mut file = tokio::fs::File::open(&self.on_disk)
             .await
             .map_err(|err| cannot_stage("open a staged file for reading", &err))?;
         file.seek(std::io::SeekFrom::Start(offset))
             .await
             .map_err(|err| cannot_stage("seek in a staged file", &err))?;
-        let mut data = vec![0; want as usize];
-        file.read_exact(&mut data)
+        let mut data = Vec::with_capacity(take.min(64 * 1024));
+        file.take(want)
+            .read_to_end(&mut data)
             .await
             .map_err(|err| cannot_stage("read a staged file", &err))?;
         Ok(Bytes::from(data))
+    }
+}
+
+/// RAII guard for [`Room`] bytes reserved across an async I/O step; returns the reservation if
+/// dropped early (error or task cancellation) before `commit`.
+struct Reservation {
+    room: Arc<Room>,
+    bytes: u64,
+}
+
+impl Reservation {
+    fn take(room: &Arc<Room>, bytes: u64) -> Result<Self, VfsError> {
+        if !room.take(bytes) {
+            return Err(VfsError::Backend(NO_ROOM.to_string()));
+        }
+        Ok(Self {
+            room: Arc::clone(room),
+            bytes,
+        })
+    }
+
+    fn commit(mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.room.give_back(self.bytes);
+        }
     }
 }
 
@@ -634,7 +740,22 @@ impl Room {
     }
 
     fn give_back(&self, bytes: u64) {
-        self.taken.fetch_sub(bytes, Ordering::SeqCst);
+        if bytes == 0 {
+            return;
+        }
+        let mut underflowed = false;
+        let _ = self
+            .taken
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |taken| {
+                underflowed = taken < bytes;
+                Some(taken.saturating_sub(bytes))
+            });
+        if underflowed {
+            warn!(
+                bytes,
+                "staging room accounting tried to return more bytes than taken"
+            );
+        }
     }
 }
 
@@ -1521,5 +1642,60 @@ mod tests {
         ] {
             assert_eq!(owner_of(OsStr::new(not_ours)), None, "{not_ours}");
         }
+    }
+
+    #[tokio::test]
+    async fn slow_sealed_entry_is_not_evicted_by_idle_uploader_and_overlapping_seals_compose() {
+        let (vfs, drive) = drive();
+        let dir = tempfile::tempdir().unwrap();
+        let staging = shown_staging(&vfs, dir.path(), patient()).await;
+        let file = path("/drive/dir/a");
+        let staged = staging.open_write(&file, true).await.unwrap();
+        staged.write_at(0, b"keep-me").await.unwrap();
+
+        // Seal 1 starts, then background idle uploader ticks (> 250ms): sealed entry must stay.
+        let seal1 = staging.seal(&file).await;
+        assert!(staged.is_sealed());
+        assert!(!staged.is_orphaned());
+        tokio::time::sleep(LOOK_EVERY * 2).await;
+        assert!(!lock(&staging.files).is_empty(), "sealed entry was evicted");
+
+        // Overlapping seal 2 succeeds and commits keep_them_out; dropping seal 1 must NOT resurrect it.
+        let seal2 = staging.seal(&file).await;
+        seal2.keep_them_out();
+        assert!(staged.is_orphaned());
+        drop(seal1);
+        assert!(
+            staged.is_orphaned(),
+            "dropping seal 1 resurrected an orphaned file"
+        );
+        assert!(!staged.upload(&vfs).await.unwrap());
+        assert!(held(&drive, "/dir/a").is_empty());
+
+        // Now test both seals dropped (both failed): entry must remain alive and uploadable.
+        let file2 = path("/drive/dir/b");
+        let staged2 = staging.open_write(&file2, true).await.unwrap();
+        staged2.write_at(0, b"still-here").await.unwrap();
+        drop(staged2);
+        let s1 = staging.seal(&file2).await;
+        let s2 = staging.seal(&file2).await;
+        drop(s1);
+        drop(s2);
+        assert_eq!(staging.staged_size(&file2), Some(10));
+        staging.settle(&file2).await.unwrap();
+        assert_eq!(held(&drive, "/dir/b"), b"still-here");
+    }
+
+    #[tokio::test]
+    async fn opening_a_directory_for_staged_write_fails_with_is_a_directory() {
+        let (vfs, drive) = drive();
+        let dir = tempfile::tempdir().unwrap();
+        let staging = shown_staging(&vfs, dir.path(), patient()).await;
+        drive.mkdir(&path("/dir/sub")).await.unwrap();
+        let err = staging
+            .open_write(&path("/drive/dir/sub"), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VfsError::IsADirectory(_)), "{err}");
     }
 }

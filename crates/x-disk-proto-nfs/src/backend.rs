@@ -62,8 +62,14 @@ pub(crate) fn map(err: VfsError) -> nfsstat3 {
 }
 
 /// Who owns everything, as the drive keeps no owners: whoever runs the server (section 16).
+#[cfg(unix)]
 fn owner() -> (u32, u32) {
     (unsafe { libc::getuid() }, unsafe { libc::getgid() })
+}
+
+#[cfg(not(unix))]
+fn owner() -> (u32, u32) {
+    (0, 0)
 }
 
 fn attr(id: u64, meta: &EntryMeta) -> fattr3 {

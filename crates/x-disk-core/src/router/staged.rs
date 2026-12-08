@@ -19,7 +19,7 @@ struct Held {
     /// Whether the drive holds this content already.
     on_drive: bool,
     /// Stopped by `seal`: neither shown nor uploaded.
-    stopped: bool,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A gateway that stages writes, doing only what it is told and keeping to the rules: what it
@@ -47,6 +47,8 @@ impl Gate {
 /// What `seal` stopped: given back when dropped, dropped for good when told so.
 struct Stopped {
     held: Arc<StdMutex<BTreeMap<String, Held>>>,
+    /// Shared flag per sealed entry so `relocate` moving the key does not break unsealing.
+    flags: Vec<Arc<std::sync::atomic::AtomicBool>>,
     paths: Vec<String>,
 }
 
@@ -56,19 +58,21 @@ impl Sealed for Stopped {
     }
 
     fn keep_out(mut self: Box<Self>) {
-        self.held
-            .lock()
-            .unwrap()
-            .retain(|path, _| !self.paths.contains(path));
+        self.held.lock().unwrap().retain(|_, entry| {
+            !self
+                .flags
+                .iter()
+                .any(|flag| Arc::ptr_eq(flag, &entry.stopped))
+        });
+        self.flags.clear();
         self.paths.clear();
     }
 }
 
 impl Drop for Stopped {
     fn drop(&mut self) {
-        let mut held = self.held.lock().unwrap();
-        for path in &self.paths {
-            held.get_mut(path).unwrap().stopped = false;
+        for flag in &self.flags {
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -94,18 +98,20 @@ impl StagingGateway {
             Held {
                 content: content.to_vec(),
                 on_drive,
-                stopped: false,
+                stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
         );
     }
 
     /// What it stages at `path`, and whether the drive holds it and whether it is stopped.
     fn staged(&self, path: &str) -> Option<(Vec<u8>, bool, bool)> {
-        self.held
-            .lock()
-            .unwrap()
-            .get(path)
-            .map(|held| (held.content.clone(), held.on_drive, held.stopped))
+        self.held.lock().unwrap().get(path).map(|held| {
+            (
+                held.content.clone(),
+                held.on_drive,
+                held.stopped.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        })
     }
 
     async fn hold_seals(self: &Arc<Self>) -> Arc<Gate> {
@@ -139,7 +145,7 @@ impl StagedView for StagingGateway {
             .lock()
             .unwrap()
             .get(path.as_str())
-            .filter(|held| !held.stopped)
+            .filter(|held| !held.stopped.load(std::sync::atomic::Ordering::SeqCst))
             .map(|held| held.content.len() as u64)
     }
 
@@ -150,7 +156,7 @@ impl StagedView for StagingGateway {
             .unwrap()
             .iter()
             .filter(|(path, held)| {
-                !held.stopped
+                !held.stopped.load(std::sync::atomic::Ordering::SeqCst)
                     && path
                         .strip_prefix(&inside)
                         .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
@@ -175,7 +181,7 @@ impl StagedView for StagingGateway {
             .lock()
             .unwrap()
             .get(path.as_str())
-            .filter(|held| !held.stopped)
+            .filter(|held| !held.stopped.load(std::sync::atomic::Ordering::SeqCst))
             .map(|held| held.content.clone())?;
         let start = (offset as usize).min(held.len());
         let end = start.saturating_add(size as usize).min(held.len());
@@ -215,15 +221,21 @@ impl StagedView for StagingGateway {
 
     async fn seal(&self, path: &VfsPath) -> Box<dyn Sealed> {
         let paths = self.within(path.as_str());
-        {
-            let mut held = self.held.lock().unwrap();
-            for stopped in &paths {
-                held.get_mut(stopped).unwrap().stopped = true;
-            }
-        }
+        let flags = {
+            let held = self.held.lock().unwrap();
+            paths
+                .iter()
+                .map(|stopped| {
+                    let flag = Arc::clone(&held.get(stopped).unwrap().stopped);
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    flag
+                })
+                .collect()
+        };
         // Made before anything is waited for: a caller cancelled meanwhile gives it all back.
         let stopped: Box<dyn Sealed> = Box::new(Stopped {
             held: Arc::clone(&self.held),
+            flags,
             paths,
         });
         let gate = self.gate.lock().await.clone();
