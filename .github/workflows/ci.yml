@@ -5,7 +5,17 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "README.*.md"
+      - "AGENTS.md"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "README.*.md"
+      - "AGENTS.md"
   workflow_dispatch:
 
 # A newer run on the same ref supersedes the one still in flight.
