@@ -52,26 +52,27 @@ jobs:
           if-no-files-found: error
 
   build-binaries:
-    name: Build (${{ matrix.asset_target }})
+    name: Build (${{ matrix.group }})
     needs: build-web
     strategy:
       fail-fast: false
       matrix:
         include:
+          # Build both macOS architectures on a single runner so we only compete for one hosted macOS slot.
           - os: macos-latest
-            target: aarch64-apple-darwin
-            asset_target: darwin-arm64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset_target: darwin-x86_64
+            group: darwin
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+            target_pairs: "aarch64-apple-darwin:darwin-arm64 x86_64-apple-darwin:darwin-x86_64"
           - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            asset_target: linux-x86_64
+            group: linux-x86_64
+            rust_targets: "x86_64-unknown-linux-gnu"
+            target_pairs: "x86_64-unknown-linux-gnu:linux-x86_64"
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            asset_target: linux-aarch64
+            group: linux-aarch64
+            rust_targets: "aarch64-unknown-linux-gnu"
+            target_pairs: "aarch64-unknown-linux-gnu:linux-aarch64"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
         with:
@@ -79,41 +80,44 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.asset_target }}
+          key: release-${{ matrix.group }}
 
       - uses: actions/download-artifact@v4
         with:
           name: web-dist
           path: web/dist
 
-      - name: Build release binary
-        run: cargo build --release --locked -p x-disk-cli --target ${{ matrix.target }}
-
-      - name: Package release archive
+      - name: Build and package release archives
         env:
           INPUT_TAG: ${{ inputs.tag }}
-          ASSET_TARGET: ${{ matrix.asset_target }}
-          RUST_TARGET: ${{ matrix.target }}
+          TARGET_PAIRS: ${{ matrix.target_pairs }}
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          PKG_DIR="x-disk-${TAG}-${ASSET_TARGET}"
-          rm -rf "dist/${PKG_DIR}"
-          mkdir -p "dist/${PKG_DIR}/web"
-          cp "target/${RUST_TARGET}/release/x-disk" "dist/${PKG_DIR}/x-disk"
-          chmod +x "dist/${PKG_DIR}/x-disk"
-          cp -R web/dist/. "dist/${PKG_DIR}/web/"
-          cp README.md README.en.md "dist/${PKG_DIR}/"
           mkdir -p out
-          tar -C dist -czf "out/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          for pair in ${TARGET_PAIRS}; do
+            RUST_TARGET="${pair%%:*}"
+            ASSET_TARGET="${pair#*:}"
+            echo "::group::Building ${RUST_TARGET} -> ${ASSET_TARGET}"
+            cargo build --release --locked -p x-disk-cli --target "${RUST_TARGET}"
+            PKG_DIR="x-disk-${TAG}-${ASSET_TARGET}"
+            rm -rf "dist/${PKG_DIR}"
+            mkdir -p "dist/${PKG_DIR}/web"
+            cp "target/${RUST_TARGET}/release/x-disk" "dist/${PKG_DIR}/x-disk"
+            chmod +x "dist/${PKG_DIR}/x-disk"
+            cp -R web/dist/. "dist/${PKG_DIR}/web/"
+            cp README.md README.en.md "dist/${PKG_DIR}/"
+            tar -C dist -czf "out/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+            echo "::endgroup::"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.asset_target }}
+          name: release-${{ matrix.group }}
           path: out/*.tar.gz
           if-no-files-found: error
 
