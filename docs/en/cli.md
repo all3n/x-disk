@@ -1,0 +1,258 @@
+# x-disk CLI User Guide
+
+[简体中文](../zh/cli.md) | **English** · [Back to README](../../README.en.md)
+
+This guide covers **end-user & operations usage** of the compiled or installed `x-disk` binary.
+For repository development, `./manager` / `Makefile` workflows, Vite HMR debugging, or test gates, see the [Development & Manager Script Guide](./development.md).
+
+---
+
+## 1. Command Overview
+
+`x-disk` ships as a single binary combining the **gateway server**, **local directory mounter**, **HTTP control-plane CLI**, and **contract tooling**:
+
+| Subcommand | Purpose | Mode |
+| :--- | :--- | :--- |
+| `x-disk serve` | Start the control-plane API, Web Console, WebDAV gateway, and optional SMB 2/3 gateway | Long-running server |
+| `x-disk mount <TARGET>` | Mount configured drives onto an empty local directory (FUSE or driverless protocol mount) | Foreground mounter |
+| `x-disk health` | Check health status and active database backend of a running server | HTTP client |
+| `x-disk secret ...` | Manage AEAD-encrypted secrets on the server (auto-rebuilds dependent mounts) | HTTP client |
+| `x-disk proxies ...` | Manage global outbound HTTP/HTTPS/SOCKS5/SOCKS5h proxy profiles | HTTP client |
+| `x-disk mounts ...` | List, add, or remove active and persisted VFS mounts | HTTP client |
+| `x-disk driver ...` | Inspect built-in driver capabilities and step-by-step setup guides | Offline |
+| `x-disk spec export` | Export OpenAPI 3.1 YAML and JSON Schemas from Rust SSOT definitions | Offline |
+
+Inspect version and full flags anytime:
+
+```bash
+x-disk --version
+x-disk <subcommand> --help
+```
+
+---
+
+## 2. Running the Server (`x-disk serve`)
+
+### 2.1 Database Backends & Encryption
+
+By default, `x-disk serve` stores encrypted secrets, proxy profiles, and mount definitions in local SQLite (`sqlite://x-disk.db?mode=rwc`). You can switch to PostgreSQL, MySQL, or an ephemeral keyless `--no-db` mode:
+
+```bash
+# 1) Default local SQLite + AEAD master key + API token
+X_DISK_MASTER_KEY="change-me-in-prod" X_DISK_API_TOKEN="dev-token" \
+  x-disk serve --bind 127.0.0.1:8080
+
+# 2) PostgreSQL (or pass --database-url)
+X_DISK_DATABASE_URL="postgres://user:pass@127.0.0.1:5432/xdisk" \
+X_DISK_MASTER_KEY="change-me-in-prod" X_DISK_API_TOKEN="dev-token" \
+  x-disk serve --bind 127.0.0.1:8080
+
+# 3) MySQL
+X_DISK_DATABASE_URL="mysql://user:pass@127.0.0.1:3306/xdisk" \
+X_DISK_MASTER_KEY="change-me-in-prod" X_DISK_API_TOKEN="dev-token" \
+  x-disk serve --bind 127.0.0.1:8080
+
+# 4) Ephemeral demo mode (no database, auto-mounts in-memory /demo)
+x-disk serve --no-db --bind 127.0.0.1:8080
+```
+
+> **Authentication**: When `--api-token` (`X_DISK_API_TOKEN`) is set:
+> - HTTP API routes accept `Authorization: Bearer <token>` or the HttpOnly session cookie issued by the Web Console login.
+> - WebDAV clients authenticate using HTTP Basic Auth with any username and `<token>` as the password.
+
+### 2.2 WebDAV, Web Console, and Block Read-Ahead Cache
+
+`x-disk serve` exposes all HTTP services on `--bind`:
+- Control-Plane REST API & SSE telemetry: `/api/v1/*` (`/api/v1/openapi.json`, `/api/v1/metrics/stream`)
+- WebDAV gateway: `/dav/`
+- Web Console: served automatically at `/` if `./web/dist/index.html` exists or `--web-dir <DIR>` (`X_DISK_WEB_DIR`) is provided.
+
+Common runtime flags:
+
+```bash
+X_DISK_MASTER_KEY="change-me-in-prod" X_DISK_API_TOKEN="dev-token" \
+  x-disk serve \
+  --bind 0.0.0.0:8080 \
+  --web-dir ./web/dist \
+  --enable-direct-link \
+  --mount /local=/path/to/host/dir \
+  --cache-dir ./x-disk-cache \
+  --cache-size 4GiB \
+  --cache-block-size 4MiB \
+  --cache-read-ahead 3 \
+  --cache-ttl 30s
+```
+
+- `--mount <VFS_PATH=LOCAL_DIR>` can be repeated to mount host directories directly.
+- `--enable-direct-link` enables HTTP `302` presigned redirects for WebDAV `GET`/`HEAD` on drivers that support direct links (such as S3/R2).
+- `--cache-dir` enables the `redb`-backed disk LRU block read-ahead cache in front of remote/cloud drivers (never caches `/demo` or local mounts).
+
+### 2.3 Enabling SMB 2/3 File Sharing
+
+Expose the exact same VFS namespace over SMB 2/3 with zero kernel drivers required:
+
+```bash
+X_DISK_MASTER_KEY="change-me-in-prod" \
+X_DISK_API_TOKEN="dev-token" \
+X_DISK_SMB_PASSWORD="smb-secret-password" \
+  x-disk serve \
+  --bind 127.0.0.1:8080 \
+  --smb-bind 127.0.0.1:1445 \
+  --smb-share x-disk \
+  --smb-user x-disk
+```
+
+- `--smb-bind [<ADDR>]`: accepts `HOST:PORT` or `PORT` alone (binds `127.0.0.1:PORT`; passing `--smb-bind` with no value binds `127.0.0.1:1445`; port `445` typically requires root/admin).
+- SMB password resolves from `X_DISK_SMB_PASSWORD`, falling back to `--api-token` / `X_DISK_API_TOKEN`.
+- Optional flags: `--smb-read-only` and `--smb-leases` (client read caching; keep disabled if another gateway or upstream modifies files concurrently).
+
+Client examples:
+- **macOS**: `mount_smbfs '//x-disk:<password>@127.0.0.1:1445/x-disk' ~/mnt` (or Finder `Cmd+K` -> `smb://127.0.0.1:1445/x-disk`)
+- **Linux**: `sudo mount -t cifs //127.0.0.1/x-disk /mnt/xdisk -o port=1445,username=x-disk,password=<password>`
+
+---
+
+## 3. Mounting to a Local Directory (`x-disk mount`)
+
+`x-disk mount <TARGET>` loads persisted mounts (or `--no-db` / `--mount`) and mounts them onto an **existing empty directory** `<TARGET>`:
+
+```bash
+mkdir -p /tmp/x-disk-mnt
+X_DISK_MASTER_KEY="change-me-in-prod" \
+  x-disk mount /tmp/x-disk-mnt --cache-dir ./x-disk-cache
+```
+
+### 3.1 `--via` Modes
+
+| `--via` | Transport | Requirements & Trust Boundary |
+| :--- | :--- | :--- |
+| `auto` (default) | Uses FUSE when available; on macOS without macFUSE, automatically falls back to SMB protocol mount and logs what is missing | Zero-config fallback on macOS |
+| `fuse` | Uses `unifuse` (Linux `rfuse3`, macOS `macFUSE`, Windows `WinFsp`) | Requires kernel/user-space FUSE driver; supports `--allow-other` |
+| `smb` | Runs a loopback SMB gateway in-process and mounts with `/sbin/mount_smbfs` | macOS only; rootless, ephemeral random password per run, never exposed in the mount table |
+| `webdav` | Runs a loopback WebDAV gateway in-process and mounts with `/sbin/mount_webdav` | macOS only; secret lives in the URL path (visible to local processes via the mount table) |
+| `nfs` | Runs a loopback NFSv3 gateway in-process and mounts with `/sbin/mount_nfs` | macOS only; rootless, unauthenticated, bound strictly to `127.0.0.1` |
+
+### 3.2 FUSE Host Prerequisites
+
+- **Linux (FUSE 3)**: Install `fuse3` so `/dev/fuse` and `fusermount3` exist with user read/write access; `--allow-other` requires `user_allow_other` in `/etc/fuse.conf`.
+- **macOS (macFUSE)**: `brew install --cask macfuse` and allow third-party kernel extensions in Recovery Mode; otherwise omit `macfuse` and rely on `--via auto` (SMB) or `--via nfs`.
+- **Windows (WinFsp)**: Install WinFsp (`https://winfsp.dev/`).
+
+Sending `Ctrl-C` / `SIGTERM` or unmounting `<TARGET>` flushes staged writes and stops the mounter cleanly.
+
+---
+
+## 4. Managing a Running Server (`x-disk` HTTP Client Commands)
+
+Set target server URL and token once in your shell (or pass `--server` / `--token`):
+
+```bash
+export X_DISK_SERVER="http://127.0.0.1:8080"
+export X_DISK_API_TOKEN="dev-token"
+```
+
+### 4.1 Health & Driver Guides
+
+```bash
+x-disk health
+x-disk driver list
+x-disk driver guide quark      # memory | local | s3 | g_drive | baidu | quark
+```
+
+### 4.2 Encrypted Secrets (`x-disk secret`)
+
+Secrets are encrypted at rest (`XChaCha20Poly1305`) and never returned in plaintext. Updating a secret automatically probes and hot-rebuilds any active mount referencing it:
+
+```bash
+x-disk secret set r2-sk --value "<SECRET_VALUE>" --description "Cloudflare R2"
+x-disk secret list
+x-disk secret delete r2-sk
+```
+
+### 4.3 Outbound Proxy Profiles (`x-disk proxies`)
+
+Configure global HTTP, HTTPS, SOCKS5, or SOCKS5h proxies that drivers can bind via `--proxy-id`:
+
+```bash
+x-disk proxies set corp-socks \
+  --name "SOCKS5 Egress" \
+  --protocol socks5h \
+  --host 127.0.0.1 \
+  --port 1080 \
+  --no-proxy "127.0.0.1,localhost"
+
+# Update host/port while preserving the stored encrypted password
+x-disk proxies set corp-socks \
+  --name "SOCKS5 Egress" \
+  --protocol socks5h \
+  --host 127.0.0.1 \
+  --port 1081 \
+  --keep-existing-password
+
+x-disk proxies list
+x-disk proxies delete corp-socks
+```
+
+### 4.4 Dynamic Mounts (`x-disk mounts`)
+
+Prefer `secret://<key>` references for all sensitive credentials:
+
+```bash
+x-disk mounts list
+x-disk mounts rm /r2
+
+# 1) Memory & Local Directory
+x-disk mounts add-memory --path /scratch
+x-disk mounts add-local --path /docs --root-dir /data/docs --readonly
+
+# 2) S3 / Cloudflare R2
+x-disk mounts add-s3 \
+  --path /r2 \
+  --endpoint "https://<ACCOUNT_ID>.r2.cloudflarestorage.com" \
+  --bucket "my-bucket" \
+  --region "auto" \
+  --access-key-id "<ACCESS_KEY_ID>" \
+  --secret-access-key "secret://r2-sk" \
+  --proxy-id corp-socks
+
+# 3) Google Drive (auto-extracts client credentials from OAuth JSON)
+x-disk mounts add-gdrive \
+  --path /gdrive \
+  --oauth-json ./client_secret.json \
+  --refresh-token "secret://gdrive-rt" \
+  --proxy-id corp-socks
+
+# 4) Baidu Netdisk (supports --auth-code exchange)
+x-disk mounts add-baidu \
+  --path /baidu \
+  --app-key "<APP_KEY>" \
+  --secret-key "secret://baidu-sk" \
+  --auth-code "<AUTH_CODE>" \
+  --root-path "/apps/x-disk"
+
+# 5) Quark Netdisk (recommended: store browser cookie in secret://quark-cookie)
+x-disk mounts add-quark \
+  --path /quark \
+  --cookie "secret://quark-cookie" \
+  --root-fid "0"
+```
+
+---
+
+## 5. Environment Variables Reference
+
+| Variable | Description | Default |
+| :--- | :--- | :--- |
+| `X_DISK_DATABASE_URL` | Database URL (`sqlite:`, `postgres://`, or `mysql://`) | `sqlite://x-disk.db?mode=rwc` |
+| `X_DISK_MASTER_KEY` | Passphrase used to derive the AEAD master key | - |
+| `X_DISK_API_TOKEN` | Token protecting API routes, WebDAV, and Web Console | - (open mode if unset) |
+| `X_DISK_SERVER` | Target server base URL for CLI HTTP commands | `http://127.0.0.1:8080` |
+| `X_DISK_WEB_DIR` | Directory containing built Web UI (`index.html`) | `./web/dist` if present |
+| `X_DISK_CACHE_DIR` | Block read-ahead cache directory (enables cache when set) | disabled |
+| `X_DISK_SMB_BIND` | SMB 2/3 listen address | disabled |
+| `X_DISK_SMB_USER` | SMB account username | `x-disk` |
+| `X_DISK_SMB_SHARE` | SMB share name | `x-disk` |
+| `X_DISK_SMB_PASSWORD` | SMB password (falls back to `X_DISK_API_TOKEN`) | - |
+| `X_DISK_SMB_READ_ONLY` | Expose SMB share read-only | `false` |
+| `X_DISK_SMB_LEASES` | Enable SMB client read leases | `false` |
+| `RUST_LOG` | Tracing filter (e.g., `info`, `x_disk_drivers=debug`) | `info` |
