@@ -2,40 +2,53 @@
 //! (`vfs-semantics.md`, section 14): the gateway runs in this process, on the loopback address
 //! only, and the system's own client mounts it.
 
-use std::{
-    fmt,
-    net::SocketAddr,
-    path::Path,
-    process::{ExitStatus, Stdio},
-    sync::Arc,
-    time::Duration,
-};
+use std::fmt;
+#[cfg(any(target_os = "macos", test))]
+use std::{net::SocketAddr, process::ExitStatus};
+#[cfg(target_os = "macos")]
+use std::{path::Path, process::Stdio, sync::Arc, time::Duration};
 
+#[cfg(target_os = "macos")]
 use tokio::process::Command;
+#[cfg(target_os = "macos")]
 use tracing::{error, info, warn};
+#[cfg(target_os = "macos")]
 use uuid::Uuid;
+#[cfg(target_os = "macos")]
 use x_disk_cache::{Staging, StagingConfig};
+#[cfg(target_os = "macos")]
 use x_disk_core::{GatewayAuth, VfsPath, VfsService};
+#[cfg(target_os = "macos")]
 use x_disk_proto_nfs::{NfsGateway, NfsOptions, NfsServing};
+#[cfg(target_os = "macos")]
 use x_disk_proto_smb::{Serving, SmbAccount, SmbGateway, SmbOptions};
+#[cfg(target_os = "macos")]
 use x_disk_proto_webdav::{webdav_router, WebDavConfig};
 
-use super::{assemble, MountArgs, Via};
+#[cfg(target_os = "macos")]
+use super::assemble;
+use super::{MountArgs, Via};
 
 /// How often the mount point is looked at, to notice that it was unmounted.
+#[cfg(target_os = "macos")]
 const WATCH_EVERY: Duration = Duration::from_millis(500);
 
 /// How long to keep asking a directory that says it is busy right after it was mounted.
+#[cfg(target_os = "macos")]
 const UNMOUNT_FOR: Duration = Duration::from_secs(5);
+#[cfg(target_os = "macos")]
 const SETTLE_GRACE: Duration = Duration::from_secs(10);
 
 /// The account the SMB client logs on with.
+#[cfg(any(target_os = "macos", test))]
 const SMB_USER: &str = "x-disk";
 
 /// The share the SMB client mounts: the namespace root.
+#[cfg(any(target_os = "macos", test))]
 const SMB_SHARE: &str = "x-disk";
 
 /// The name the NFS client mounts: the namespace root.
+#[cfg(any(target_os = "macos", test))]
 const NFS_EXPORT: &str = "x-disk";
 
 impl fmt::Display for Via {
@@ -156,6 +169,7 @@ async fn mounted(_args: &MountArgs, via: Via) -> Result<(), String> {
 }
 
 /// The gateways that serve the mount, each told to stop once the mount is over.
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct Gateways {
     webdav: Option<tokio::task::JoinHandle<()>>,
@@ -164,6 +178,7 @@ struct Gateways {
     staging: Option<Arc<Staging>>,
 }
 
+#[cfg(target_os = "macos")]
 impl Gateways {
     /// Serves `vfs` over WebDAV on the loopback address, under a path only this run knows.
     async fn serve_webdav(
@@ -293,6 +308,7 @@ impl Gateways {
 }
 
 /// Tells the system's own client to mount the gateway at `target`.
+#[cfg(target_os = "macos")]
 async fn tell_to_mount(
     via: Via,
     address: SocketAddr,
@@ -354,6 +370,7 @@ async fn tell_to_mount(
 }
 
 /// Why the system's mount command did not mount, in words without the credential.
+#[cfg(any(target_os = "macos", test))]
 fn refused(via: Via, secret: &str, err: &[u8], out: &[u8], status: ExitStatus) -> String {
     let said = [err, out]
         .iter()
@@ -384,6 +401,7 @@ fn refused(via: Via, secret: &str, err: &[u8], out: &[u8], status: ExitStatus) -
 }
 
 /// The address the system's client is told to mount, credential included.
+#[cfg(any(target_os = "macos", test))]
 fn address_of(via: Via, address: SocketAddr, secret: &str) -> String {
     match via {
         Via::Webdav => format!("http://localhost:{}/dav-{secret}", address.port()),
@@ -397,6 +415,7 @@ fn address_of(via: Via, address: SocketAddr, secret: &str) -> String {
 }
 
 /// The program of this system that mounts through `via`.
+#[cfg(any(target_os = "macos", test))]
 fn mount_program(via: Via) -> &'static str {
     match via {
         Via::Webdav => "/sbin/mount_webdav",

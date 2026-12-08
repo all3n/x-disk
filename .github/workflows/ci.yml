@@ -77,7 +77,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        include:
+          - os: macos-latest
+            check_cmd: cargo check --workspace --all-targets
+          # Upstream `unifuse 0.3.0` is incompatible with `winfsp 0.12.6+winfsp-2.1` on Windows;
+          # still verify the 8 non-FUSE crates compile on Windows until `unifuse` updates.
+          - os: windows-latest
+            check_cmd: cargo check --workspace --all-targets --exclude x-disk-proto-fuse --exclude x-disk-cli
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -85,4 +91,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - name: Check workspace targets compile
-        run: cargo check --workspace --all-targets
+        run: ${{ matrix.check_cmd }}
