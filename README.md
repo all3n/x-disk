@@ -4,7 +4,7 @@
 [![CI](https://github.com/all3n/x-disk/actions/workflows/ci.yml/badge.svg)](https://github.com/all3n/x-disk/actions/workflows/ci.yml)
 [![Release Workflow](https://github.com/all3n/x-disk/actions/workflows/release.yml/badge.svg)](https://github.com/all3n/x-disk/actions/workflows/release.yml)
 [![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./Cargo.toml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
 **简体中文** | [English](./README.en.md)
 

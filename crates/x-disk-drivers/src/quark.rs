@@ -38,6 +38,8 @@ const QUARK_PAGE_SIZE: usize = 200;
 const MAX_LIST_PAGES: usize = 500;
 /// Freshness window for path -> `fid` / metadata entries, matching the VFS metadata TTL.
 const ENTRY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const DOWNLOAD_URL_TTL: Duration = Duration::from_secs(5 * 60);
+const DOWNLOAD_URL_CAPACITY: u64 = 4_096;
 /// How often a copy or move task is asked for its result, and how long that may go on.
 const TASK_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TASK_POLL_LIMIT: usize = 1200;
@@ -183,6 +185,9 @@ pub struct QuarkDriver {
     /// Folders whose children were listed lately, so a name missing from `entry_cache` below
     /// them is known to be absent.
     listed_dirs: Cache<String, ()>,
+    /// Short-lived signed CDN download URLs keyed by `fid`, avoiding repeated `/file/download`
+    /// lookups during sequential reads or video seeking.
+    download_urls: Cache<String, String>,
     /// What the drive said of the Cookie when it could tell, and whether it ever could.
     cookie_state: Arc<Cookie>,
     sink: Arc<StdRwLock<Option<Arc<dyn CredentialSink>>>>,
@@ -327,6 +332,10 @@ impl QuarkDriver {
             listed_dirs: Cache::builder()
                 .max_capacity(20_000)
                 .time_to_live(ENTRY_CACHE_TTL)
+                .build(),
+            download_urls: Cache::builder()
+                .max_capacity(DOWNLOAD_URL_CAPACITY)
+                .time_to_live(DOWNLOAD_URL_TTL)
                 .build(),
             cookie_state: Arc::new(Cookie {
                 checked: AtomicBool::new(false),
@@ -600,6 +609,10 @@ impl QuarkDriver {
             fin_parsed.message.as_deref(),
         ))?;
 
+        if let Some(prev) = self.entry_cache.get(path.as_str()).await {
+            self.download_urls.invalidate(&prev.fid).await;
+        }
+        self.download_urls.invalidate(&fid).await;
         let entry = QuarkEntry {
             fid,
             size,
@@ -822,18 +835,23 @@ impl QuarkDriver {
         if path.is_root() {
             self.entry_cache.invalidate_all();
             self.listed_dirs.invalidate_all();
+            self.download_urls.invalidate_all();
             return;
+        }
+        if let Some(entry) = self.entry_cache.get(path.as_str()).await {
+            self.download_urls.invalidate(&entry.fid).await;
         }
         self.entry_cache.invalidate(path.as_str()).await;
         self.listed_dirs.invalidate(path.as_str()).await;
         let prefix = format!("{}/", path.as_str());
-        let entry_descendants: Vec<String> = self
+        let entry_descendants: Vec<(String, String)> = self
             .entry_cache
             .iter()
             .filter(|(key, _)| key.starts_with(&prefix))
-            .map(|(key, _)| key.to_string())
+            .map(|(key, entry)| (key.to_string(), entry.fid.clone()))
             .collect();
-        for key in entry_descendants {
+        for (key, fid) in entry_descendants {
+            self.download_urls.invalidate(&fid).await;
             self.entry_cache.invalidate(&key).await;
         }
         let dir_descendants: Vec<String> = self
@@ -932,36 +950,19 @@ impl StorageDriver for QuarkDriver {
             return Ok(Bytes::new());
         }
 
-        let dl_api = format!("{}/1/clouddrive/file/download", self.api_base);
-        let dl_req = self
-            .apply_quark_headers(self.http.post(&dl_api))
-            .query(&[("pr", "ucpro"), ("fr", "pc")])
-            .json(&serde_json::json!({ "fids": [entry.fid] }));
-        let dl_resp = self.send_checked(dl_req, "download URL request").await?;
-
-        let parsed: QuarkDownloadResp = dl_resp
-            .json()
-            .await
-            .map_err(|e| request_failed("quark download JSON invalid", e))?;
-        self.note_expiry(check_quark_status(
-            parsed.code,
-            parsed.status,
-            parsed.message.as_deref(),
-        ))?;
-
-        let download_url = parsed
-            .data
-            .into_iter()
-            .next()
-            .and_then(|d| d.download_url)
-            .ok_or_else(|| VfsError::NotFound("missing quark download_url".to_string()))?;
+        let (from_cache, download_url) = match self.download_urls.get(&entry.fid).await {
+            Some(url) => (true, url),
+            None => (false, self.fetch_download_url(&entry.fid).await?),
+        };
 
         let end_inclusive = end - 1;
         let range_hdr = format!("bytes={}-{end_inclusive}", range.offset);
-        let stream_req = self
-            .apply_download_headers(self.http.get(&download_url))
-            .header(RANGE, range_hdr);
-        let stream_resp = send_again(stream_req, "quark stream download").await?;
+        let mut stream_resp = self.fetch_stream(&download_url, &range_hdr).await?;
+        if from_cache && matches!(stream_resp.status().as_u16(), 401 | 403 | 410) {
+            self.download_urls.invalidate(&entry.fid).await;
+            let fresh_url = self.fetch_download_url(&entry.fid).await?;
+            stream_resp = self.fetch_stream(&fresh_url, &range_hdr).await?;
+        }
         let stream_status = stream_resp.status();
         self.check_http_status(stream_status, "download stream")?;
 
@@ -1274,6 +1275,50 @@ impl StorageDriver for QuarkDriver {
     async fn invalidate_cache(&self) {
         self.entry_cache.invalidate_all();
         self.listed_dirs.invalidate_all();
+        self.download_urls.invalidate_all();
+    }
+}
+
+impl QuarkDriver {
+    async fn fetch_download_url(&self, fid: &str) -> VfsResult<String> {
+        let dl_api = format!("{}/1/clouddrive/file/download", self.api_base);
+        let dl_req = self
+            .apply_quark_headers(self.http.post(&dl_api))
+            .query(&[("pr", "ucpro"), ("fr", "pc")])
+            .json(&serde_json::json!({ "fids": [fid] }));
+        let dl_resp = self.send_checked(dl_req, "download URL request").await?;
+
+        let parsed: QuarkDownloadResp = dl_resp
+            .json()
+            .await
+            .map_err(|e| request_failed("quark download JSON invalid", e))?;
+        self.note_expiry(check_quark_status(
+            parsed.code,
+            parsed.status,
+            parsed.message.as_deref(),
+        ))?;
+
+        let download_url = parsed
+            .data
+            .into_iter()
+            .next()
+            .and_then(|d| d.download_url)
+            .ok_or_else(|| VfsError::NotFound("missing quark download_url".to_string()))?;
+        self.download_urls
+            .insert(fid.to_string(), download_url.clone())
+            .await;
+        Ok(download_url)
+    }
+
+    async fn fetch_stream(
+        &self,
+        download_url: &str,
+        range_hdr: &str,
+    ) -> VfsResult<reqwest::Response> {
+        let stream_req = self
+            .apply_download_headers(self.http.get(download_url))
+            .header(RANGE, range_hdr);
+        send_again(stream_req, "quark stream download").await
     }
 }
 
@@ -2205,6 +2250,7 @@ mod tests {
         drop(st_cookies);
 
         // Mode 1: HTTP 400 with Quark error JSON surfaces code and message.
+        driver.invalidate_cache().await;
         *mode.lock().unwrap() = 1;
         let err = driver
             .read_range(&file, ReadRange::full())
@@ -2218,6 +2264,7 @@ mod tests {
         assert!(driver.is_cookie_alive());
 
         // Mode 2: HTTP 400 with code 31001 marks cookie expired and returns CredentialExpired.
+        driver.invalidate_cache().await;
         *mode.lock().unwrap() = 2;
         let err = driver
             .read_range(&file, ReadRange::full())
@@ -2228,5 +2275,128 @@ mod tests {
             "{err}"
         );
         assert!(!driver.is_cookie_alive());
+    }
+
+    #[tokio::test]
+    async fn download_url_is_cached_across_range_reads_and_refreshed_on_cdn_expiry() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        let link_calls = Arc::new(AtomicU64::new(0));
+        let expire_first_cdn = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let link_calls_dl = Arc::clone(&link_calls);
+        let expire_cdn = Arc::clone(&expire_first_cdn);
+        let app = Router::new()
+            .route(
+                "/1/clouddrive/file/sort",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": 200,
+                        "code": 0,
+                        "data": {
+                            "list": [{
+                                "fid": "fid-seek",
+                                "file_name": "movie.mp4",
+                                "size": 10,
+                                "dir": false,
+                                "updated_at": 1700000000000_i64
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/1/clouddrive/file/download",
+                post(move || {
+                    let calls = Arc::clone(&link_calls_dl);
+                    async move {
+                        let gen = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        Json(serde_json::json!({
+                            "status": 200,
+                            "code": 0,
+                            "data": [{ "download_url": format!("http://{addr}/cdn/{gen}/movie.mp4") }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/cdn/1/movie.mp4",
+                get(move |headers: HeaderMap| {
+                    let expired = Arc::clone(&expire_cdn);
+                    async move {
+                        if expired.load(Ordering::SeqCst) {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        slice_response(&headers, b"0123456789")
+                    }
+                }),
+            )
+            .route(
+                "/cdn/2/movie.mp4",
+                get(|headers: HeaderMap| async move { slice_response(&headers, b"0123456789") }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        fn slice_response(headers: &HeaderMap, payload: &[u8]) -> axum::response::Response {
+            use axum::response::IntoResponse;
+
+            let range_hdr = headers
+                .get(RANGE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("bytes=0-9");
+            let (s, e) = range_hdr
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            let start: usize = s.parse().unwrap();
+            let end: usize = e.parse().unwrap();
+            (
+                StatusCode::PARTIAL_CONTENT,
+                Bytes::copy_from_slice(&payload[start..=end]),
+            )
+                .into_response()
+        }
+
+        let cfg = QuarkDriverConfig {
+            cookie: SecretString::new("__pus=cache-test; __puus=ok"),
+            root_fid: Some("0".to_string()),
+            referer: None,
+            user_agent: None,
+            heartbeat_interval_secs: Some(0),
+        };
+        let driver =
+            QuarkDriver::with_api_base("quark-url-cache", &cfg, format!("http://{addr}")).unwrap();
+        let file = VfsPath::parse("/movie.mp4").unwrap();
+
+        // Two distinct seeks reuse the same cached download_url (only 1 /file/download call).
+        let head = driver
+            .read_range(&file, ReadRange::slice(0, 4))
+            .await
+            .unwrap();
+        let tail = driver
+            .read_range(&file, ReadRange::slice(6, 4))
+            .await
+            .unwrap();
+        assert_eq!(head, Bytes::from_static(b"0123"));
+        assert_eq!(tail, Bytes::from_static(b"6789"));
+        assert_eq!(link_calls.load(Ordering::SeqCst), 1);
+
+        // When CDN URL #1 expires (403), QuarkDriver invalidates, fetches CDN URL #2 once, and succeeds.
+        expire_first_cdn.store(true, Ordering::SeqCst);
+        let mid = driver
+            .read_range(&file, ReadRange::slice(2, 4))
+            .await
+            .unwrap();
+        assert_eq!(mid, Bytes::from_static(b"2345"));
+        assert_eq!(link_calls.load(Ordering::SeqCst), 2);
+        assert!(driver.is_cookie_alive());
     }
 }
