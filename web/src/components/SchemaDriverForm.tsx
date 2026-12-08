@@ -26,9 +26,13 @@ function isSecretField(prop: JsonSchemaProperty, schema: JsonSchemaObject): bool
   if (prop.format === "password") {
     return true;
   }
+  const branches = [...(prop.allOf ?? []), ...(prop.anyOf ?? []), ...(prop.oneOf ?? [])];
+  if (branches.some((part) => part.format === "password")) {
+    return true;
+  }
   // The gateway names the type of a credential field (`SecretString`) in a reference, which
-  // sits inside `allOf` once the field has a description of its own.
-  const references = [prop.$ref, ...(prop.allOf ?? []).map((part) => part.$ref)].filter(
+  // sits inside `allOf` / `anyOf` / `oneOf` once wrapped with descriptions or nullability.
+  const references = [prop.$ref, ...branches.map((part) => part.$ref)].filter(
     (ref): ref is string => Boolean(ref)
   );
   return references.some((ref) => {

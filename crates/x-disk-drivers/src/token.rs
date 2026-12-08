@@ -467,6 +467,7 @@ impl Kept {
         };
         let name = provider.name;
         let response = request
+            .timeout(Duration::from_secs(30))
             .send()
             .await
             .map_err(|err| request_failed(format!("{name} oauth request failed"), err))?;

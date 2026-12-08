@@ -1,12 +1,22 @@
 use std::fmt;
+use std::time::Duration;
 
 use reqwest::{Client, NoProxy, Proxy};
 use x_disk_spec::{ProxyProfile, VfsError, VfsResult};
 
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Builds a `reqwest::Client` configured with an optional HTTP, HTTPS, SOCKS5, or SOCKS5h proxy.
 pub fn build_http_client(proxy: Option<&ProxyProfile>) -> VfsResult<Client> {
+    let builder = Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT);
+
     let Some(profile) = proxy else {
-        return Ok(Client::new());
+        return builder
+            .build()
+            .map_err(|err| VfsError::Internal(format!("failed to build HTTP client: {err}")));
     };
     profile.validate()?;
 
@@ -36,7 +46,7 @@ pub fn build_http_client(proxy: Option<&ProxyProfile>) -> VfsResult<Client> {
         req_proxy = req_proxy.no_proxy(NoProxy::from_string(no_proxy));
     }
 
-    Client::builder()
+    builder
         .proxy(req_proxy)
         .build()
         .map_err(|err| VfsError::Internal(format!("failed to build proxied HTTP client: {err}")))

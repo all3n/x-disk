@@ -41,6 +41,7 @@ pub enum CacheMode {
 struct MountEntry {
     driver: Arc<dyn StorageDriver>,
     proxy_id: Option<String>,
+    generation: u64,
 }
 
 /// Cached metadata tagged with the moment the backend was consulted, so entries derived from a
@@ -105,6 +106,8 @@ pub struct VfsService {
     epoch: AtomicU64,
     list_locks: KeyedLocks,
     stat_locks: KeyedLocks,
+    /// Monotonic counter incremented for each mount or remount operation.
+    next_generation: AtomicU64,
     /// Reports the block read-ahead cache in front of the drivers, when one was inserted.
     block_cache: RwLock<Option<Arc<dyn BlockCacheObserver>>>,
     /// What the gateways that stage writes hold, for as long as they live.
@@ -139,6 +142,7 @@ impl VfsService {
             epoch: AtomicU64::new(0),
             list_locks: KeyedLocks::default(),
             stat_locks: KeyedLocks::default(),
+            next_generation: AtomicU64::new(1),
             block_cache: RwLock::new(None),
             staged: RwLock::new(Vec::new()),
         }
@@ -166,7 +170,15 @@ impl VfsService {
         }
         // What the driver does in the background, it begins here.
         driver.start();
-        guard.insert(key, MountEntry { driver, proxy_id });
+        let generation = self.next_generation.fetch_add(1, AtomicOrdering::Relaxed);
+        guard.insert(
+            key,
+            MountEntry {
+                driver,
+                proxy_id,
+                generation,
+            },
+        );
         drop(guard);
 
         self.reset_caches();
@@ -186,14 +198,83 @@ impl VfsService {
             .map_err(|_| VfsError::Internal("mount table lock poisoned".to_string()))?;
         // The driver that was there is dropped with the insert; the new one begins here.
         driver.start();
+        let generation = self.next_generation.fetch_add(1, AtomicOrdering::Relaxed);
         guard.insert(
             mount_path.as_str().to_string(),
-            MountEntry { driver, proxy_id },
+            MountEntry {
+                driver,
+                proxy_id,
+                generation,
+            },
         );
         drop(guard);
 
         self.reset_caches();
         Ok(())
+    }
+
+    /// Atomically replaces the driver and proxy binding at `mount_path` only if its current
+    /// mount generation still equals `expected_generation`. Returns `Ok(false)` without starting
+    /// `driver` when the mount was removed or replaced in the meantime.
+    pub fn remount_if_generation(
+        &self,
+        mount_path: VfsPath,
+        expected_generation: u64,
+        driver: Arc<dyn StorageDriver>,
+        proxy_id: Option<String>,
+    ) -> VfsResult<bool> {
+        let mut guard = self
+            .mounts
+            .write()
+            .map_err(|_| VfsError::Internal("mount table lock poisoned".to_string()))?;
+        let key = mount_path.as_str();
+        if guard.get(key).map(|entry| entry.generation) != Some(expected_generation) {
+            return Ok(false);
+        }
+        driver.start();
+        let generation = self.next_generation.fetch_add(1, AtomicOrdering::Relaxed);
+        guard.insert(
+            key.to_string(),
+            MountEntry {
+                driver,
+                proxy_id,
+                generation,
+            },
+        );
+        drop(guard);
+
+        self.reset_caches();
+        Ok(true)
+    }
+
+    /// Returns the current generation of `mount_path`, or `None` if nothing is mounted there.
+    pub fn mount_generation(&self, mount_path: &VfsPath) -> Option<u64> {
+        let guard = self.mounts.read().ok()?;
+        guard.get(mount_path.as_str()).map(|entry| entry.generation)
+    }
+
+    /// Returns all active mount summaries paired with their mount generation under one lock.
+    pub fn mount_snapshots(&self) -> Vec<(MountInfo, u64)> {
+        let guard = match self.mounts.read() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        guard
+            .iter()
+            .map(|(mount_path, entry)| {
+                (
+                    MountInfo {
+                        mount_path: mount_path.clone(),
+                        driver_kind: entry.driver.driver_kind(),
+                        driver_id: entry.driver.driver_id().to_string(),
+                        proxy_id: entry.proxy_id.clone(),
+                        capabilities: entry.driver.capabilities(),
+                        credential: entry.driver.credentials(),
+                    },
+                    entry.generation,
+                )
+            })
+            .collect()
     }
 
     /// Unmounts the driver registered at exact `mount_path`.

@@ -582,8 +582,8 @@ fn schema_descriptors(local_drive_ignores_case: bool) -> Vec<DriverSchemaDescrip
                 supports_write: true,
                 supports_range_read: true,
                 case_insensitive: local_drive_ignores_case,
-        supports_set_mtime: false,
-    },
+                supports_set_mtime: true,
+            },
             supports_proxy: false,
             setup_guide: Some(DriverSetupGuide {
                 summary: "将宿主机本地目录映射进 x-disk 统一命名空间，支持 Range 随机读与目录锁边界防护。".to_string(),

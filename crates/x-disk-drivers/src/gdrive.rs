@@ -217,7 +217,10 @@ impl GDriveDriver {
                 .max_capacity(NATIVE_ENTRY_CAPACITY)
                 .time_to_live(NATIVE_ENTRY_TTL)
                 .build(),
-            dir_children: Cache::builder().time_to_live(LISTED_CHILDREN_TTL).build(),
+            dir_children: Cache::builder()
+                .max_capacity(16_000)
+                .time_to_live(LISTED_CHILDREN_TTL)
+                .build(),
         })
     }
 
@@ -415,7 +418,7 @@ impl GDriveDriver {
                     .await
                     .map_err(|e| request_failed("google drive request failed", e))?
             };
-            if refreshed || !matches!(resp.status().as_u16(), 401 | 403) {
+            if refreshed || resp.status().as_u16() != 401 {
                 return Ok(resp);
             }
             // The loop asks for the token again, and so gets a new one.
@@ -786,7 +789,7 @@ impl GDriveDriver {
             let file = self.store_at(&target, path, Bytes::new()).await?;
             return self.finish_write(&target, path, file).await;
         }
-        let session = self.open_session(&target, size).await?;
+        let session = self.open_session(&target, path, size).await?;
         let file = self
             .upload_resumable(&session, path, &mut body, size)
             .await?;
@@ -879,7 +882,12 @@ impl GDriveDriver {
     }
 
     /// Opens a resumable upload session for `total` bytes at the target and returns its URI.
-    async fn open_session(&self, target: &WriteTarget<'_>, total: u64) -> VfsResult<String> {
+    async fn open_session(
+        &self,
+        target: &WriteTarget<'_>,
+        path: &VfsPath,
+        total: u64,
+    ) -> VfsResult<String> {
         let query = [
             ("uploadType", "resumable"),
             ("fields", DRIVE_FILE_FIELDS),
@@ -899,7 +907,7 @@ impl GDriveDriver {
             // A rewrite needs no metadata; an empty patch body is still a JSON document.
             Some(entry) => {
                 let url = format!("{}/files/{}", self.upload_base, entry.id);
-                self.session_uri(reqwest::Method::PATCH, &url, &query, &headers, "{}")
+                self.session_uri(reqwest::Method::PATCH, &url, &query, &headers, "{}", path)
                     .await
             }
             None => {
@@ -914,6 +922,7 @@ impl GDriveDriver {
                     &query,
                     &headers,
                     &metadata.to_string(),
+                    path,
                 )
                 .await
             }
@@ -928,6 +937,7 @@ impl GDriveDriver {
         query: &[(&str, &str)],
         headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
         metadata: &str,
+        path: &VfsPath,
     ) -> VfsResult<String> {
         let resp = self
             .send_with_token(
@@ -946,7 +956,7 @@ impl GDriveDriver {
             .map(str::to_string);
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(drive_error(status, &body, &VfsPath::root()));
+            return Err(drive_error(status, &body, path));
         }
         location.ok_or_else(|| {
             VfsError::Backend(

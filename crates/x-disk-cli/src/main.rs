@@ -834,13 +834,53 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     };
     // On a stop signal the HTTP server goes at once, as it always did; the SMB clients are
     // given a moment to finish what they are doing.
-    #[cfg(unix)]
-    let outcome = until_signalled(serving).await?;
-    #[cfg(not(unix))]
-    let outcome = Some(serving.await);
-    match outcome {
+    match until_signalled(serving).await? {
         Some(result) => result,
         None => stopped_on_signal(smb).await,
+    }
+}
+
+/// Returns a per-user private staging directory (`0700` on Unix) under the system temp dir.
+pub(crate) fn staging_dir() -> Result<std::path::PathBuf, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let uid = unsafe { libc::geteuid() };
+        let dir = std::env::temp_dir().join(format!("x-disk-staging-{uid}"));
+        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "staging path {} exists and is not a private directory",
+                    dir.display()
+                ));
+            }
+            if meta.uid() != uid {
+                return Err(format!(
+                    "staging directory {} is owned by uid {}, expected {uid}",
+                    dir.display(),
+                    meta.uid()
+                ));
+            }
+        } else {
+            std::fs::create_dir_all(&dir).map_err(|err| {
+                format!("cannot create staging directory {}: {err}", dir.display())
+            })?;
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
+            format!(
+                "cannot restrict permissions on staging directory {}: {err}",
+                dir.display()
+            )
+        })?;
+        Ok(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = std::env::temp_dir().join("x-disk-staging");
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("cannot create staging directory {}: {err}", dir.display()))?;
+        Ok(dir)
     }
 }
 
@@ -899,13 +939,10 @@ async fn smb_gateway(
              be the API token with X_DISK_API_TOKEN"
                 .to_owned()
         })?;
-    let staging = Staging::open(
-        Arc::clone(vfs),
-        std::env::temp_dir().join("x-disk-staging"),
-        StagingConfig::default(),
-    )
-    .await
-    .map_err(|err| format!("cannot open the staging of the SMB clients: {err}"))?;
+    let staging_path = staging_dir()?;
+    let staging = Staging::open(Arc::clone(vfs), staging_path, StagingConfig::default())
+        .await
+        .map_err(|err| format!("cannot open the staging of the SMB clients: {err}"))?;
     let account = SmbAccount::new(args.smb_user.trim(), password);
     let gateway = SmbGateway::bind(
         Arc::clone(vfs),
@@ -1846,16 +1883,11 @@ async fn run_mount_fuse(args: MountArgs, looked: Option<fuse::Environment>) -> R
         allow_other: args.allow_other,
     };
     let mounting = fuse::mount(Arc::clone(&assembled.vfs), &args.target, &options, &mounts);
-    #[cfg(unix)]
-    {
-        // On a stop signal the session is already dropped here, and rfuse3 unmounts behind it.
-        match until_signalled(mounting).await? {
-            Some(result) => result,
-            None => unmounted_by_signal().await,
-        }
+    // On a stop signal the session is already dropped here, and the platform driver unmounts.
+    match until_signalled(mounting).await? {
+        Some(result) => result,
+        None => unmounted_by_signal().await,
     }
-    #[cfg(not(unix))]
-    mounting.await
 }
 
 /// Runs `work` until it finishes, or until Ctrl-C or a termination signal asks the process to
@@ -1881,9 +1913,20 @@ async fn until_signalled<T>(
     }
 }
 
-/// rfuse3 unmounts in the background once a session is dropped; it gets a moment for that
-/// before the process goes away.
-#[cfg(unix)]
+#[cfg(not(unix))]
+async fn until_signalled<T>(
+    work: impl std::future::Future<Output = T>,
+) -> Result<Option<T>, String> {
+    tokio::select! {
+        output = work => Ok(Some(output)),
+        res = tokio::signal::ctrl_c() => {
+            res.map_err(|e| format!("cannot listen for Ctrl-C: {e}"))?;
+            Ok(None)
+        }
+    }
+}
+
+/// Gives the FUSE session a short moment to flush its background unmount after drop.
 async fn unmounted_by_signal() -> Result<(), String> {
     info!("stopping the mount; the platform is given a moment to unmount");
     tokio::time::sleep(Duration::from_millis(1500)).await;

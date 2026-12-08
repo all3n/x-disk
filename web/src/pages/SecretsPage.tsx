@@ -35,7 +35,11 @@ interface SecretFormValues {
   description?: string;
 }
 
-export function SecretsPage() {
+interface SecretsPageProps {
+  onMountsChanged?: () => void;
+}
+
+export function SecretsPage({ onMountsChanged }: SecretsPageProps) {
   const [secrets, setSecrets] = useState<SecretSummary[]>([]);
   const [dbKind, setDbKind] = useState<DatabaseKind | null>(null);
   const [loading, setLoading] = useState(false);
@@ -83,6 +87,7 @@ export function SecretsPage() {
       } else {
         // Every mount that takes a credential from the secret was built again on the new
         // value, unless its drive refused it: say what became of each.
+        onMountsChanged?.();
         message.open({
           type: saved.mounts.some((mount) => !mount.rebuilt) ? "warning" : "success",
           duration: 8,

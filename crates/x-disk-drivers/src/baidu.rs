@@ -101,6 +101,16 @@ struct BaiduFilemanagerInfo {
 }
 
 #[derive(Debug, Deserialize)]
+struct BaiduSuperfileResp {
+    #[serde(default)]
+    errno: Option<i64>,
+    #[serde(default)]
+    error_code: Option<i64>,
+    #[serde(default)]
+    error_msg: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct BaiduErrnoResp {
     #[serde(default)]
     errno: i64,
@@ -265,13 +275,7 @@ impl BaiduDriver {
             )
             .await?;
 
-            let resp = took_the_token(resp, "baidu list")?;
-            let status = resp.status();
-            if !status.is_success() {
-                return Err(VfsError::Backend(format!(
-                    "baidu list returned HTTP {status}"
-                )));
-            }
+            let resp = check_baidu_http(resp, "baidu list")?;
 
             let parsed: BaiduListResp = resp
                 .json()
@@ -341,8 +345,22 @@ impl BaiduDriver {
             .ok_or_else(|| VfsError::NotFound(path.to_string()))
     }
 
-    async fn fetch_dlink(&self, fs_id: u64) -> VfsResult<String> {
-        self.token_manager.authorized(|| self.dlink_of(fs_id)).await
+    async fn read_chunks(&self, fs_id: u64, ranges: &[(u64, u64)]) -> VfsResult<Vec<Bytes>> {
+        let dlink = self.dlink_of(fs_id).await?;
+        let chunks: Vec<VfsResult<Bytes>> = stream::iter(ranges.iter().copied())
+            .map(|(s, e)| {
+                let link = &dlink;
+                async move { self.fetch_chunk(link, s, e).await }
+            })
+            .buffered(self.concurrency)
+            .collect()
+            .await;
+
+        let mut out = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            out.push(chunk?);
+        }
+        Ok(out)
     }
 
     async fn dlink_of(&self, fs_id: u64) -> VfsResult<String> {
@@ -364,13 +382,7 @@ impl BaiduDriver {
         )
         .await?;
 
-        let resp = took_the_token(resp, "baidu filemetas")?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(VfsError::Backend(format!(
-                "baidu filemetas returned HTTP {status}"
-            )));
-        }
+        let resp = check_baidu_http(resp, "baidu filemetas")?;
 
         let parsed: BaiduFileMetasResp = resp
             .json()
@@ -522,7 +534,6 @@ impl StorageDriver for BaiduDriver {
             return Ok(Bytes::new());
         }
 
-        let dlink = self.fetch_dlink(entry.fs_id).await?;
         let mut ranges = Vec::new();
         let mut cursor = range.offset;
         while cursor < end {
@@ -531,18 +542,14 @@ impl StorageDriver for BaiduDriver {
             cursor = next_end;
         }
 
-        let chunks: Vec<VfsResult<Bytes>> = stream::iter(ranges)
-            .map(|(s, e)| {
-                let link = &dlink;
-                async move { self.fetch_chunk(link, s, e).await }
-            })
-            .buffered(self.concurrency)
-            .collect()
-            .await;
+        let chunks = self
+            .token_manager
+            .authorized(|| self.read_chunks(entry.fs_id, &ranges))
+            .await?;
 
         let mut assembled = BytesMut::with_capacity((end - range.offset) as usize);
         for chunk in chunks {
-            assembled.extend_from_slice(&chunk?);
+            assembled.extend_from_slice(&chunk);
         }
         Ok(assembled.freeze())
     }
@@ -632,7 +639,7 @@ impl StorageDriver for BaiduDriver {
         match self.resolve_entry(path).await {
             Ok(_) => return Err(VfsError::AlreadyExists(path.to_string())),
             Err(VfsError::NotFound(_)) => self.ensure_parent_is_dir(path).await?,
-            _ => {}
+            Err(err) => return Err(err),
         }
 
         let entry = self
@@ -681,7 +688,7 @@ impl BaiduDriver {
             .send()
             .await
             .map_err(|e| request_failed("baidu mkdir failed", e))?;
-        let resp = took_the_token(resp, "baidu mkdir")?;
+        let resp = check_baidu_http(resp, "baidu mkdir")?;
 
         let parsed: BaiduErrnoResp = resp
             .json()
@@ -718,13 +725,13 @@ impl BaiduDriver {
             .send()
             .await
             .map_err(|e| request_failed("baidu delete failed", e))?;
-        let resp = took_the_token(resp, "baidu delete")?;
+        let resp = check_baidu_http(resp, "baidu delete")?;
 
-        let parsed: BaiduErrnoResp = resp
+        let parsed: BaiduFilemanagerResp = resp
             .json()
             .await
             .map_err(|e| request_failed("baidu delete JSON invalid", e))?;
-        map_baidu_errno(parsed.errno, path.as_str())
+        check_filemanager_resp(&parsed, "delete", path.as_str(), path.as_str())
     }
 
     /// Makes sure an upload may store a file at `path`: not the root, no directory there and a
@@ -737,9 +744,10 @@ impl BaiduDriver {
             Ok(existing) if existing.is_dir => {
                 return Err(VfsError::IsADirectory(path.to_string()));
             }
+            Ok(_) => {}
             // The parent listing failed: say why the parent cannot hold the file.
             Err(VfsError::NotFound(_)) => self.ensure_parent_is_dir(path).await?,
-            _ => {}
+            Err(err) => return Err(err),
         }
         Ok(())
     }
@@ -828,7 +836,7 @@ impl BaiduDriver {
             .send()
             .await
             .map_err(|e| request_failed("baidu precreate failed", e))?;
-        let resp = took_the_token(resp, "baidu precreate")?;
+        let resp = check_baidu_http(resp, "baidu precreate")?;
         let parsed: BaiduErrnoResp = resp
             .json()
             .await
@@ -868,12 +876,16 @@ impl BaiduDriver {
             .send()
             .await
             .map_err(|e| request_failed("baidu upload failed", e))?;
-        let up_resp = took_the_token(up_resp, "baidu upload")?;
-        if !up_resp.status().is_success() {
-            return Err(VfsError::Backend(format!(
-                "baidu superfile2 returned HTTP {}",
-                up_resp.status()
-            )));
+        let up_resp = check_baidu_http(up_resp, "baidu superfile2")?;
+        let parsed: BaiduSuperfileResp = up_resp
+            .json()
+            .await
+            .map_err(|e| request_failed("baidu superfile2 JSON invalid", e))?;
+        if let Some(errno) = parsed.errno.filter(|&e| e != 0) {
+            map_baidu_errno(errno, remote)?;
+        }
+        if let Some(code) = parsed.error_code.filter(|&e| e != 0) {
+            map_baidu_errno(code, parsed.error_msg.as_deref().unwrap_or(remote))?;
         }
         Ok(())
     }
@@ -907,7 +919,7 @@ impl BaiduDriver {
             .send()
             .await
             .map_err(|e| request_failed("baidu create failed", e))?;
-        let resp = took_the_token(resp, "baidu create")?;
+        let resp = check_baidu_http(resp, "baidu create")?;
         let parsed: BaiduErrnoResp = resp
             .json()
             .await
@@ -954,23 +966,12 @@ impl BaiduDriver {
             .await
             .map_err(|e| request_failed(format!("baidu {opera} failed"), e))?;
 
-        let resp = took_the_token(resp, &format!("baidu {opera}"))?;
+        let resp = check_baidu_http(resp, &format!("baidu {opera}"))?;
         let parsed: BaiduFilemanagerResp = resp
             .json()
             .await
             .map_err(|e| request_failed(format!("baidu {opera} JSON invalid"), e))?;
-        map_baidu_errno(parsed.errno, to.as_str())?;
-        for info in &parsed.info {
-            // A failed entry hides behind the request-wide `errno` being zero.
-            map_baidu_errno(info.errno, from.as_str())?;
-            if info.status != 0 {
-                return Err(VfsError::Backend(format!(
-                    "baidu {opera} reported status {} for {from}",
-                    info.status
-                )));
-            }
-        }
-        Ok(())
+        check_filemanager_resp(&parsed, opera, from.as_str(), to.as_str())
     }
 
     /// Drops the cached entry of `path` and, because removing a directory removes its children
@@ -1059,14 +1060,41 @@ fn normalize_root_prefix(raw: Option<&str>) -> String {
     }
 }
 
-/// The answer to `what`, or the error that says the drive would not take the token it was
-/// given: a `401`, whatever the body says.
-fn took_the_token(answer: reqwest::Response, what: &str) -> VfsResult<reqwest::Response> {
+/// Checks a Baidu `xpan` HTTP response for token expiry, rate limits, and non-success statuses.
+fn check_baidu_http(answer: reqwest::Response, what: &str) -> VfsResult<reqwest::Response> {
     let status = answer.status();
     if status.as_u16() == 401 {
         return Err(VfsError::CredentialExpired(format!("{what} HTTP {status}")));
     }
+    if status.as_u16() == 429 {
+        return Err(VfsError::RateLimited {
+            retry_after_secs: Some(5),
+        });
+    }
+    if !status.is_success() {
+        return Err(VfsError::Backend(format!("{what} returned HTTP {status}")));
+    }
     Ok(answer)
+}
+
+fn check_filemanager_resp(
+    parsed: &BaiduFilemanagerResp,
+    opera: &str,
+    from: &str,
+    to: &str,
+) -> VfsResult<()> {
+    map_baidu_errno(parsed.errno, to)?;
+    for info in &parsed.info {
+        // A failed entry hides behind the request-wide `errno` being zero.
+        map_baidu_errno(info.errno, from)?;
+        if info.status != 0 {
+            return Err(VfsError::Backend(format!(
+                "baidu {opera} reported status {} for {from}",
+                info.status
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn entry_to_meta(path: &VfsPath, entry: &BaiduEntry) -> EntryMeta {

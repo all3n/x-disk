@@ -27,6 +27,7 @@ const WATCH_EVERY: Duration = Duration::from_millis(500);
 
 /// How long to keep asking a directory that says it is busy right after it was mounted.
 const UNMOUNT_FOR: Duration = Duration::from_secs(5);
+const SETTLE_GRACE: Duration = Duration::from_secs(10);
 
 /// The account the SMB client logs on with.
 const SMB_USER: &str = "x-disk";
@@ -73,6 +74,7 @@ pub async fn mount(args: &MountArgs, via: Via) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 async fn mounted(args: &MountArgs, via: Via) -> Result<(), String> {
     x_disk_proto_fuse::check_mount_point(&args.target)?;
+    let target = std::fs::canonicalize(&args.target).unwrap_or_else(|_| args.target.clone());
     let assembled = assemble(&args.source).await?;
     let vfs = assembled.vfs;
 
@@ -81,7 +83,11 @@ async fn mounted(args: &MountArgs, via: Via) -> Result<(), String> {
     let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let mut gateways = Gateways::default();
     let address = match via {
-        Via::Webdav => gateways.serve_webdav(Arc::clone(&vfs), &secret).await?,
+        Via::Webdav => {
+            gateways
+                .serve_webdav(Arc::clone(&vfs), &secret, args.read_only)
+                .await?
+        }
         Via::Smb => {
             gateways
                 .serve_smb(Arc::clone(&vfs), &secret, args.read_only)
@@ -90,21 +96,21 @@ async fn mounted(args: &MountArgs, via: Via) -> Result<(), String> {
         Via::Nfs => gateways.serve_nfs(Arc::clone(&vfs), args.read_only).await?,
         Via::Fuse | Via::Auto => unreachable!("a protocol was chosen to mount through"),
     };
-    let before = device_of(&args.target).await;
-    let told = tell_to_mount(via, address, &secret, &args.target, args.read_only).await;
+    let before = device_of(&target).await;
+    let told = tell_to_mount(via, address, &secret, &target, args.read_only).await;
     if let Err(refused) = told {
         gateways.stop().await;
         return Err(refused);
     }
-    if device_of(&args.target).await == before {
+    if device_of(&target).await == before {
         gateways.stop().await;
         return Err(format!(
             "the system's mount command went through, but {} is still not a mount",
-            args.target.display()
+            target.display()
         ));
     }
     info!(
-        target = %args.target.display(),
+        target = %target.display(),
         via = %via,
         read_only = args.read_only,
         drives = vfs.mounts().len(),
@@ -115,24 +121,27 @@ async fn mounted(args: &MountArgs, via: Via) -> Result<(), String> {
     let signalled = super::until_signalled(async {
         loop {
             tokio::time::sleep(WATCH_EVERY).await;
-            if device_of(&args.target).await == before {
+            if device_of(&target).await == before {
                 break;
             }
         }
     })
     .await?;
     if signalled.is_none() {
-        unmount(&args.target, before).await;
-        if device_of(&args.target).await != before {
+        unmount(&target, before).await;
+        if device_of(&target).await != before {
             // A mount whose gateway is gone hangs for good, so the gateway stays until the
-            // mount does go.
+            // mount does go — or until a second stop signal tells us to quit anyway.
             warn!(
-                target = %args.target.display(),
-                "the directory could not be unmounted; the gateways keep running until it is (umount -f the directory)"
+                target = %target.display(),
+                "the directory could not be unmounted; the gateways keep running until it is (umount -f or press Ctrl-C again)"
             );
-            while device_of(&args.target).await != before {
-                tokio::time::sleep(WATCH_EVERY).await;
-            }
+            let _ = super::until_signalled(async {
+                while device_of(&target).await != before {
+                    tokio::time::sleep(WATCH_EVERY).await;
+                }
+            })
+            .await;
         }
     }
     gateways.stop().await;
@@ -161,6 +170,7 @@ impl Gateways {
         &mut self,
         vfs: Arc<VfsService>,
         secret: &str,
+        read_only: bool,
     ) -> Result<SocketAddr, String> {
         // The system's client cannot be given credentials: it takes them from the keychain
         // or asks for them. So the path is the credential, and nothing is served anywhere
@@ -171,8 +181,8 @@ impl Gateways {
             WebDavConfig {
                 mount_prefix: prefix.clone(),
                 allow_direct_link: false,
+                read_only,
                 auth: GatewayAuth::new(None),
-                ..WebDavConfig::default()
             },
         );
         let router = axum::Router::new().nest_service(prefix.as_str(), gateway);
@@ -247,13 +257,10 @@ impl Gateways {
         if let Some(staging) = &self.staging {
             return Ok(Arc::clone(staging));
         }
-        let staging = Staging::open(
-            Arc::clone(vfs),
-            std::env::temp_dir().join("x-disk-staging"),
-            StagingConfig::default(),
-        )
-        .await
-        .map_err(|err| format!("cannot open the staging of the client: {err}"))?;
+        let staging_path = super::staging_dir()?;
+        let staging = Staging::open(Arc::clone(vfs), staging_path, StagingConfig::default())
+            .await
+            .map_err(|err| format!("cannot open the staging of the client: {err}"))?;
         self.staging = Some(Arc::clone(&staging));
         Ok(staging)
     }
@@ -272,7 +279,15 @@ impl Gateways {
             let _ = tokio::time::timeout(super::STOP_GRACE, serving.finished()).await;
         }
         if let Some(staging) = self.staging {
-            let _ = tokio::time::timeout(super::STOP_GRACE, staging.settle(&VfsPath::root())).await;
+            match tokio::time::timeout(SETTLE_GRACE, staging.settle(&VfsPath::root())).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(error = %err, "staged client writes could not all finish uploading");
+                }
+                Err(_) => {
+                    warn!("staged client writes did not finish uploading before shutdown grace expired");
+                }
+            }
         }
     }
 }
@@ -397,7 +412,11 @@ fn mount_program(via: Via) -> &'static str {
 async fn unmount(target: &Path, before: Option<u64>) {
     let started = tokio::time::Instant::now();
     while device_of(target).await != before && started.elapsed() < UNMOUNT_FOR {
-        let _ = Command::new("/sbin/umount").arg(target).output().await;
+        let _ = Command::new("/sbin/umount")
+            .arg("--")
+            .arg(target)
+            .output()
+            .await;
         if device_of(target).await == before {
             return;
         }
@@ -405,7 +424,7 @@ async fn unmount(target: &Path, before: Option<u64>) {
     }
     if device_of(target).await != before {
         let _ = Command::new("/sbin/umount")
-            .args(["-f"])
+            .args(["-f", "--"])
             .arg(target)
             .output()
             .await;

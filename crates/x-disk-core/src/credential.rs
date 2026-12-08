@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
-use tracing::error;
-use x_disk_spec::{DriverConfig, SecretString, VfsError, VfsResult, SECRET_REF_PREFIX};
+use tokio::sync::Mutex;
+use tracing::{debug, error};
+use x_disk_spec::{DriverConfig, DriverKind, SecretString, VfsError, VfsResult, SECRET_REF_PREFIX};
 
 use crate::driver::{CredentialSink, StorageDriver};
 use crate::store::{PersistedMount, SecretStore};
@@ -14,6 +15,9 @@ use crate::store::{PersistedMount, SecretStore};
 pub struct StoredCredentials {
     store: Arc<dyn SecretStore>,
     mount_path: String,
+    write_lock: Arc<Mutex<()>>,
+    driver_id: Option<String>,
+    driver_kind: Option<DriverKind>,
 }
 
 impl StoredCredentials {
@@ -22,6 +26,9 @@ impl StoredCredentials {
         Self {
             store,
             mount_path: mount_path.to_owned(),
+            write_lock: Arc::new(Mutex::new(())),
+            driver_id: None,
+            driver_kind: None,
         }
     }
 
@@ -35,12 +42,33 @@ impl StoredCredentials {
         let Some(store) = store else {
             return;
         };
-        driver.set_credential_sink(Arc::new(Self::new(Arc::clone(store), mount_path)));
+        driver.set_credential_sink(Arc::new(Self {
+            store: Arc::clone(store),
+            mount_path: mount_path.to_owned(),
+            write_lock: Arc::new(Mutex::new(())),
+            driver_id: Some(driver.driver_id().to_owned()),
+            driver_kind: Some(driver.driver_kind()),
+        }));
     }
 
     /// Keeps `value` in place of the credential in `field` of the mount's stored configuration.
     pub async fn keep(&self, field: &str, value: &SecretString) -> VfsResult<()> {
+        let _guard = self.write_lock.lock().await;
         let mount = self.stored().await?;
+        if self
+            .driver_id
+            .as_deref()
+            .is_some_and(|expected| mount.driver_id != expected)
+            || self
+                .driver_kind
+                .is_some_and(|expected| mount.driver_kind != expected)
+        {
+            debug!(
+                mount = %self.mount_path,
+                "mount configuration changed before credential rotation landed; skipping persistence"
+            );
+            return Ok(());
+        }
         let mut config: serde_json::Value = serde_json::from_slice(&mount.config_json)
             .map_err(|err| VfsError::Internal(format!("invalid mount config JSON: {err}")))?;
         let current = config
@@ -49,23 +77,25 @@ impl StoredCredentials {
             .unwrap_or_default()
             .to_owned();
 
-        if let Some(key) = current.strip_prefix(SECRET_REF_PREFIX) {
-            // The credential lives in the secret store, under the same name and description.
-            let description = self
-                .store
-                .list_secrets()
-                .await?
-                .into_iter()
-                .find(|secret| secret.key == key)
-                .and_then(|secret| secret.description);
-            self.store
-                .put_secret(
-                    key,
-                    value.expose_secret().as_bytes(),
-                    description.as_deref(),
-                )
-                .await?;
-            return Ok(());
+        if let Some(key) = current.strip_prefix(SECRET_REF_PREFIX).map(str::trim) {
+            if !key.is_empty() {
+                // The credential lives in the secret store, under the same name and description.
+                let description = self
+                    .store
+                    .list_secrets()
+                    .await?
+                    .into_iter()
+                    .find(|secret| secret.key == key)
+                    .and_then(|secret| secret.description);
+                self.store
+                    .put_secret(
+                        key,
+                        value.expose_secret().as_bytes(),
+                        description.as_deref(),
+                    )
+                    .await?;
+                return Ok(());
+            }
         }
 
         config[field] = serde_json::Value::String(value.expose_secret().to_owned());
@@ -102,6 +132,9 @@ impl CredentialSink for StoredCredentials {
         let this = Self {
             store: Arc::clone(&self.store),
             mount_path: self.mount_path.clone(),
+            write_lock: Arc::clone(&self.write_lock),
+            driver_id: self.driver_id.clone(),
+            driver_kind: self.driver_kind,
         };
         let field = field.to_owned();
         tokio::spawn(async move {
@@ -390,7 +423,7 @@ mod tests {
         store
             .save_mount(
                 "/baidu",
-                "baidu",
+                "noted",
                 DriverKind::Baidu,
                 &config_json("rt-0"),
                 None,

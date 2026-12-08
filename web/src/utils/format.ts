@@ -21,7 +21,7 @@ export function formatTimestampMs(ms: number | null | undefined): string {
 
 /** How long a span of milliseconds is, down to what makes a difference for it. */
 export function formatDuration(ms: number | null | undefined): string {
-  if (!ms || !Number.isFinite(ms) || ms < 0) {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) {
     return "-";
   }
   const seconds = Math.floor(ms / 1000);

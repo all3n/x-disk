@@ -16,6 +16,7 @@ export interface DriverCapabilities {
   supports_write: boolean;
   supports_range_read: boolean;
   case_insensitive: boolean;
+  supports_set_mtime?: boolean;
 }
 
 export interface JsonSchemaProperty {
@@ -26,6 +27,8 @@ export interface JsonSchemaProperty {
   $ref?: string;
   /** The gateway exports a field that is a named type as a reference inside `allOf`. */
   allOf?: JsonSchemaProperty[];
+  anyOf?: JsonSchemaProperty[];
+  oneOf?: JsonSchemaProperty[];
 }
 
 export interface JsonSchemaObject {

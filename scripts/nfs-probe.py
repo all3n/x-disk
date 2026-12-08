@@ -90,6 +90,7 @@ def call(prog, vers, proc, args=b"", auth=b"\0\0\0\0" + struct.pack(">I", 0) + b
     sock.settimeout(10)
     r = Xdr(reply)
     got_xid, kind, reply_mark = r.u32(), r.u32(), r.u32()
+    assert got_xid == xid, f"RPC xid mismatch: got {got_xid}, expected {xid}"
     assert kind == 1, f"not an RPC reply: {kind}"
     assert reply_mark == 0, f"RPC denied: reject_stat={reply_mark}"
     r.u32()  # verifier flavor
@@ -197,7 +198,8 @@ assert r.u32() == 0
 print("GETATTR a.txt right after the write:", fattr(r))
 time.sleep(3.5)
 now = open(sys.argv[4], "rb").read()
-print("backing file after the idle upload:", now, "| landed:", now == first + original[1:])
+assert now == first + original[1:], f"backing file did not update: {now!r}"
+print("backing file after the idle upload:", now, "| landed: True")
 
 r = call(NFS, 3, 19, Xdr().put_opaque(root))  # FSINFO
 assert r.u32() == 0

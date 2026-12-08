@@ -306,28 +306,28 @@ impl Checks<'_> {
         // The modified time the caller carries reaches the drive when the capability says so
         // (section 4); what it reads back then says so.
         if self.driver.capabilities().supports_set_mtime {
-            let set_to = stated
-                .modified_at_ms
+            let original_mtime = stated.modified_at_ms;
+            let set_to = original_mtime
                 .map(|at| at + 60_000)
                 .unwrap_or(1_800_000_000_000);
             self.ok(
                 "set_mtime of a written file",
                 self.driver.set_mtime(&file, set_to).await,
             )?;
-            let stated = self.ok("stat after set_mtime", self.driver.stat(&file).await)?;
-            if stated.modified_at_ms != Some(set_to) {
+            let after_set = self.ok("stat after set_mtime", self.driver.stat(&file).await)?;
+            if after_set.modified_at_ms != Some(set_to) {
                 return Err(ConformanceFailure {
                     check: "stat after set_mtime",
                     detail: format!(
                         "the drive keeps a modified time but reads back {:?} for one set to {set_to}",
-                        stated.modified_at_ms
+                        after_set.modified_at_ms
                     ),
                 });
             }
             self.ok(
                 "set_mtime restored",
                 self.driver
-                    .set_mtime(&file, stated.modified_at_ms.unwrap_or(set_to))
+                    .set_mtime(&file, original_mtime.unwrap_or(set_to))
                     .await,
             )?;
         }

@@ -5,10 +5,10 @@ mod system;
 
 pub use system::SystemMonitor;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{FromRequestParts, Path, Query, State};
@@ -846,32 +846,22 @@ async fn create_mount(
         .map(str::to_string)
         .unwrap_or_else(|| derive_default_driver_id(&mount_path, req.config.kind()));
 
+    if state.vfs.mount_generation(&mount_path).is_some() {
+        return api_error_response(&VfsError::AlreadyExists(mount_path.to_string()));
+    }
+
     let driver =
         match factory.build_with_proxy(&driver_id, &resolved_config, resolved_proxy.as_ref()) {
             Ok(d) => d,
             Err(err) => return api_error_response(&err),
         };
 
-    StoredCredentials::attach(
-        driver.as_ref(),
-        mount_path.as_str(),
-        state.secret_store.as_ref(),
-    );
-
     let driver_id = driver.driver_id().to_string();
     let driver_kind = driver.driver_kind();
-    if let Err(err) = state
-        .vfs
-        .mount_with_proxy(mount_path.clone(), driver, proxy_id.clone())
-    {
-        return api_error_response(&err);
-    }
-
     if let Some(store) = &state.secret_store {
         let raw_json = match serde_json::to_vec(&req.config.to_unredacted_json()) {
             Ok(bytes) => bytes,
             Err(err) => {
-                let _ = state.vfs.unmount(&mount_path);
                 return api_error_response(&VfsError::Internal(format!(
                     "failed to encode mount config: {err}"
                 )));
@@ -887,9 +877,24 @@ async fn create_mount(
             )
             .await
         {
-            let _ = state.vfs.unmount(&mount_path);
             return api_error_response(&err);
         }
+    }
+
+    StoredCredentials::attach(
+        driver.as_ref(),
+        mount_path.as_str(),
+        state.secret_store.as_ref(),
+    );
+
+    if let Err(err) = state
+        .vfs
+        .mount_with_proxy(mount_path.clone(), driver, proxy_id.clone())
+    {
+        if let Some(store) = &state.secret_store {
+            let _ = store.delete_mount(mount_path.as_str()).await;
+        }
+        return api_error_response(&err);
     }
 
     let Some(info) = mounted(&state.vfs, &mount_path) else {
@@ -1145,6 +1150,32 @@ async fn put_secret(
 /// How long a drive is given to say whether it takes a mount's new credentials.
 const ASKED_FOR: Duration = Duration::from_secs(15);
 
+type SecretRebuildLocks = StdMutex<HashMap<(usize, String), Weak<tokio::sync::Mutex<()>>>>;
+
+static SECRET_REBUILD_LOCKS: LazyLock<SecretRebuildLocks> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+async fn acquire_secret_rebuild_lock(
+    vfs: &Arc<VfsService>,
+    key: &str,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut guard = SECRET_REBUILD_LOCKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let map_key = (Arc::as_ptr(vfs) as usize, key.to_owned());
+        if let Some(existing) = guard.get(&map_key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+            let created = Arc::new(tokio::sync::Mutex::new(()));
+            guard.insert(map_key, Arc::downgrade(&created));
+            created
+        }
+    };
+    lock.lock_owned().await
+}
+
 /// What became of each mount that takes a credential from the secret `key` stands for, built
 /// again on its new value (`vfs-semantics.md`, section 15). A mount whose drive refused the
 /// new credentials runs on as it was; all the others run on the new driver, a drive that could
@@ -1153,6 +1184,7 @@ async fn rebuilt_on(state: &ApiState, key: &str) -> Vec<SecretMountUpdate> {
     let (Some(store), Some(factory)) = (&state.secret_store, &state.driver_factory) else {
         return Vec::new();
     };
+    let _rebuild_guard = acquire_secret_rebuild_lock(&state.vfs, key).await;
     let mounts = match store.list_mounts().await {
         Ok(mounts) => mounts,
         Err(err) => {
@@ -1226,8 +1258,15 @@ async fn build_again(
     config: DriverConfig,
     key: &str,
 ) -> SecretMountUpdate {
+    let mount_path = match VfsPath::parse(&mount.mount_path) {
+        Ok(path) => path,
+        Err(err) => return left_as_it_was(mount, key, err.to_string()),
+    };
+    let Some(expected_generation) = vfs.mount_generation(&mount_path) else {
+        return left_as_it_was(mount, key, "mount is no longer active".to_string());
+    };
+
     let tried = async {
-        let mount_path = VfsPath::parse(&mount.mount_path).map_err(|err| err.to_string())?;
         let proxy = resolve_proxy_profile(mount.proxy_id.as_deref(), Some(store.as_ref()))
             .await
             .map_err(|err| err.to_string())?;
@@ -1238,16 +1277,13 @@ async fn build_again(
             .build_with_proxy(&mount.driver_id, &config, proxy.as_ref())
             .map_err(|err| err.to_string())?;
 
-        // What the drive rotates from here on is kept where the old credential came from.
-        StoredCredentials::attach(driver.as_ref(), mount_path.as_str(), Some(store));
-
         // The drive is asked whether it takes the new credentials before the driver is put in
         // place of the one that runs.
         let answer = the_answer(tokio::time::timeout(ASKED_FOR, driver.check_credentials()).await);
-        Ok::<_, String>((mount_path, driver, answer))
+        Ok::<_, String>((driver, answer))
     }
     .await;
-    let (mount_path, driver, answer) = match tried {
+    let (driver, answer) = match tried {
         Ok(built) => built,
         Err(reason) => return left_as_it_was(mount, key, reason),
     };
@@ -1257,8 +1293,15 @@ async fn build_again(
         Answer::Unchecked(said) => Some(said),
         Answer::Refused(said) => return left_as_it_was(mount, key, said),
     };
-    match vfs.remount_with_proxy(mount_path, driver, mount.proxy_id.clone()) {
-        Ok(()) => {
+    // What the drive rotates from here on is kept where the old credential came from.
+    StoredCredentials::attach(driver.as_ref(), mount_path.as_str(), Some(store));
+    match vfs.remount_if_generation(
+        mount_path,
+        expected_generation,
+        driver,
+        mount.proxy_id.clone(),
+    ) {
+        Ok(true) => {
             tracing::info!(
                 mount = %mount.mount_path,
                 secret = key,
@@ -1271,6 +1314,7 @@ async fn build_again(
                 reason: unchecked,
             }
         }
+        Ok(false) => left_as_it_was(mount, key, "mount changed while rebuilding".to_string()),
         Err(err) => left_as_it_was(mount, key, err.to_string()),
     }
 }
@@ -1581,11 +1625,12 @@ async fn stream_metrics(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     // Every mount's credentials are told at once, then whenever they change, each time before
     // the snapshot that saw them.
-    let opening = credentials_of(&state.vfs)
-        .into_iter()
-        .filter_map(credential_event)
-        .chain(std::iter::once(metrics_event(&state)));
     let told = credentials_of(&state.vfs);
+    let opening_events: Vec<Event> = told
+        .iter()
+        .filter_map(|(path, _, credential)| credential_event((path.clone(), credential.clone())))
+        .chain(std::iter::once(metrics_event(&state)))
+        .collect();
     let ongoing = stream::unfold((state, told), |(state, mut told)| async move {
         tokio::time::sleep(METRICS_EVERY).await;
         let now = credentials_of(&state.vfs);
@@ -1599,39 +1644,38 @@ async fn stream_metrics(
     })
     .flat_map(stream::iter);
 
-    Sse::new(stream::iter(opening).chain(ongoing).map(Ok)).keep_alive(KeepAlive::default())
+    Sse::new(stream::iter(opening_events).chain(ongoing).map(Ok)).keep_alive(KeepAlive::default())
 }
 
 /// How often the metrics stream takes a snapshot, and looks at the credentials.
 const METRICS_EVERY: Duration = Duration::from_secs(5);
 
-/// What a mount's drive said of its credentials; `None` for a mount whose drive is given none,
-/// and for one that is gone.
-type Credentials = Vec<(String, Option<CredentialStatus>)>;
+/// What a mount's drive said of its credentials paired with the mount generation (`None` status
+/// when the mount's drive is given no credentials).
+type Credentials = Vec<(String, u64, Option<CredentialStatus>)>;
 
 /// What each mount's drive said of its credentials, in mount order.
 fn credentials_of(vfs: &VfsService) -> Credentials {
-    vfs.mounts()
+    vfs.mount_snapshots()
         .into_iter()
-        .map(|info| (info.mount_path, info.credential))
+        .map(|(info, generation)| (info.mount_path, generation, info.credential))
         .collect()
 }
 
-/// What has to be told for `told` to be true of `now`: every mount whose credentials are not
-/// as they were told, new ones included, and every mount that is gone, told without any.
-fn until_told(told: &Credentials, now: &Credentials) -> Credentials {
+/// What has to be told for `told` to be true of `now`: every mount whose credentials or mount
+/// generation changed, new ones included, and every mount that is gone, told without any.
+fn until_told(told: &Credentials, now: &Credentials) -> Vec<(String, Option<CredentialStatus>)> {
     let mut to_tell = Vec::new();
-    for (path, credential) in now {
-        if told
-            .iter()
-            .any(|(told_path, told)| told_path == path && told == credential)
-        {
+    for (path, generation, credential) in now {
+        if told.iter().any(|(told_path, told_gen, told_cred)| {
+            told_path == path && told_gen == generation && told_cred == credential
+        }) {
             continue;
         }
         to_tell.push((path.clone(), credential.clone()));
     }
-    for (path, _) in told {
-        if !now.iter().any(|(now_path, _)| now_path == path) {
+    for (path, _, _) in told {
+        if !now.iter().any(|(now_path, _, _)| now_path == path) {
             to_tell.push((path.clone(), None));
         }
     }
@@ -1769,7 +1813,9 @@ fn build_api_http_client(
     proxy: Option<&ProxyProfile>,
     timeout: Duration,
 ) -> VfsResult<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(timeout);
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(profile) = proxy {
         profile.validate()?;
         let mut req_proxy = reqwest::Proxy::all(profile.endpoint()).map_err(|err| {
@@ -1848,6 +1894,7 @@ fn validate_oauth_token_uri(
     if uri == default_uri {
         return Ok(uri.to_string());
     }
+    #[cfg(test)]
     if let Some(rest) = uri.strip_prefix("http://127.0.0.1:") {
         let (port, _) = rest.split_once('/').unwrap_or((rest, ""));
         if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {

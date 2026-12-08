@@ -23,6 +23,7 @@ mod conformance;
 
 use crate::proxy::{build_http_client, request_failed};
 use crate::spool::{spool_body, StagingFile};
+use crate::token::send_again;
 
 const DEFAULT_QUARK_API_BASE: &str = "https://drive-pc.quark.cn";
 const DEFAULT_QUARK_REFERER: &str = "https://pan.quark.cn/";
@@ -259,11 +260,13 @@ impl QuarkDriver {
         api_base: impl Into<String>,
         proxy: Option<&ProxyProfile>,
     ) -> VfsResult<Self> {
-        if cfg.cookie.expose_secret().trim().is_empty() {
+        let cookie_trimmed = cfg.cookie.expose_secret().trim();
+        if cookie_trimmed.is_empty() {
             return Err(VfsError::InvalidPath(
                 "Quark cookie must not be empty".to_string(),
             ));
         }
+        let cookie = SecretString::from(cookie_trimmed.to_string());
 
         let driver_id = id.into();
         let api_base = api_base.into().trim_end_matches('/').to_string();
@@ -298,7 +301,7 @@ impl QuarkDriver {
         Ok(Self {
             id: driver_id,
             api_base,
-            cookie: cfg.cookie.clone(),
+            cookie,
             root_fid,
             referer,
             user_agent,
@@ -357,45 +360,26 @@ impl QuarkDriver {
         let mut out = Vec::new();
         for page in 1..=MAX_LIST_PAGES {
             let page_str = page.to_string();
-            let resp = self
-                .apply_quark_headers(self.http.get(&url))
-                .query(&[
-                    ("pr", "ucpro"),
-                    ("fr", "pc"),
-                    ("pdir_fid", dir_fid),
-                    ("_page", page_str.as_str()),
-                    ("_size", QUARK_PAGE_SIZE.to_string().as_str()),
-                    ("_sort", "file_type:asc,file_name:asc"),
-                ])
-                .send()
-                .await
-                .map_err(|e| request_failed("quark list failed", e))?;
-
-            let status = resp.status();
-            if status.as_u16() == 401 || status.as_u16() == 403 {
-                self.mark_expired();
-                return Err(VfsError::CredentialExpired(format!(
-                    "quark list rejected with HTTP {status}"
-                )));
-            }
-            if !status.is_success() {
-                return Err(VfsError::Backend(format!(
-                    "quark list returned HTTP {status}"
-                )));
-            }
+            let req = self.apply_quark_headers(self.http.get(&url)).query(&[
+                ("pr", "ucpro"),
+                ("fr", "pc"),
+                ("pdir_fid", dir_fid),
+                ("_page", page_str.as_str()),
+                ("_size", QUARK_PAGE_SIZE.to_string().as_str()),
+                ("_sort", "file_type:asc,file_name:asc"),
+            ]);
+            let resp = send_again(req, "quark list").await?;
+            self.check_http_status(resp.status(), "list")?;
 
             let parsed: QuarkSortResp = resp
                 .json()
                 .await
                 .map_err(|e| request_failed("quark list JSON invalid", e))?;
-            if let Err(err) =
-                check_quark_status(parsed.code, parsed.status, parsed.message.as_deref())
-            {
-                if matches!(err, VfsError::CredentialExpired(_)) {
-                    self.mark_expired();
-                }
-                return Err(err);
-            }
+            self.note_expiry(check_quark_status(
+                parsed.code,
+                parsed.status,
+                parsed.message.as_deref(),
+            ))?;
 
             let items = parsed.data.map(|d| d.list).unwrap_or_default();
             let page_len = items.len();
@@ -497,7 +481,7 @@ impl QuarkDriver {
         let (parent_fid, file_name) = self.ensure_writable(path).await?;
 
         let pre_url = format!("{}/1/clouddrive/file/upload/pre", self.api_base);
-        let pre_resp = self
+        let pre_req = self
             .apply_quark_headers(self.http.post(&pre_url))
             .query(&[("pr", "ucpro"), ("fr", "pc")])
             .json(&serde_json::json!({
@@ -505,19 +489,17 @@ impl QuarkDriver {
                 "file_name": file_name,
                 "size": size,
                 "format_type": "application/octet-stream"
-            }))
-            .send()
-            .await
-            .map_err(|e| request_failed("quark upload pre failed", e))?;
+            }));
+        let pre_resp = self.send_checked(pre_req, "upload pre").await?;
         let pre_parsed: QuarkGenericResp = pre_resp
             .json()
             .await
             .map_err(|e| request_failed("quark upload pre JSON invalid", e))?;
-        check_quark_status(
+        self.note_expiry(check_quark_status(
             pre_parsed.code,
             pre_parsed.status,
             pre_parsed.message.as_deref(),
-        )?;
+        ))?;
 
         let data_obj = pre_parsed.data.ok_or_else(|| {
             VfsError::Unsupported("quark upload pre returned no data".to_string())
@@ -569,22 +551,23 @@ impl QuarkDriver {
         }
 
         let finish_url = format!("{}/1/clouddrive/file/upload/finish", self.api_base);
-        let fin_resp = self
+        let fin_req = self
             .apply_quark_headers(self.http.post(&finish_url))
             .query(&[("pr", "ucpro"), ("fr", "pc")])
             .json(&serde_json::json!({
                 "obj_key": fid,
                 "task_id": data_obj.task_id,
-            }))
-            .send()
+            }));
+        let fin_resp = self.send_checked(fin_req, "upload finish").await?;
+        let fin_parsed: QuarkGenericResp = fin_resp
+            .json()
             .await
-            .map_err(|e| request_failed("quark upload finish failed", e))?;
-        if !fin_resp.status().is_success() {
-            return Err(VfsError::Backend(format!(
-                "quark upload finish returned HTTP {}",
-                fin_resp.status()
-            )));
-        }
+            .map_err(|e| request_failed("quark upload finish JSON invalid", e))?;
+        self.note_expiry(check_quark_status(
+            fin_parsed.code,
+            fin_parsed.status,
+            fin_parsed.message.as_deref(),
+        ))?;
 
         let entry = QuarkEntry {
             fid,
@@ -719,6 +702,7 @@ impl QuarkDriver {
                 parsed.message.as_deref(),
             ))?;
             let Some(data) = parsed.data else {
+                tokio::time::sleep(TASK_POLL_INTERVAL).await;
                 continue;
             };
             if !data.finish {
@@ -741,6 +725,27 @@ impl QuarkDriver {
         )))
     }
 
+    /// Checks an HTTP response status for Quark expiry, rate limiting, and backend failures.
+    fn check_http_status(&self, status: reqwest::StatusCode, what: &str) -> VfsResult<()> {
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            self.mark_expired();
+            return Err(VfsError::CredentialExpired(format!(
+                "quark {what} HTTP {status}"
+            )));
+        }
+        if status.as_u16() == 429 {
+            return Err(VfsError::RateLimited {
+                retry_after_secs: Some(5),
+            });
+        }
+        if !status.is_success() {
+            return Err(VfsError::Backend(format!(
+                "quark {what} returned HTTP {status}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Sends `request` and refuses an expired Cookie or a failed status alike.
     async fn send_checked(
         &self,
@@ -751,18 +756,7 @@ impl QuarkDriver {
             .send()
             .await
             .map_err(|e| request_failed(format!("quark {what} failed"), e))?;
-        let status = resp.status();
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            self.mark_expired();
-            return Err(VfsError::CredentialExpired(format!(
-                "quark {what} HTTP {status}"
-            )));
-        }
-        if !status.is_success() {
-            return Err(VfsError::Backend(format!(
-                "quark {what} returned HTTP {status}"
-            )));
-        }
+        self.check_http_status(resp.status(), what)?;
         Ok(resp)
     }
 
@@ -777,17 +771,31 @@ impl QuarkDriver {
     /// Drops the cached entry of `path` and, because removing a directory removes its children
     /// as well, every cached descendant.
     async fn invalidate_entry_tree(&self, path: &VfsPath) {
+        if path.is_root() {
+            self.entry_cache.invalidate_all();
+            self.listed_dirs.invalidate_all();
+            return;
+        }
         self.entry_cache.invalidate(path.as_str()).await;
         self.listed_dirs.invalidate(path.as_str()).await;
         let prefix = format!("{}/", path.as_str());
-        let descendants: Vec<String> = self
+        let entry_descendants: Vec<String> = self
             .entry_cache
             .iter()
             .filter(|(key, _)| key.starts_with(&prefix))
             .map(|(key, _)| key.to_string())
             .collect();
-        for key in descendants {
+        for key in entry_descendants {
             self.entry_cache.invalidate(&key).await;
+        }
+        let dir_descendants: Vec<String> = self
+            .listed_dirs
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, _)| key.to_string())
+            .collect();
+        for key in dir_descendants {
+            self.listed_dirs.invalidate(&key).await;
         }
     }
 
@@ -877,38 +885,21 @@ impl StorageDriver for QuarkDriver {
         }
 
         let dl_api = format!("{}/1/clouddrive/file/download", self.api_base);
-        let dl_resp = self
+        let dl_req = self
             .apply_quark_headers(self.http.post(&dl_api))
             .query(&[("pr", "ucpro"), ("fr", "pc")])
-            .json(&serde_json::json!({ "fids": [entry.fid] }))
-            .send()
-            .await
-            .map_err(|e| request_failed("quark download URL request failed", e))?;
-
-        let status = dl_resp.status();
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            self.mark_expired();
-            return Err(VfsError::CredentialExpired(format!(
-                "quark download API HTTP {status}"
-            )));
-        }
-        if !status.is_success() {
-            return Err(VfsError::Backend(format!(
-                "quark download API returned HTTP {status}"
-            )));
-        }
+            .json(&serde_json::json!({ "fids": [entry.fid] }));
+        let dl_resp = self.send_checked(dl_req, "download URL request").await?;
 
         let parsed: QuarkDownloadResp = dl_resp
             .json()
             .await
             .map_err(|e| request_failed("quark download JSON invalid", e))?;
-        if let Err(err) = check_quark_status(parsed.code, parsed.status, parsed.message.as_deref())
-        {
-            if matches!(err, VfsError::CredentialExpired(_)) {
-                self.mark_expired();
-            }
-            return Err(err);
-        }
+        self.note_expiry(check_quark_status(
+            parsed.code,
+            parsed.status,
+            parsed.message.as_deref(),
+        ))?;
 
         let download_url = parsed
             .data
@@ -919,30 +910,12 @@ impl StorageDriver for QuarkDriver {
 
         let end_inclusive = end - 1;
         let range_hdr = format!("bytes={}-{end_inclusive}", range.offset);
-        let stream_resp = self
+        let stream_req = self
             .apply_quark_headers(self.http.get(&download_url))
-            .header(RANGE, range_hdr)
-            .send()
-            .await
-            .map_err(|e| request_failed("quark stream download failed", e))?;
-
+            .header(RANGE, range_hdr);
+        let stream_resp = send_again(stream_req, "quark stream download").await?;
         let stream_status = stream_resp.status();
-        if stream_status.as_u16() == 401 || stream_status.as_u16() == 403 {
-            self.mark_expired();
-            return Err(VfsError::CredentialExpired(format!(
-                "quark download stream rejected with HTTP {stream_status}"
-            )));
-        }
-        if stream_status.as_u16() == 429 {
-            return Err(VfsError::RateLimited {
-                retry_after_secs: Some(5),
-            });
-        }
-        if !stream_status.is_success() {
-            return Err(VfsError::Backend(format!(
-                "quark stream returned HTTP {stream_status}"
-            )));
-        }
+        self.check_http_status(stream_status, "download stream")?;
 
         let bytes = stream_resp
             .bytes()
@@ -1119,7 +1092,7 @@ impl StorageDriver for QuarkDriver {
             .ok_or_else(|| VfsError::InvalidPath(path.to_string()))?;
 
         let url = format!("{}/1/clouddrive/file", self.api_base);
-        let resp = self
+        let req = self
             .apply_quark_headers(self.http.post(&url))
             .query(&[("pr", "ucpro"), ("fr", "pc")])
             .json(&serde_json::json!({
@@ -1127,16 +1100,18 @@ impl StorageDriver for QuarkDriver {
                 "file_name": file_name,
                 "dir_path": "",
                 "dir_init_lock": false
-            }))
-            .send()
-            .await
-            .map_err(|e| request_failed("quark mkdir failed", e))?;
+            }));
+        let resp = self.send_checked(req, "mkdir").await?;
 
         let parsed: QuarkGenericResp = resp
             .json()
             .await
             .map_err(|e| request_failed("quark mkdir JSON invalid", e))?;
-        check_quark_status(parsed.code, parsed.status, parsed.message.as_deref())?;
+        self.note_expiry(check_quark_status(
+            parsed.code,
+            parsed.status,
+            parsed.message.as_deref(),
+        ))?;
 
         let fid = parsed
             .data
@@ -1263,6 +1238,7 @@ impl Probe {
             .header(REFERER, &self.referer)
             .header(ORIGIN, "https://pan.quark.cn")
             .header(USER_AGENT, &self.user_agent)
+            .timeout(Duration::from_secs(30))
             .send()
             .await
             .map_err(|e| request_failed("quark heartbeat failed", e))?;
@@ -1279,11 +1255,33 @@ impl Probe {
                 "quark cookie expired".to_string(),
             ));
         }
+        if status.as_u16() == 429 {
+            return Err(VfsError::RateLimited {
+                retry_after_secs: Some(5),
+            });
+        }
         if !status.is_success() {
             // What was answered tells nothing of the Cookie: it is thought of as it was.
             return Err(VfsError::Backend(format!(
                 "quark heartbeat returned HTTP {status}"
             )));
+        }
+
+        let parsed: QuarkGenericResp = resp
+            .json()
+            .await
+            .map_err(|e| request_failed("quark heartbeat JSON invalid", e))?;
+        if let Err(err) = check_quark_status(parsed.code, parsed.status, parsed.message.as_deref())
+        {
+            if matches!(err, VfsError::CredentialExpired(_)) {
+                self.cookie_state.refused();
+                warn!(
+                    driver_id = %self.driver_id,
+                    event = "quark_cookie_expired",
+                    "the drive would not take the Cookie; the mount has to be authorized again"
+                );
+            }
+            return Err(err);
         }
 
         self.cookie_state.took();

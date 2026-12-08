@@ -419,7 +419,12 @@ export function App() {
             <ProxiesPage key={`proxies-${authRevision}`} />
           )}
           {authChecked && !needsLogin && activeTab === "secrets" && (
-            <SecretsPage key={`secrets-${authRevision}`} />
+            <SecretsPage
+              key={`secrets-${authRevision}`}
+              onMountsChanged={() => {
+                void refreshGlobal();
+              }}
+            />
           )}
           {authChecked && !needsLogin && activeTab === "analytics" && (
             <Suspense fallback={<Spin />}>

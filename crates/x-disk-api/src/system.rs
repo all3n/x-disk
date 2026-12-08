@@ -26,7 +26,7 @@ struct Reading {
     usage: ResourceUsage,
     virtual_memory_bytes: u64,
     cpu_time_ms: u64,
-    taken_at: Instant,
+    taken_at: Option<Instant>,
 }
 
 impl SystemMonitor {
@@ -69,7 +69,10 @@ impl SystemMonitor {
             build,
             host,
             pid,
-            started_at_ms: process.map_or(now_ms(), |process| process.start_time() * 1000),
+            started_at_ms: process
+                .map(|process| process.start_time())
+                .filter(|&started| started > 0)
+                .map_or_else(now_ms, |started| started * 1000),
             reading: Mutex::new(Reading {
                 system,
                 usage: ResourceUsage {
@@ -82,7 +85,7 @@ impl SystemMonitor {
                 },
                 virtual_memory_bytes: 0,
                 cpu_time_ms: 0,
-                taken_at: Instant::now() - LEAST_BETWEEN_READINGS,
+                taken_at: None,
             }),
         };
         // The first reading knows the memory; the processor figures need the one after it.
@@ -116,7 +119,10 @@ impl SystemMonitor {
     /// The latest reading, taken now when the one before it is far enough back.
     fn read(&self) -> Taken {
         let mut reading = lock(&self.reading);
-        if reading.taken_at.elapsed() >= LEAST_BETWEEN_READINGS {
+        if reading
+            .taken_at
+            .is_none_or(|at| at.elapsed() >= LEAST_BETWEEN_READINGS)
+        {
             reading.system.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&[Pid::from_u32(self.pid)]),
                 false,
@@ -146,7 +152,7 @@ impl SystemMonitor {
             };
             reading.virtual_memory_bytes = mapped;
             reading.cpu_time_ms = cpu_time;
-            reading.taken_at = Instant::now();
+            reading.taken_at = Some(Instant::now());
         }
         Taken {
             usage: reading.usage.clone(),

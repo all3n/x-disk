@@ -62,9 +62,27 @@ jobs:
       - name: Run the quality gate
         run: ./manager check
 
+      - name: Check optional CLI features compile
+        run: cargo check -p x-disk-cli --all-features
+
       # The OpenAPI document and the driver JSON schemas are generated from the code; a
       # difference here means specs/ was not re-exported (Spec-First).
       - name: Check specs/ against the code
         run: |
           cargo run -p x-disk-cli -- spec export --out-dir specs
           git diff --exit-code -- specs
+
+  cross-platform-check:
+    name: Cross-platform check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace targets compile
+        run: cargo check --workspace --all-targets

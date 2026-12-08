@@ -63,7 +63,11 @@ impl ProxyProfile {
             ));
         }
         let host = self.host.trim();
-        if host.is_empty() || host.contains("://") || host.chars().any(char::is_whitespace) {
+        if host.is_empty()
+            || host.contains("://")
+            || host.chars().any(char::is_whitespace)
+            || host.contains(['@', '/', '\\', '?', '#'])
+        {
             return Err(VfsError::InvalidPath(format!(
                 "invalid proxy host (must be hostname or IP without scheme): {}",
                 self.host

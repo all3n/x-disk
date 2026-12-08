@@ -94,6 +94,10 @@ leftovers() {
     done
 }
 
+strip_ansi() {
+    sed "$(printf 's/\033\\[[0-9;]*m//g')" "$@"
+}
+
 # `mounted <way> [more arguments]`: starts `x-disk mount` on a mount point of its own and waits
 # until the system shows the mount. The drive starts out as it was seeded.
 mounted() {
@@ -109,7 +113,7 @@ mounted() {
     MOUNTER=$!
     until_true '[ "$(/usr/bin/stat -f %d "'"$MNT"'")" != "'"$BEFORE"'" ]' || {
         echo "the mount did not come up: $*" >&2
-        sed 's/\x1b\[[0-9;]*m//g' "$LOG" >&2
+        strip_ansi "$LOG" >&2
         exit 2
     }
 }
@@ -158,6 +162,7 @@ reached_by_the_table() {
         FAILED=$((FAILED + 1))
     fi
     port=${shown#http://localhost:}
+    port=${port%%/*}
     check "nothing is served outside the mount's own path" \
         '[ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://localhost:'"$port"'/dav/site/hello.txt")" = 404 ] && \
          [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://localhost:'"$port"'/")" = 404 ]'
@@ -167,9 +172,6 @@ reached_by_the_table() {
 no_password_in_the_table() {
     ! mount | grep " on $MNT " | grep -qE ":[0-9a-f]{16,}@"
 }
-
-# The NFS mount table line names the export; there is no credential to hide (section 16).
-no_password_in_the_table() { :; }
 
 # The NFS gateway takes no credential at all; the mount says so itself.
 reachable_without_a_credential() {
@@ -254,12 +256,12 @@ reads_and_writes "--via auto"
 what_is_left_visible "--via auto" smb
 LOG=$WORK/$(basename "$MNT").log
 check "--via auto: said how it mounts" \
-    'sed "s/\x1b\[[0-9;]*m//g" '"$LOG"' | grep -q "the drives are mounted"'
+    'strip_ansi '"$LOG"' | grep -q "the drives are mounted"'
 unmounted_by_hand "--via auto"
 
 echo "what is refused:"
 check "--allow-other is for FUSE alone" \
-    '[ "$("$BIN" mount "$MNT" --no-db --via smb --allow-other 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | grep -c "allow-other is for --via fuse")" -ge 1 ]'
+    '[ "$("$BIN" mount "$MNT" --no-db --via smb --allow-other 2>&1 | strip_ansi | grep -c "allow-other is for --via fuse")" -ge 1 ]'
 MNT=
 check "nothing is left mounted" '! mount | grep -q " on '"$WORK"'"'
 

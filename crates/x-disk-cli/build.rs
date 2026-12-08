@@ -11,12 +11,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
 
+    let asked = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .unwrap_or_default()
+    };
+
     // Read again when the commit moves, or when anything changes that goes into the binary or
     // into what `git describe` says about the tree.
+    for git_part in ["HEAD", "refs", "packed-refs"] {
+        let resolved = asked(&["rev-parse", "--git-path", git_part]);
+        if !resolved.is_empty() {
+            let candidate = root.join(&resolved);
+            if candidate.exists() {
+                println!("cargo:rerun-if-changed={}", candidate.display());
+            }
+        }
+    }
     for part in [
-        ".git/HEAD",
-        ".git/refs",
-        ".git/packed-refs",
         "crates",
         "Cargo.toml",
         "Cargo.lock",
@@ -35,24 +52,10 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
 
-    let asked = |args: &[&str]| {
-        Command::new("git")
-            .args(args)
-            .current_dir(&root)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            .unwrap_or_default()
-    };
     // Nothing of this is there when the binary is built outside a checkout; that is fine.
     set(
         "X_DISK_BUILD_DESCRIBE",
         &asked(&["describe", "--tags", "--long", "--always", "--dirty"]),
-    );
-    set(
-        "X_DISK_BUILD_COMMIT",
-        &asked(&["rev-parse", "--short=12", "HEAD"]),
     );
     set(
         "X_DISK_BUILD_RUSTC",
