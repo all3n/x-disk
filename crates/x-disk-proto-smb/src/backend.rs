@@ -122,7 +122,11 @@ impl Namespace {
             path: Mutex::new(path),
             staged: Locked::new(None),
         });
-        lock(&self.opened).push(Arc::downgrade(&opened));
+        let mut list = lock(&self.opened);
+        if list.len() >= 256 {
+            list.retain(|held| held.strong_count() > 0);
+        }
+        list.push(Arc::downgrade(&opened));
         opened
     }
 
@@ -250,15 +254,22 @@ impl Namespace {
         if emptied {
             // A staged copy the file has is cut to zero with it, so that whoever writes through
             // another handle goes on writing the emptied file, as on a disk.
-            let staged = self
-                .staging
-                .open_write(&target, true)
-                .await
-                .map_err(|err| failed(&target, err))?;
-            staged
-                .upload(&self.vfs)
-                .await
-                .map_err(|err| failed(&target, err))?;
+            if self.staging.staged_size(&target).is_some() {
+                let staged = self
+                    .staging
+                    .open_write(&target, true)
+                    .await
+                    .map_err(|err| failed(&target, err))?;
+                staged
+                    .upload(&self.vfs)
+                    .await
+                    .map_err(|err| failed(&target, err))?;
+            } else {
+                self.vfs
+                    .write(&target, Bytes::new())
+                    .await
+                    .map_err(|err| failed(&target, err))?;
+            }
         }
         let opened = self.opening(target);
         Ok((
@@ -288,7 +299,7 @@ impl Namespace {
                     .list(&target)
                     .await
                     .map_err(|err| failed(&target, err))?;
-                if !children.is_empty() {
+                if children.iter().any(|child| !is_noise(&child.name)) {
                     return Err(SmbError::NotEmpty);
                 }
             }
@@ -466,8 +477,12 @@ impl Handle for File {
         // drive when it keeps one (section 4), and is accepted and dropped when it does not.
         // SMB says when in FILETIME: 100 ns ticks since 1601.
         if let Some(ticks) = times.last_write_time {
-            let ms = (ticks / 10_000) as i64 - 11_644_473_600_000;
-            let _ = self.share.vfs.set_mtime(&path, ms).await;
+            if ticks != 0 && ticks < u64::MAX - 1 {
+                let ms = (ticks / 10_000) as i64 - 11_644_473_600_000;
+                if !self.share.staging.note_mtime(&path, ms).await {
+                    let _ = self.share.vfs.set_mtime(&path, ms).await;
+                }
+            }
         }
         Ok(())
     }
@@ -506,12 +521,12 @@ impl Handle for File {
         let Some(staged) = staged else {
             return Ok(());
         };
-        let path = self.opened.path();
         if self.delete_on_close {
-            // The file goes once this was its last open: what was staged for it is dropped.
-            self.share.staging.seal(&path).await.keep_them_out();
+            // Skip uploading on close; `VfsShare::unlink` discards staged content once the last
+            // handle closes, so other open handles on the same path keep their staged writes.
             return Ok(());
         }
+        let path = self.opened.path();
         self.share
             .staging
             .close(staged)
@@ -540,7 +555,14 @@ impl Handle for Directory {
         info_of(&self.share.root_name, &path, found)
     }
 
-    async fn set_times(&self, _times: FileTimes) -> SmbResult<()> {
+    async fn set_times(&self, times: FileTimes) -> SmbResult<()> {
+        let path = self.opened.path();
+        if let Some(ticks) = times.last_write_time {
+            if ticks != 0 && ticks < u64::MAX - 1 {
+                let ms = (ticks / 10_000) as i64 - 11_644_473_600_000;
+                let _ = self.share.vfs.set_mtime(&path, ms).await;
+            }
+        }
         Ok(())
     }
 
@@ -676,24 +698,92 @@ fn is_noise(name: &str) -> bool {
 /// Whether `name` answers to an SMB search pattern: `*` and `?`, with the DOS forms `<`, `>`
 /// and `"`, compared without regard to ASCII case (MS-FSA 2.1.4.4).
 fn matches(pattern: Option<&str>, name: &str) -> bool {
-    fn inner(pattern: &[u8], name: &[u8]) -> bool {
-        match (pattern.first(), name.first()) {
-            (None, None) => true,
-            (None, Some(_)) => false,
-            (Some(p), None) => *p == b'*' && inner(&pattern[1..], name),
-            (Some(p), Some(n)) => {
-                let (p, n) = (p.to_ascii_lowercase(), n.to_ascii_lowercase());
-                if p == b'*' || p == b'<' {
-                    inner(&pattern[1..], name) || inner(pattern, &name[1..])
-                } else if matches!(p, b'?' | b'>' | b'"') {
-                    n != b'.' && inner(&pattern[1..], &name[1..])
-                } else {
-                    p == n && inner(&pattern[1..], &name[1..])
+    let Some(pattern) = pattern else {
+        return true;
+    };
+    let p_chars: Vec<char> = pattern.chars().collect();
+    let n_chars: Vec<char> = name.chars().collect();
+    let n = n_chars.len();
+
+    // Precompute whether a '.' exists strictly after index `j` in `name` (for DOS_STAR `<`).
+    let mut has_later_dot = vec![false; n + 1];
+    let mut seen_dot = false;
+    for j in (0..n).rev() {
+        has_later_dot[j] = seen_dot;
+        if n_chars[j] == '.' {
+            seen_dot = true;
+        }
+    }
+
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for &p in &p_chars {
+        let mut next = vec![false; n + 1];
+        match p {
+            '*' => {
+                let mut matched = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        matched = true;
+                    }
+                    next[j] = matched;
+                }
+            }
+            '<' => {
+                // DOS_STAR: zero or more characters, stopping before the final '.' when present.
+                for j in 0..=n {
+                    if dp[j] {
+                        next[j] = true;
+                    }
+                    if next[j] && j < n && (n_chars[j] != '.' || has_later_dot[j]) {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            '?' => {
+                for j in 0..n {
+                    if dp[j] {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            '>' => {
+                // DOS_QM: single char other than '.', or zero chars before '.' / end-of-name.
+                for j in 0..=n {
+                    if dp[j] {
+                        if j == n || n_chars[j] == '.' {
+                            next[j] = true;
+                        }
+                        if j < n && n_chars[j] != '.' {
+                            next[j + 1] = true;
+                        }
+                    }
+                }
+            }
+            '"' => {
+                // DOS_DOT: matches '.' or end-of-name.
+                for j in 0..=n {
+                    if dp[j] {
+                        if j == n {
+                            next[j] = true;
+                        } else if n_chars[j] == '.' {
+                            next[j + 1] = true;
+                        }
+                    }
+                }
+            }
+            lit => {
+                let lit_lower = lit.to_ascii_lowercase();
+                for j in 0..n {
+                    if dp[j] && lit_lower == n_chars[j].to_ascii_lowercase() {
+                        next[j + 1] = true;
+                    }
                 }
             }
         }
+        dp = next;
     }
-    pattern.is_none_or(|pattern| inner(pattern.as_bytes(), name.as_bytes()))
+    dp[n]
 }
 
 /// How many bytes a write took, as SMB counts them.

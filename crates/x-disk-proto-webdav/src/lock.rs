@@ -2,11 +2,14 @@
 //! (`vfs-semantics.md`, section 2).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 use x_disk_core::{VfsPath, VfsService};
+
+/// Maximum active locks held in memory at once.
+const MAX_LOCKS: usize = 4096;
 
 /// The longest a lock lasts, whatever the client asks for.
 const LONGEST: Duration = Duration::from_secs(3600);
@@ -144,22 +147,34 @@ impl LockTable {
         (self.clock)()
     }
 
-    /// Takes a lock on `root`, or says which lock is in the way.
+    fn lock_map(&self) -> MutexGuard<'_, HashMap<VfsPath, Lock>> {
+        self.locks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes a lock on `root`, or says which lock is in the way (`Err(None)` when the table is full).
     pub(crate) fn take(
         &self,
         root: VfsPath,
         reach: Reach,
         owner: String,
         seconds: u64,
-    ) -> Result<Lock, Lock> {
-        let mut locks = self.locks.lock().unwrap();
+    ) -> Result<Lock, Option<Lock>> {
+        let mut locks = self.lock_map();
         let now = self.now();
         forget_expired(&mut locks, now);
         let in_the_way = locks.values().find(|held| {
-            held.covers(&root) || (reach != Reach::Resource && strictly_below(&held.root, &root))
+            held.covers(&root)
+                || match reach {
+                    Reach::Resource => false,
+                    Reach::Members => held.root.parent().as_ref() == Some(&root),
+                    Reach::Tree => strictly_below(&held.root, &root),
+                }
         });
         if let Some(held) = in_the_way {
-            return Err(held.clone());
+            return Err(Some(held.clone()));
+        }
+        if locks.len() >= MAX_LOCKS {
+            return Err(None);
         }
         let lock = Lock {
             token: format!("opaquelocktoken:{}", Uuid::new_v4()),
@@ -175,7 +190,7 @@ impl LockTable {
 
     /// Extends the lock that `token` holds on `root`, if it holds one.
     pub(crate) fn extend(&self, root: &VfsPath, token: &str, seconds: u64) -> Option<Lock> {
-        let mut locks = self.locks.lock().unwrap();
+        let mut locks = self.lock_map();
         let now = self.now();
         forget_expired(&mut locks, now);
         let held = locks.get_mut(root)?;
@@ -189,7 +204,7 @@ impl LockTable {
 
     /// Drops the lock that `token` holds on `root`, if it holds one.
     pub(crate) fn release(&self, root: &VfsPath, token: &str) -> bool {
-        let mut locks = self.locks.lock().unwrap();
+        let mut locks = self.lock_map();
         forget_expired(&mut locks, self.now());
         let held = locks.get(root);
         if held.is_none_or(|held| held.token != token) {
@@ -201,12 +216,16 @@ impl LockTable {
 
     /// The lock taken on `root` itself, if there is one.
     pub(crate) fn on(&self, root: &VfsPath) -> Option<Lock> {
-        self.alive().get(root).cloned()
+        let mut locks = self.lock_map();
+        forget_expired(&mut locks, self.now());
+        locks.get(root).cloned()
     }
 
     /// The locks a change of `path` has to show the tokens of.
     pub(crate) fn covering(&self, path: &VfsPath) -> Vec<Lock> {
-        self.alive()
+        let mut locks = self.lock_map();
+        forget_expired(&mut locks, self.now());
+        locks
             .values()
             .filter(|held| held.covers(path))
             .cloned()
@@ -215,18 +234,13 @@ impl LockTable {
 
     /// The locks taken below `path`, which go away with it when all of `path` goes.
     pub(crate) fn below(&self, path: &VfsPath) -> Vec<Lock> {
-        self.alive()
+        let mut locks = self.lock_map();
+        forget_expired(&mut locks, self.now());
+        locks
             .values()
             .filter(|held| strictly_below(&held.root, path))
             .cloned()
             .collect()
-    }
-
-    /// The locks that have not run out yet, having forgotten the others.
-    fn alive(&self) -> HashMap<VfsPath, Lock> {
-        let mut locks = self.locks.lock().unwrap();
-        forget_expired(&mut locks, self.now());
-        locks.clone()
     }
 }
 
@@ -395,13 +409,31 @@ pub(crate) fn asked(body: &[u8]) -> Result<Asked, ()> {
     if !scope.contains("exclusive") || !kind.contains("write") {
         return Ok(Asked::Other);
     }
-    // The owner is optional.
+    // The owner is optional; normalize `<href>` or escape plain text to avoid XML injection
+    // or unbound namespace prefixes when echoed in `PROPFIND`.
     Ok(Asked::Take {
-        owner: element(text, "owner")
-            .unwrap_or_default()
-            .trim()
-            .to_string(),
+        owner: sanitize_owner(element(text, "owner").unwrap_or_default()),
     })
+}
+
+fn sanitize_owner(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(href) = element(trimmed, "href") {
+        return format!("<D:href>{}</D:href>", escape_xml_text(href.trim()));
+    }
+    escape_xml_text(trimmed)
+}
+
+fn escape_xml_text(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 /// What `chars` say up to `end`, which is consumed with them. `None` when `end` never comes.
@@ -518,11 +550,11 @@ mod tests {
         // The collection itself, and the member a depth of 1 reaches.
         assert_eq!(
             table.take(path("/d"), Reach::Tree, String::new(), 60),
-            Err(dir.clone())
+            Err(Some(dir.clone()))
         );
         assert_eq!(
             table.take(path("/d/f"), Reach::Resource, String::new(), 60),
-            Err(dir.clone())
+            Err(Some(dir.clone()))
         );
 
         let table = LockTable::default();
@@ -532,13 +564,22 @@ mod tests {
         // A collection above it that reaches further than itself would cover it.
         assert_eq!(
             table.take(path("/t/a"), Reach::Members, String::new(), 60),
-            Err(deep.clone())
+            Err(Some(deep.clone()))
         );
         assert_eq!(
             table.take(path("/t"), Reach::Tree, String::new(), 60),
-            Err(deep.clone())
+            Err(Some(deep.clone()))
         );
+        // Depth: 1 on `/t` does NOT cover grandchild `/t/a/b`, so taking it succeeds.
         assert!(table
+            .take(path("/t"), Reach::Members, String::new(), 60)
+            .is_ok());
+
+        let table2 = LockTable::default();
+        table2
+            .take(path("/t/a/b"), Reach::Resource, String::new(), 60)
+            .unwrap();
+        assert!(table2
             .take(path("/t/a"), Reach::Resource, String::new(), 60)
             .is_ok());
     }
@@ -688,6 +729,30 @@ mod tests {
             Err(())
         );
         assert_eq!(asked(b"not xml"), Err(()));
+
+        // Non-D: href prefix is normalized and arbitrary XML tags in owner are escaped.
+        let non_d = asked(
+            br#"<d:lockinfo xmlns:d="DAV:"><d:lockscope><d:exclusive/></d:lockscope>
+<d:locktype><d:write/></d:locktype><d:owner><d:href>mailto:a&b@c</d:href></d:owner></d:lockinfo>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            non_d,
+            Asked::Take {
+                owner: "<D:href>mailto:a&amp;b@c</D:href>".to_string()
+            }
+        );
+        let injected = asked(
+            br#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope>
+<D:locktype><D:write/></D:locktype><D:owner><script>alert(1)</script></D:owner></D:lockinfo>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            injected,
+            Asked::Take {
+                owner: "&lt;script&gt;alert(1)&lt;/script&gt;".to_string()
+            }
+        );
     }
 
     #[test]

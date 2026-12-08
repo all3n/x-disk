@@ -11,7 +11,7 @@ use bytes::Bytes;
 use nfsserve::nfs::{self, fattr3, ftype3, nfsstat3, nfstime3, sattr3};
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use tracing::warn;
-use x_disk_cache::Staging;
+use x_disk_cache::{Staging, NO_ROOM};
 use x_disk_core::{VfsPath, VfsService};
 use x_disk_spec::{EntryKind, EntryMeta, ReadRange, VfsError};
 
@@ -54,6 +54,7 @@ pub(crate) fn map(err: VfsError) -> nfsstat3 {
         VfsError::InvalidPath(_) => nfsstat3::NFS3ERR_ACCES,
         VfsError::InvalidRange { .. } => nfsstat3::NFS3ERR_INVAL,
         VfsError::Unsupported(_) => nfsstat3::NFS3ERR_NOTSUPP,
+        VfsError::Backend(ref text) if text == NO_ROOM => nfsstat3::NFS3ERR_NOSPC,
         other => {
             warn!(error = %other, "an NFS request failed with what the VFS had to say");
             nfsstat3::NFS3ERR_IO
@@ -73,12 +74,12 @@ fn owner() -> (u32, u32) {
 }
 
 fn attr(id: u64, meta: &EntryMeta) -> fattr3 {
-    let (seconds, nseconds) = meta.modified_at_ms.map_or((0, 0), |ms| {
-        (
-            ms.div_euclid(1000) as u32,
-            (ms.rem_euclid(1000) * 1_000_000) as u32,
-        )
-    });
+    let (seconds, nseconds) = meta
+        .modified_at_ms
+        .filter(|&ms| ms >= 0)
+        .map_or((0, 0), |ms| {
+            ((ms / 1000) as u32, ((ms % 1000) * 1_000_000) as u32)
+        });
     let time = nfstime3 { seconds, nseconds };
     let (uid, gid) = owner();
     let directory = meta.kind == EntryKind::Directory;
@@ -132,10 +133,6 @@ impl NfsOverVfs {
             .ok_or(nfsstat3::NFS3ERR_STALE)
     }
 
-    fn known(&self, path: &VfsPath) -> Option<u64> {
-        lock(&self.0.ids).by_path.get(path.as_str()).copied()
-    }
-
     /// The id of `path`, handed out once and kept for the paths the clients have seen.
     fn register(&self, path: &VfsPath) -> u64 {
         let mut ids = lock(&self.0.ids);
@@ -164,6 +161,10 @@ impl NfsOverVfs {
                 ids.by_path.remove(old.as_str());
             }
         }
+    }
+
+    fn is_noise_name(name: &str) -> bool {
+        name == ".DS_Store" || name.starts_with("._")
     }
 
     /// The ids of `from` and its descendants follow it to `to`; what `to` replaced loses its
@@ -261,11 +262,14 @@ impl NFSFileSystem for NfsOverVfs {
         filename: &nfs::filename3,
     ) -> Result<nfs::fileid3, nfsstat3> {
         let path = self.child(dirid, filename)?;
-        if let Some(id) = self.known(&path) {
-            return Ok(id);
+        match self.0.vfs.stat(&path).await {
+            Ok(_) => Ok(self.register(&path)),
+            Err(VfsError::NotFound(_)) => {
+                self.forget(&path);
+                Err(nfsstat3::NFS3ERR_NOENT)
+            }
+            Err(err) => Err(map(err)),
         }
-        self.0.vfs.stat(&path).await.map_err(map)?;
-        Ok(self.register(&path))
     }
 
     async fn getattr(&self, id: nfs::fileid3) -> Result<fattr3, nfsstat3> {
@@ -277,16 +281,43 @@ impl NFSFileSystem for NfsOverVfs {
 
     async fn setattr(&self, id: nfs::fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
         let path = self.path_of(id)?;
-        // A modified time reaches the drive when it keeps one (section 4); what it cannot is
-        // accepted and dropped. Modes have no counterpart at all.
-        if let nfs::set_mtime::SET_TO_CLIENT_TIME(at) = setattr.mtime {
-            let ms = at.seconds as i64 * 1000 + (at.nseconds / 1_000_000) as i64;
-            let _ = self.0.vfs.set_mtime(&path, ms).await;
+        if self.0.read_only {
+            return Err(nfsstat3::NFS3ERR_ROFS);
         }
-        // A new size reaches the staged copy.
+        // Apply size changes before mtime so resizing does not discard pending_mtime.
         if let nfs::set_size3::size(size) = setattr.size {
-            let staged = self.staged_of(&path).await?;
-            staged.resize(size).await.map_err(map)?;
+            let meta = self.0.vfs.stat(&path).await.map_err(map)?;
+            if meta.kind == EntryKind::Directory {
+                return Err(nfsstat3::NFS3ERR_ISDIR);
+            }
+            match self.0.vfs.accepts_writes(&path) {
+                Ok(true) => {}
+                Ok(false) => return Err(nfsstat3::NFS3ERR_ROFS),
+                Err(err) => return Err(map(err)),
+            }
+            if size == 0 && self.0.staging.staged_size(&path).is_none() {
+                self.0.vfs.write(&path, Bytes::new()).await.map_err(map)?;
+            } else {
+                let staged = self.staged_of(&path).await?;
+                staged.resize(size).await.map_err(map)?;
+            }
+        }
+        // A modified time reaches the drive when it keeps one (section 4); what it cannot is
+        // accepted and dropped.
+        let mtime_ms = match setattr.mtime {
+            nfs::set_mtime::SET_TO_CLIENT_TIME(at) => {
+                Some(i64::from(at.seconds) * 1000 + i64::from(at.nseconds / 1_000_000))
+            }
+            nfs::set_mtime::SET_TO_SERVER_TIME => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+            _ => None,
+        };
+        if let Some(ms) = mtime_ms {
+            if !self.0.staging.note_mtime(&path, ms).await {
+                let _ = self.0.vfs.set_mtime(&path, ms).await;
+            }
         }
         self.getattr(id).await
     }
@@ -321,7 +352,19 @@ impl NFSFileSystem for NfsOverVfs {
     }
 
     async fn write(&self, id: nfs::fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
+        if self.0.read_only {
+            return Err(nfsstat3::NFS3ERR_ROFS);
+        }
         let path = self.path_of(id)?;
+        let meta = self.0.vfs.stat(&path).await.map_err(map)?;
+        if meta.kind == EntryKind::Directory {
+            return Err(nfsstat3::NFS3ERR_ISDIR);
+        }
+        match self.0.vfs.accepts_writes(&path) {
+            Ok(true) => {}
+            Ok(false) => return Err(nfsstat3::NFS3ERR_ROFS),
+            Err(err) => return Err(map(err)),
+        }
         let staged = self.staged_of(&path).await?;
         staged.write_at(offset, data).await.map_err(map)?;
         self.getattr(id).await
@@ -356,6 +399,9 @@ impl NFSFileSystem for NfsOverVfs {
     }
 
     async fn remove(&self, dirid: nfs::fileid3, filename: &nfs::filename3) -> Result<(), nfsstat3> {
+        if self.0.read_only {
+            return Err(nfsstat3::NFS3ERR_ROFS);
+        }
         let path = self.child(dirid, filename)?;
         // What was staged for it is kept from uploading by the VFS itself (section 12).
         self.0.vfs.delete(&path).await.map_err(map)?;
@@ -370,8 +416,28 @@ impl NFSFileSystem for NfsOverVfs {
         to_dirid: nfs::fileid3,
         to_filename: &nfs::filename3,
     ) -> Result<(), nfsstat3> {
+        if self.0.read_only {
+            return Err(nfsstat3::NFS3ERR_ROFS);
+        }
         let from = self.child(from_dirid, from_filename)?;
         let to = self.child(to_dirid, to_filename)?;
+        if from != to {
+            let from_meta = self.0.vfs.stat(&from).await.map_err(map)?;
+            if from_meta.kind == EntryKind::Directory {
+                if let Ok(to_meta) = self.0.vfs.stat(&to).await {
+                    if to_meta.kind == EntryKind::Directory {
+                        let children = self.0.vfs.list(&to).await.map_err(map)?;
+                        if children
+                            .iter()
+                            .any(|child| !Self::is_noise_name(&child.name))
+                        {
+                            return Err(nfsstat3::NFS3ERR_NOTEMPTY);
+                        }
+                        self.0.vfs.delete(&to).await.map_err(map)?;
+                    }
+                }
+            }
+        }
         // What is staged goes up before the name changes: the VFS does it (section 12), and
         // NFS has no close for the client to tell when it was done.
         self.0.vfs.rename(&from, &to).await.map_err(map)?;
@@ -398,10 +464,15 @@ impl NFSFileSystem for NfsOverVfs {
             entries.push((meta.name.clone(), id, meta));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let start = entries
-            .iter()
-            .position(|entry| entry.1 == start_after)
-            .map_or(0, |at| at + 1);
+        let start = if start_after == 0 {
+            0
+        } else {
+            entries
+                .iter()
+                .position(|entry| entry.1 == start_after)
+                .map(|at| at + 1)
+                .ok_or(nfsstat3::NFS3ERR_BAD_COOKIE)?
+        };
         let page: Vec<_> = entries[start..]
             .iter()
             .take(max_entries.max(1))

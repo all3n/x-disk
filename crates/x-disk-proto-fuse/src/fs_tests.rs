@@ -1580,4 +1580,57 @@ mod kernel {
         assert_eq!(m.drive.content("/y.txt").unwrap(), b"saved!");
         assert_eq!(m.drive.content("/dir/x.txt"), None);
     }
+
+    #[tokio::test]
+    async fn rename_onto_self_succeeds_and_rename_into_subtree_is_rejected_without_deleting() {
+        let m = mounted(drive(&[("/dir/sub/a.txt", "a")]), false).await;
+        m.fuse
+            .rename(Path::new("drive/dir"), Path::new("drive/dir"), 0)
+            .await
+            .expect("self rename");
+        assert!(m.drive.content("/dir/sub/a.txt").is_some());
+
+        let err = m
+            .fuse
+            .rename(Path::new("drive/dir"), Path::new("drive/dir/sub"), 0)
+            .await
+            .expect_err("cannot rename into own child");
+        assert!(
+            matches!(err, FsError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+            "{err:?}"
+        );
+        assert!(m.drive.content("/dir/sub/a.txt").is_some());
+    }
+
+    #[tokio::test]
+    async fn staged_mtime_survives_flush_and_read_only_mount_rejects_setattr_mtime() {
+        let m = mounted(drive(&[]), false).await;
+        let fh = m
+            .create("drive/timed.txt", O_WRONLY | O_CREAT)
+            .await
+            .expect("create");
+        m.write(fh, 0, b"payload").await.expect("write");
+        let target = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        m.fuse
+            .setattr(Path::new("drive/timed.txt"), None, None, Some(target), None)
+            .await
+            .expect("setattr mtime");
+        m.close(fh).await;
+        assert_eq!(
+            m.drive
+                .stat(&at("/timed.txt"))
+                .await
+                .unwrap()
+                .modified_at_ms,
+            Some(1_700_000_000_000)
+        );
+
+        let ro = mounted(drive(&[("/ro.txt", "hi")]), true).await;
+        let err = ro
+            .fuse
+            .setattr(Path::new("drive/ro.txt"), None, None, Some(target), None)
+            .await
+            .expect_err("read-only rejects mtime");
+        assert!(matches!(err, FsError::ReadOnly), "{err:?}");
+    }
 }

@@ -65,13 +65,15 @@ impl NfsGateway {
     ) -> VfsResult<Self> {
         use nfsserve::tcp::NFSTcp;
 
+        if !address.ip().is_loopback() {
+            return Err(x_disk_spec::VfsError::PermissionDenied(
+                "the NFS gateway binds to loopback addresses only".to_owned(),
+            ));
+        }
         let fs = NfsOverVfs::new(vfs, staging, options.read_only);
-        let mut listener = nfsserve::tcp::NFSTcpListener::bind(
-            &format!("{}:{}", address.ip(), address.port()),
-            fs,
-        )
-        .await
-        .map_err(bound)?;
+        let mut listener = nfsserve::tcp::NFSTcpListener::bind(&address.to_string(), fs)
+            .await
+            .map_err(bound)?;
         listener.with_export_name(&options.export);
         let bound = SocketAddr::new(listener.get_listen_ip(), listener.get_listen_port());
         Ok(Self {

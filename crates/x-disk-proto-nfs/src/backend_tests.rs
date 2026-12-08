@@ -345,3 +345,88 @@ async fn a_gateway_binds_serves_and_stops() {
         .await
         .expect("it stopped");
 }
+
+#[tokio::test]
+async fn dir_write_external_delete_bad_cookie_and_staged_mtime_behave_per_nfs() {
+    let (vfs, staging, _dir, fs) = served().await;
+    let root = fs.root_dir();
+    let site = fs.lookup(root, &name("site")).await.expect("the drive");
+    let sub = fs.mkdir(site, &name("sub")).await.expect("mkdir").0;
+    let (f_id, _) = fs
+        .create(sub, &name("child.txt"), sattr3::default())
+        .await
+        .expect("create");
+    fs.write(f_id, 0, b"inside").await.expect("write");
+    staging.settle(&VfsPath::root()).await.expect("settled");
+
+    // Renaming a directory onto a non-empty directory returns NFS3ERR_NOTEMPTY.
+    let other_dir = fs.mkdir(site, &name("other")).await.expect("mkdir other").0;
+    let _ = fs
+        .create(other_dir, &name("keep.txt"), sattr3::default())
+        .await
+        .expect("create in other");
+    assert!(matches!(
+        fs.rename(site, &name("sub"), site, &name("other")).await,
+        Err(nfsstat3::NFS3ERR_NOTEMPTY)
+    ));
+
+    // Writing or truncating a directory returns NFS3ERR_ISDIR without staging.
+    assert!(matches!(
+        fs.write(sub, 0, b"bad").await,
+        Err(nfsstat3::NFS3ERR_ISDIR)
+    ));
+    assert!(matches!(
+        fs.setattr(
+            sub,
+            sattr3 {
+                size: nfsserve::nfs::set_size3::size(1),
+                ..sattr3::default()
+            }
+        )
+        .await,
+        Err(nfsstat3::NFS3ERR_ISDIR)
+    ));
+
+    // External delete removes the cached fileid on next lookup.
+    vfs.delete(&VfsPath::parse("/site/sub/child.txt").unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        fs.lookup(sub, &name("child.txt")).await,
+        Err(nfsstat3::NFS3ERR_NOENT)
+    ));
+
+    // Bad readdir cookie returns NFS3ERR_BAD_COOKIE instead of restarting at index 0.
+    assert!(matches!(
+        fs.readdir(site, 999_999, 10).await,
+        Err(nfsstat3::NFS3ERR_BAD_COOKIE)
+    ));
+
+    // Staged mtime survives settle.
+    let (m_id, _) = fs
+        .create(site, &name("timed.txt"), sattr3::default())
+        .await
+        .expect("create timed");
+    fs.write(m_id, 0, b"payload").await.expect("write timed");
+    fs.setattr(
+        m_id,
+        sattr3 {
+            mtime: nfsserve::nfs::set_mtime::SET_TO_CLIENT_TIME(nfsserve::nfs::nfstime3 {
+                seconds: 1_700_000_000,
+                nseconds: 0,
+            }),
+            ..sattr3::default()
+        },
+    )
+    .await
+    .expect("setattr mtime");
+    staging
+        .settle(&VfsPath::root())
+        .await
+        .expect("settle timed");
+    let meta = vfs
+        .stat(&VfsPath::parse("/site/timed.txt").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(meta.modified_at_ms, Some(1_700_000_000_000));
+}

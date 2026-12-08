@@ -42,6 +42,10 @@ pub trait StagedView: Send + Sync {
     /// Moves what is staged at `from` and below it to `to`, so that whatever is uploaded from
     /// there lands under the new name.
     async fn relocate(&self, from: &VfsPath, to: &VfsPath);
+
+    /// Discards staged entries under `prefix` when the mount is unmounted so they are no
+    /// longer surfaced or retried.
+    fn discard(&self, _prefix: &VfsPath) {}
 }
 
 /// The staged files of a path that is leaving the namespace or being replaced, stopped by

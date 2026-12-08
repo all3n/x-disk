@@ -26,6 +26,7 @@ async fn served(dir: &Path) -> std::net::SocketAddr {
             mount_prefix: "/dav".to_owned(),
             allow_direct_link: false,
             auth: GatewayAuth::new(None),
+            ..WebDavConfig::default()
         },
     );
     let router = Router::new().nest_service("/dav", gateway);

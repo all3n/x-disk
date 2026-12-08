@@ -140,11 +140,30 @@ impl Staging {
         Ok(chosen)
     }
 
-    /// Uploads what is staged at `path` and below it, each upload waiting for one in flight.
+    /// Uploads what is staged at `path` and below it, each upload waiting for one in flight,
+    /// then forgets any unheld clean entries.
     pub async fn settle(&self, path: &VfsPath) -> VfsResult<()> {
         for staged in self.within(path) {
             staged.upload(&self.vfs).await?;
         }
+        let mut evicted = Vec::new();
+        {
+            let mut files = lock(&self.files);
+            files.retain(|_, staged| {
+                let keep = if staged.is_sealed() {
+                    true
+                } else if staged.is_orphaned() {
+                    Arc::strong_count(staged) > 1
+                } else {
+                    staged.is_dirty() || Arc::strong_count(staged) > 1
+                };
+                if !keep {
+                    evicted.push(Arc::clone(staged));
+                }
+                keep
+            });
+        }
+        drop(evicted);
         Ok(())
     }
 
@@ -287,6 +306,39 @@ impl Staging {
             return Some(Ok(Bytes::new()));
         }
         Some(staged.read_on_disk(offset, want).await)
+    }
+
+    /// Records `modified_at_ms` to be applied right after the next staged upload of `path`
+    /// completes. Returns `true` if `path` has dirty staged content waiting for upload; `false`
+    /// if the caller should apply the mtime directly via the VFS.
+    pub async fn note_mtime(&self, path: &VfsPath, modified_at_ms: i64) -> bool {
+        let Some(staged) = self.live_at(path) else {
+            return false;
+        };
+        let mut content = staged.content.lock().await;
+        if staged.is_hidden() || !content.dirty {
+            return false;
+        }
+        content.pending_mtime = Some(modified_at_ms);
+        true
+    }
+
+    /// Discards staged entries under `prefix` when a mount is unmounted.
+    pub fn discard(&self, prefix: &VfsPath) {
+        let mut evicted = Vec::new();
+        {
+            let mut files = lock(&self.files);
+            files.retain(|held_path, staged| {
+                if held_path == prefix || held_path.strip_prefix(prefix).is_some() {
+                    staged.orphaned.store(true, Ordering::SeqCst);
+                    evicted.push(Arc::clone(staged));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        drop(evicted);
     }
 
     /// The staged copy of `path`, when there is one that is still part of the namespace.
@@ -447,6 +499,10 @@ impl StagedView for Staging {
     async fn relocate(&self, from: &VfsPath, to: &VfsPath) {
         Staging::relocate(self, from, to).await;
     }
+
+    fn discard(&self, prefix: &VfsPath) {
+        Staging::discard(self, prefix);
+    }
 }
 
 impl Drop for Departing {
@@ -478,6 +534,8 @@ struct Content {
     file: StagingFile,
     /// Staged content the drive does not hold yet.
     dirty: bool,
+    /// Modified time requested while edits were staged, applied once the upload finishes.
+    pending_mtime: Option<i64>,
     /// When the staged content was last changed, or when an upload of it last failed.
     last_write: Instant,
 }
@@ -491,6 +549,15 @@ impl Content {
         match self.file.upload(vfs, path).await {
             Ok(meta) => {
                 self.dirty = false;
+                if let Some(ms) = self.pending_mtime.take() {
+                    if let Err(err) = vfs.set_mtime(path, ms).await {
+                        warn!(
+                            path = %path,
+                            error = %err,
+                            "could not apply staged modified time after upload"
+                        );
+                    }
+                }
                 debug!(
                     path = %path,
                     size = meta.size,
@@ -522,6 +589,7 @@ impl Staged {
             content: Locked::new(Content {
                 file,
                 dirty: true,
+                pending_mtime: None,
                 last_write: Instant::now(),
             }),
             room,
@@ -556,6 +624,7 @@ impl Staged {
             content: Locked::new(Content {
                 file,
                 dirty: false,
+                pending_mtime: None,
                 last_write: Instant::now(),
             }),
             room,
@@ -643,6 +712,7 @@ impl Staged {
     /// Notes that the staged content changed.
     fn edited(&self, content: &mut Content) {
         content.dirty = true;
+        content.pending_mtime = None;
         content.last_write = Instant::now();
         self.len.store(content.file.size(), Ordering::SeqCst);
     }

@@ -207,6 +207,9 @@ impl VfsService {
         }
         drop(guard);
 
+        for view in self.staging_views() {
+            view.discard(mount_path);
+        }
         self.reset_caches();
         Ok(())
     }
@@ -331,23 +334,32 @@ impl VfsService {
         if views.is_empty() {
             return listed;
         }
+        let mut staged_map: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        for view in &views {
+            for (name, size) in view.staged_children(dir) {
+                staged_map.entry(name).or_insert(size);
+            }
+        }
+        if staged_map.is_empty() {
+            return listed;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(listed.len());
         for entry in &mut listed {
+            seen.insert(entry.name.clone());
             if entry.kind == EntryKind::File {
-                if let Ok(path) = VfsPath::parse(&entry.path) {
-                    if let Some(size) = views.iter().find_map(|view| view.staged_size(&path)) {
-                        entry.size = size;
-                    }
+                if let Some(&size) = staged_map.get(&entry.name) {
+                    entry.size = size;
+                    entry.etag = None;
                 }
             }
         }
-        let mut known: Vec<String> = listed.iter().map(|entry| entry.name.clone()).collect();
-        for (name, size) in views.iter().flat_map(|view| view.staged_children(dir)) {
-            if known.contains(&name) {
-                continue;
+        for (name, size) in staged_map {
+            if !seen.contains(&name) {
+                if let Ok(path) = dir.join(&name) {
+                    listed.push(staged_file(&path, size));
+                }
             }
-            let staged = dir.join(&name).ok().map(|path| staged_file(&path, size));
-            listed.extend(staged);
-            known.push(name);
         }
         listed
     }
@@ -484,7 +496,7 @@ impl VfsService {
         // Single-flight: concurrent callers for the same directory share one backend listing.
         let _guard = self.list_locks.acquire(path.as_str()).await;
         if let Some(cached) = self.cached_list(path).await {
-            return Ok(cached);
+            return Ok(self.with_staged_children(path, cached));
         }
         let fetched_at = Instant::now();
 
@@ -661,11 +673,14 @@ impl VfsService {
     pub async fn set_mtime(&self, path: &VfsPath, modified_at_ms: i64) -> VfsResult<()> {
         ensure_not_os_noise(path)?;
         let (_mount_prefix, rel_path, driver) = self.resolve_driver(path)?;
+        if !driver.capabilities().supports_write {
+            return Err(VfsError::PermissionDenied(path.to_string()));
+        }
         if !driver.capabilities().supports_set_mtime {
             return Ok(());
         }
         driver.set_mtime(&rel_path, modified_at_ms).await?;
-        self.invalidate_entry(path).await;
+        self.invalidate_after_mutation(path, false).await;
         Ok(())
     }
 
@@ -681,7 +696,9 @@ impl VfsService {
         match self.remove(path).await {
             // A file a gateway created is on the drive only once it was uploaded: one that
             // never got there is gone all the same.
-            Err(VfsError::NotFound(_)) if staged => {}
+            Err(VfsError::NotFound(_)) if staged || sealed.iter().any(|s| s.count() > 0) => {
+                self.invalidate_after_mutation(path, true).await;
+            }
             // Dropped here, what was stopped gets back what it was.
             Err(err) => return Err(err),
             Ok(()) => {}
@@ -719,6 +736,18 @@ impl VfsService {
         ensure_not_os_noise(from)?;
         ensure_not_os_noise(to)?;
 
+        if from == to {
+            return self.stat(from).await;
+        }
+        if to.strip_prefix(from).is_some() {
+            return Err(VfsError::InvalidPath(format!("{to} is inside {from}")));
+        }
+        if self.resolve_driver(from)?.1.is_root() {
+            return Err(VfsError::PermissionDenied(format!(
+                "cannot move mount root: {from}"
+            )));
+        }
+
         // What a gateway staged at the source goes up first: what is copied or moved is what
         // the application ended with.
         self.settle_staged(from).await?;
@@ -729,17 +758,6 @@ impl VfsService {
             Vec::new()
         };
         let source = self.stat(from).await?;
-        if from == to {
-            return Ok(source);
-        }
-        if to.strip_prefix(from).is_some() {
-            return Err(VfsError::InvalidPath(format!("{to} is inside {from}")));
-        }
-        if self.resolve_driver(from)?.1.is_root() {
-            return Err(VfsError::PermissionDenied(format!(
-                "cannot move mount root: {from}"
-            )));
-        }
         let parent = to
             .parent()
             .ok_or_else(|| VfsError::InvalidPath(to.to_string()))?;
@@ -765,10 +783,13 @@ impl VfsService {
         let merges = source.kind == EntryKind::Directory
             && existing.is_some_and(|dest| dest.kind == EntryKind::Directory);
         // A directory merging into an existing one has no backend equivalent: its children are
-        // transferred one by one.
-        // Whatever `to` held is replaced: what is staged there stops, and an upload a gateway
-        // had in progress is waited for.
-        let replaced = self.seal_staged(to).await;
+        // transferred one by one, sealing only overwritten destination files so unrelated staged
+        // entries inside `to` are preserved.
+        let replaced = if merges {
+            Vec::new()
+        } else {
+            self.seal_staged(to).await
+        };
         let (meta, in_backend) = if merges {
             (self.transfer_through_gateway(from, to).await?, false)
         } else {
@@ -862,6 +883,7 @@ impl VfsService {
                         return Err(VfsError::NotADirectory(target_child.to_string()));
                     }
                     (EntryKind::File, _) => {
+                        let replaced_child = self.seal_staged(&target_child).await;
                         match self
                             .transfer_in_backend(&child_path, &target_child, EntryKind::File, false)
                             .await
@@ -873,6 +895,9 @@ impl VfsService {
                                 self.copy_file_through_gateway(&child_path, &target_child)
                                     .await?;
                             }
+                        }
+                        for held in replaced_child {
+                            held.keep_out();
                         }
                     }
                     (EntryKind::Directory, None) => {

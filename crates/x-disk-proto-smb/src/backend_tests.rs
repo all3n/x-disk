@@ -799,3 +799,52 @@ fn times_and_file_ids_are_told_as_smb_wants_them() {
         "never 0, which says there is none"
     );
 }
+
+#[test]
+fn wildcard_matching_handles_redos_multibyte_and_dos_rules() {
+    let evil_pattern = "*a".repeat(25) + "*b";
+    let long_name = "a".repeat(200);
+    assert!(!matches(Some(&evil_pattern), &long_name));
+    assert!(matches(Some("文件?.txt"), "文件1.txt"));
+    assert!(!matches(Some("a?.b"), "a.b")); // '?' matches any single char including '.'
+    assert!(matches(Some("a?c"), "a.c"));
+    assert!(!matches(Some("a>c"), "a.c")); // '>' does not match '.'
+    assert!(matches(Some("a>"), "a")); // '>' matches empty at end
+    assert!(matches(Some("a>.txt"), "a.txt")); // '>' matches empty before '.'
+    assert!(matches(Some("notes\"txt"), "notes.txt")); // '"' matches '.'
+    assert!(matches(Some("notes\""), "notes")); // '"' matches empty at end
+}
+
+#[tokio::test]
+async fn set_times_on_staged_file_survives_close_and_delete_on_close_spares_other_handles() {
+    let m = mounted(true, false, PATIENT, ROOM).await;
+    let (h1, _) = m.open("drive/shared.txt", OpenIntent::Create, true).await;
+    let opts = OpenOptions {
+        write: true,
+        delete_on_close: true,
+        ..OpenOptions::default()
+    };
+    let (h2, _) = m
+        .share
+        .open(&smb("drive/shared.txt"), opts)
+        .await
+        .expect("open second handle");
+    h1.write(0, b"keep-my-data").await.expect("write");
+    // Closing h2 (delete_on_close) while h1 is open must not destroy h1's staged writes.
+    h2.close().await.expect("close h2");
+    assert_eq!(m.shown("/drive/shared.txt").await.as_ref(), b"keep-my-data");
+
+    // Setting mtime while staged applies after close uploads the file.
+    let target_ms: i64 = 1_700_000_000_000;
+    let ticks = (target_ms as u64 / 1000 + 11_644_473_600) * 10_000_000;
+    h1.set_times(FileTimes {
+        last_write_time: Some(ticks),
+        ..FileTimes::default()
+    })
+    .await
+    .expect("set_times");
+    h1.close().await.expect("close h1");
+    assert_eq!(m.held("shared.txt"), Some(b"keep-my-data".to_vec()));
+    let meta = m.vfs.stat(&at("/drive/shared.txt")).await.unwrap();
+    assert_eq!(meta.modified_at_ms, Some(target_ms));
+}

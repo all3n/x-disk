@@ -39,9 +39,9 @@ impl LocalDriver {
         })
     }
 
-    fn resolve_existing(&self, vfs_path: &VfsPath) -> VfsResult<PathBuf> {
+    async fn resolve_existing(&self, vfs_path: &VfsPath) -> VfsResult<PathBuf> {
         let candidate = self.candidate_path(vfs_path);
-        let canonical = std::fs::canonicalize(&candidate).map_err(|err| {
+        let canonical = fs::canonicalize(&candidate).await.map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 VfsError::NotFound(vfs_path.to_string())
             } else {
@@ -52,19 +52,26 @@ impl LocalDriver {
         Ok(canonical)
     }
 
-    fn resolve_for_create(&self, vfs_path: &VfsPath) -> VfsResult<PathBuf> {
+    async fn resolve_for_create(&self, vfs_path: &VfsPath) -> VfsResult<PathBuf> {
         let parent_vfs = vfs_path
             .parent()
             .ok_or_else(|| VfsError::InvalidPath(vfs_path.to_string()))?;
         let file_name = vfs_path
             .file_name()
             .ok_or_else(|| VfsError::InvalidPath(vfs_path.to_string()))?;
-        let parent_real = self.resolve_existing(&parent_vfs)?;
+        let parent_real = self.resolve_existing(&parent_vfs).await?;
         if !parent_real.is_dir() {
             return Err(VfsError::NotADirectory(parent_vfs.to_string()));
         }
         let target = parent_real.join(file_name);
         self.ensure_within_root(&target, vfs_path)?;
+        if let Ok(meta) = fs::symlink_metadata(&target).await {
+            if meta.file_type().is_symlink() {
+                return Err(VfsError::PermissionDenied(format!(
+                    "refusing to follow symlink at {vfs_path}"
+                )));
+            }
+        }
         Ok(target)
     }
 
@@ -107,13 +114,13 @@ impl StorageDriver for LocalDriver {
     }
 
     async fn stat(&self, path: &VfsPath) -> VfsResult<EntryMeta> {
-        let real = self.resolve_existing(path)?;
+        let real = self.resolve_existing(path).await?;
         let metadata = fs::metadata(&real).await.map_err(map_io_err)?;
         Ok(fs_meta_to_entry(path, &metadata))
     }
 
     async fn list(&self, path: &VfsPath) -> VfsResult<Vec<EntryMeta>> {
-        let real = self.resolve_existing(path)?;
+        let real = self.resolve_existing(path).await?;
         let vfs_path = path.clone();
         // Walk the whole directory on a single blocking task: awaiting
         // `tokio::fs::DirEntry::metadata` per entry dispatches one blocking-pool job each,
@@ -124,7 +131,7 @@ impl StorageDriver for LocalDriver {
     }
 
     async fn read_range(&self, path: &VfsPath, range: ReadRange) -> VfsResult<Bytes> {
-        let real = self.resolve_existing(path)?;
+        let real = self.resolve_existing(path).await?;
         let metadata = fs::metadata(&real).await.map_err(map_io_err)?;
         if metadata.is_dir() {
             return Err(VfsError::IsADirectory(path.to_string()));
@@ -189,7 +196,7 @@ impl StorageDriver for LocalDriver {
     /// target and is swapped in at the end, so replacing a file is one clone and atomic.
     async fn copy(&self, from: &VfsPath, to: &VfsPath) -> VfsResult<EntryMeta> {
         let target = self.writable_target(to).await?;
-        let source = self.resolve_existing(from)?;
+        let source = self.resolve_existing(from).await?;
         if fs::metadata(&source).await.map_err(map_io_err)?.is_dir() {
             return Err(VfsError::Unsupported("copying a directory".to_string()));
         }
@@ -213,7 +220,7 @@ impl StorageDriver for LocalDriver {
         // Refuses a file landing on a directory, which is the only kind clash left once the
         // caller kept directories from merging.
         let target = self.writable_target(to).await?;
-        let source = self.resolve_existing(from)?;
+        let source = self.resolve_existing(from).await?;
         let source_meta = fs::metadata(&source).await.map_err(map_io_err)?;
         if let Ok(existing) = fs::metadata(&target).await {
             if existing.is_dir() != source_meta.is_dir() {
@@ -240,7 +247,7 @@ impl StorageDriver for LocalDriver {
             return Err(VfsError::AlreadyExists(path.to_string()));
         }
 
-        let target = self.resolve_for_create(path)?;
+        let target = self.resolve_for_create(path).await?;
         if fs::try_exists(&target).await.map_err(map_io_err)? {
             return Err(VfsError::AlreadyExists(path.to_string()));
         }
@@ -253,7 +260,7 @@ impl StorageDriver for LocalDriver {
         if self.readonly {
             return Err(VfsError::PermissionDenied(path.to_string()));
         }
-        let real = self.resolve_existing(path)?;
+        let real = self.resolve_existing(path).await?;
         let metadata = fs::metadata(&real).await.map_err(map_io_err)?;
         if metadata.is_dir() {
             // A directory's times are not what carries content; nothing keeps them.
@@ -261,13 +268,21 @@ impl StorageDriver for LocalDriver {
                 "the local directory keeps modified times of files only".to_string(),
             ));
         }
-        let modified = UNIX_EPOCH
-            + std::time::Duration::from_millis(u64::try_from(modified_at_ms.max(0)).unwrap_or(0));
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .open(&real)
-            .await
-            .map_err(map_io_err)?;
+        let modified = if modified_at_ms >= 0 {
+            UNIX_EPOCH + std::time::Duration::from_millis(modified_at_ms as u64)
+        } else {
+            UNIX_EPOCH
+                .checked_sub(std::time::Duration::from_millis(
+                    modified_at_ms.unsigned_abs(),
+                ))
+                .unwrap_or(UNIX_EPOCH)
+        };
+        let mut open = fs::OpenOptions::new();
+        #[cfg(unix)]
+        open.read(true);
+        #[cfg(not(unix))]
+        open.write(true);
+        let file = open.open(&real).await.map_err(map_io_err)?;
         file.set_times(tokio::fs::FileTimes::new().set_modified(modified))
             .await
             .map_err(map_io_err)?;
@@ -282,7 +297,7 @@ impl StorageDriver for LocalDriver {
             return Err(VfsError::PermissionDenied(path.to_string()));
         }
 
-        let real = self.resolve_existing(path)?;
+        let real = self.resolve_existing(path).await?;
         let metadata = fs::metadata(&real).await.map_err(map_io_err)?;
         if metadata.is_dir() {
             fs::remove_dir_all(&real).await.map_err(map_io_err)?;
@@ -302,7 +317,7 @@ impl LocalDriver {
         if path.is_root() {
             return Err(VfsError::IsADirectory(path.to_string()));
         }
-        let target = self.resolve_for_create(path)?;
+        let target = self.resolve_for_create(path).await?;
         if let Ok(existing) = fs::metadata(&target).await {
             if existing.is_dir() {
                 return Err(VfsError::IsADirectory(path.to_string()));
@@ -360,5 +375,45 @@ fn map_io_err(err: std::io::Error) -> VfsError {
         std::io::ErrorKind::AlreadyExists => VfsError::AlreadyExists(err.to_string()),
         std::io::ErrorKind::PermissionDenied => VfsError::PermissionDenied(err.to_string()),
         _ => VfsError::Backend(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_driver_rejects_symlink_writes_and_sets_mtime_on_read_only_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outer = tempfile::tempdir().unwrap();
+        let outside = outer.path().join("outside.txt");
+        std::fs::write(&outside, b"untouched").unwrap();
+
+        let root = outer.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+
+        let driver = LocalDriver::new("local-test", &root, false).unwrap();
+        let err = driver
+            .write(
+                &VfsPath::parse("/escape").unwrap(),
+                Bytes::from_static(b"pwned"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VfsError::PermissionDenied(_)), "{err}");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
+
+        let ro_file = root.join("ro.txt");
+        std::fs::write(&ro_file, b"readonly").unwrap();
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let vfs_ro = VfsPath::parse("/ro.txt").unwrap();
+        driver.set_mtime(&vfs_ro, 1_700_000_000_000).await.unwrap();
+        assert_eq!(
+            driver.stat(&vfs_ro).await.unwrap().modified_at_ms,
+            Some(1_700_000_000_000)
+        );
     }
 }

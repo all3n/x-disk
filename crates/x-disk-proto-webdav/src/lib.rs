@@ -38,6 +38,9 @@ pub struct WebDavConfig {
     /// Credentials callers must present for everything but `OPTIONS`. The default value is the
     /// open gateway, which answers everyone (`vfs-semantics.md`, section 9).
     pub auth: GatewayAuth,
+    /// Rejects mutating methods (`PUT`, `MKCOL`, `DELETE`, `COPY`, `MOVE`, `PROPPATCH`, `LOCK`,
+    /// `UNLOCK`) with `403 Forbidden`.
+    pub read_only: bool,
 }
 
 impl Default for WebDavConfig {
@@ -46,6 +49,7 @@ impl Default for WebDavConfig {
             mount_prefix: "/dav".to_string(),
             allow_direct_link: true,
             auth: GatewayAuth::default(),
+            read_only: false,
         }
     }
 }
@@ -80,9 +84,29 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
     let query_str = parts.uri.query().unwrap_or("");
     let force_proxy = query_has_truthy_flag(query_str, "proxy");
     let force_download = query_has_truthy_flag(query_str, "download");
-    // `OPTIONS` stays public so clients can probe the server before signing in.
-    if method != Method::OPTIONS && state.config.auth.authorize(headers).is_err() {
+    // `OPTIONS` stays public so clients can probe the server before signing in. Handle it
+    // before decoding the path or evaluating `If` headers to avoid unauthenticated oracles.
+    if method == Method::OPTIONS {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("DAV", "1, 2")
+            .header(
+                header::ALLOW,
+                "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, PROPPATCH, COPY, MOVE, LOCK, UNLOCK",
+            )
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    if state.config.auth.authorize(headers).is_err() {
         return unauthenticated();
+    }
+    if state.config.read_only
+        && matches!(
+            method.as_str(),
+            "PUT" | "MKCOL" | "DELETE" | "COPY" | "MOVE" | "PROPPATCH" | "LOCK" | "UNLOCK"
+        )
+    {
+        return StatusCode::FORBIDDEN.into_response();
     }
     let vfs_path = match decode_vfs_path(parts.uri.path()) {
         Ok(p) => p,
@@ -117,15 +141,6 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
     };
 
     match method.as_str() {
-        "OPTIONS" => Response::builder()
-            .status(StatusCode::OK)
-            .header("DAV", "1, 2")
-            .header(
-                header::ALLOW,
-                "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, COPY, MOVE, LOCK, UNLOCK",
-            )
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         "PROPFIND" => handle_propfind(&state, &vfs_path, headers).await,
         "GET" => {
             handle_get_or_head(
@@ -190,7 +205,12 @@ async fn handle_webdav(State(state): State<WebDavState>, req: Request<Body>) -> 
         "MOVE" => {
             handle_copy_or_move(&state, &vfs_path, headers, precondition.as_ref(), true).await
         }
-        "PROPPATCH" => handle_proppatch(&state, &vfs_path, body).await,
+        "PROPPATCH" => {
+            if stands_against(std::slice::from_ref(&vfs_path)) {
+                return StatusCode::LOCKED.into_response();
+            }
+            handle_proppatch(&state, &vfs_path, body).await
+        }
         "LOCK" => handle_lock(&state, &vfs_path, headers, precondition.as_ref(), body).await,
         "UNLOCK" => handle_unlock(&state, &vfs_path, headers),
         other if other == Method::POST.as_str() => StatusCode::METHOD_NOT_ALLOWED.into_response(),
@@ -212,14 +232,11 @@ async fn handle_proppatch(
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
     let said = String::from_utf8_lossy(&bytes);
-    let Some(open_at) = said
-        .rfind("<D:getlastmodified>")
-        .or_else(|| said.rfind("<getlastmodified>"))
-    else {
+    let Some((open_at, tag_len)) = find_open_tag(&said, "getlastmodified") else {
         // A property other than the modified time carries nothing this gateway keeps.
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     };
-    let rest = &said[open_at..];
+    let rest = &said[open_at + tag_len..];
     let Some(close) = rest.find('>') else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -235,6 +252,7 @@ async fn handle_proppatch(
             let href = href_of(&state.config.mount_prefix, vfs_path.as_str(), false);
             (
                 StatusCode::MULTI_STATUS,
+                [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
                 format!(
                     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n                     <D:response>\n<D:href>{}</D:href>\n<D:propstat>\n<D:prop>\n                     <D:getlastmodified/>\n</D:prop>\n<D:status>HTTP/1.1 200 OK</D:status>\n                     </D:propstat>\n</D:response>\n</D:multistatus>\n",
                     escape_xml(&href)
@@ -244,6 +262,26 @@ async fn handle_proppatch(
         }
         Err(err) => vfs_error_response(&err),
     }
+}
+
+/// Locates the last `<local>` or `<prefix:local>` opening tag in `xml`.
+fn find_open_tag(xml: &str, local: &str) -> Option<(usize, usize)> {
+    let mut found = None;
+    for (at, _) in xml.match_indices('<') {
+        let rest = &xml[at + 1..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/')
+            .collect();
+        let is_match = name == local
+            || name
+                .split_once(':')
+                .is_some_and(|(p, l)| !p.is_empty() && l == local);
+        if is_match && rest[name.len()..].starts_with([' ', '\t', '\r', '\n', '>']) {
+            found = Some((at, 1 + name.len()));
+        }
+    }
+    found
 }
 
 /// What `getlastmodified` says as Unix milliseconds: HTTP dates are RFC 1123, clients in the
@@ -292,10 +330,10 @@ fn modified_at_ms_of(text: &str) -> Option<i64> {
             // A zone that is not UTC comes off the wall clock.
             if let Some(zone) = tokens.get(month_at + 3) {
                 if *zone != "GMT" && *zone != "UTC" {
+                    let sign = if zone.starts_with('-') { -1 } else { 1 };
                     let digits: String = zone.chars().filter(|c| c.is_ascii_digit()).collect();
                     if let Ok(offset) = digits.parse::<i64>() {
-                        ms -= offset.signum()
-                            * (offset.abs() / 100 * 3_600_000 + (offset.abs() % 100) * 60_000);
+                        ms -= sign * (offset / 100 * 3_600_000 + (offset % 100) * 60_000);
                     }
                 }
             }
@@ -303,7 +341,7 @@ fn modified_at_ms_of(text: &str) -> Option<i64> {
         }
     }
 
-    // RFC 3339: `2026-12-07T12:00:00Z` or with `+hh:mm` behind it.
+    // RFC 3339: `2026-12-07T12:00:00Z` or with `+hh:mm`/`-hh:mm` and optional fractional secs.
     let (date_text, rest) = text.split_once(['T', ' '])?;
     let date: Vec<i64> = date_text
         .split('-')
@@ -312,11 +350,13 @@ fn modified_at_ms_of(text: &str) -> Option<i64> {
     if date.len() != 3 {
         return None;
     }
+    let rest = rest.trim_end_matches(['Z', 'z']);
     let (clock_text, zone) = match rest.rsplit_once(['+', '-']) {
         Some((clock, zone)) => (clock, Some((rest.contains('+'), zone))),
         None => (rest, None),
     };
-    let clock: Vec<i64> = clock_text
+    let clock_whole = clock_text.split('.').next().unwrap_or(clock_text);
+    let clock: Vec<i64> = clock_whole
         .split(':')
         .filter_map(|part| part.parse().ok())
         .collect();
@@ -415,20 +455,35 @@ async fn handle_lock(
                 match taken {
                     Ok(held) => {
                         // A lock may be taken on what is not there yet: it comes into being
-                        // empty, and the lock goes again if that cannot be.
+                        // empty, and the lock goes again if that cannot be. Re-check existence
+                        // first so a concurrently created file is not overwritten.
+                        let mut created_empty = false;
                         if found.is_none() {
-                            if let Err(err) = state.vfs.write(vfs_path, Bytes::new()).await {
-                                state.locks.release(vfs_path, &held.token);
-                                return vfs_error_response(&err);
+                            match state.vfs.stat(vfs_path).await {
+                                Ok(_) => {}
+                                Err(VfsError::NotFound(_)) => {
+                                    if let Err(err) = state.vfs.write(vfs_path, Bytes::new()).await
+                                    {
+                                        state.locks.release(vfs_path, &held.token);
+                                        return vfs_error_response(&err);
+                                    }
+                                    created_empty = true;
+                                }
+                                Err(err) => {
+                                    state.locks.release(vfs_path, &held.token);
+                                    return vfs_error_response(&err);
+                                }
                             }
                         }
-                        let status = match found {
-                            Some(_) => StatusCode::OK,
-                            None => StatusCode::CREATED,
+                        let status = if created_empty {
+                            StatusCode::CREATED
+                        } else {
+                            StatusCode::OK
                         };
                         lock_answer(status, &held, directory, state)
                     }
-                    Err(_) => StatusCode::LOCKED.into_response(),
+                    Err(Some(_)) => StatusCode::LOCKED.into_response(),
+                    Err(None) => StatusCode::INSUFFICIENT_STORAGE.into_response(),
                 }
             }
         },
@@ -607,6 +662,10 @@ fn describe_file(
         Some(etag) => builder.header(header::ETAG, format!("\"{etag}\"")),
         None => builder,
     };
+    let builder = match meta.modified_at_ms.and_then(format_http_date) {
+        Some(date) => builder.header(header::LAST_MODIFIED, date),
+        None => builder,
+    };
     if force_download || opens_as_a_page(content_type) {
         builder
             .header(
@@ -629,7 +688,10 @@ fn opens_as_a_page(content_type: &str) -> bool {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    matches!(essence.as_str(), "text/html" | "application/xhtml+xml") || essence.ends_with("xml")
+    matches!(
+        essence.as_str(),
+        "text/html" | "application/xhtml+xml" | "multipart/related" | "message/rfc822" | "text/xsl"
+    ) || essence.ends_with("xml")
 }
 
 /// The bytes `[offset, offset + length)` of `path` as a response body, or none for `HEAD`.
@@ -656,11 +718,17 @@ fn response_body(
                 }
                 let range = ReadRange::slice(offset, GATEWAY_CHUNK.min(left));
                 match vfs.read_range(&path, range).await {
+                    Ok(chunk) if chunk.is_empty() => None,
                     Ok(chunk) => {
+                        let chunk = if (chunk.len() as u64) > left {
+                            chunk.slice(..left as usize)
+                        } else {
+                            chunk
+                        };
                         let read = chunk.len() as u64;
                         Some((
                             Ok::<_, std::io::Error>(chunk),
-                            (path, offset + read, left - read),
+                            (path, offset + read, left.saturating_sub(read)),
                         ))
                     }
                     // The status line and `Content-Length` are already sent: a failed read can
@@ -781,10 +849,18 @@ fn decode_vfs_path(raw: &str) -> VfsResult<VfsPath> {
 }
 
 fn parse_destination_header(raw: &str, mount_prefix: &str) -> VfsResult<VfsPath> {
-    let path_part = if let Some(rest) = raw
-        .strip_prefix("http://")
-        .or_else(|| raw.strip_prefix("https://"))
+    let path_part = if raw
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
     {
+        let rest = &raw[7..];
+        let idx = rest.find('/').unwrap_or(rest.len());
+        &rest[idx..]
+    } else if raw
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        let rest = &raw[8..];
         let idx = rest.find('/').unwrap_or(rest.len());
         &rest[idx..]
     } else {
@@ -793,7 +869,13 @@ fn parse_destination_header(raw: &str, mount_prefix: &str) -> VfsResult<VfsPath>
     let without_query = path_part.split(['?', '#']).next().unwrap_or(path_part);
     let prefix = mount_prefix.trim_end_matches('/');
     let stripped = if !prefix.is_empty() {
-        without_query.strip_prefix(prefix).unwrap_or(without_query)
+        let Some(rest) = without_query.strip_prefix(prefix) else {
+            return Err(VfsError::InvalidPath(raw.to_string()));
+        };
+        if !rest.is_empty() && !rest.starts_with('/') {
+            return Err(VfsError::InvalidPath(raw.to_string()));
+        }
+        rest
     } else {
         without_query
     };
@@ -904,6 +986,40 @@ fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
+/// Formats Unix milliseconds as an RFC 1123 HTTP date (`Mon, 07 Dec 2026 12:00:00 GMT`).
+fn format_http_date(ms: i64) -> Option<String> {
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let weekday = WEEKDAYS[days.rem_euclid(7) as usize];
+    let (year, month, day) = civil_from_days(days);
+    let month_name = MONTHS[(month - 1) as usize];
+    let hour = day_secs / 3600;
+    let minute = (day_secs % 3600) / 60;
+    let second = day_secs % 60;
+    Some(format!(
+        "{weekday}, {day:02} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} GMT"
+    ))
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d)
+}
+
 fn render_multistatus_xml(mount_prefix: &str, entries: &[EntryMeta], locks: &LockTable) -> String {
     let prefix = mount_prefix.trim_end_matches('/');
     let mut out = String::from(
@@ -925,12 +1041,29 @@ fn render_multistatus_xml(mount_prefix: &str, entries: &[EntryMeta], locks: &Loc
         );
         let told = VfsPath::parse(&entry.path)
             .ok()
-            .and_then(|path| locks.on(&path))
-            .map(|held| held.activelock(&href))
+            .map(|path| {
+                locks
+                    .covering(&path)
+                    .into_iter()
+                    .map(|held| {
+                        let lock_href = if held.root == path {
+                            href.clone()
+                        } else {
+                            href_of(prefix, held.root.as_str(), true)
+                        };
+                        held.activelock(&lock_href)
+                    })
+                    .collect::<String>()
+            })
             .unwrap_or_default();
         out.push_str(&format!(
             "        <D:lockdiscovery>{told}</D:lockdiscovery>\n"
         ));
+        if let Some(date) = entry.modified_at_ms.and_then(format_http_date) {
+            out.push_str(&format!(
+                "        <D:getlastmodified>{date}</D:getlastmodified>\n"
+            ));
+        }
         match entry.kind {
             EntryKind::Directory => {
                 out.push_str("        <D:resourcetype><D:collection/></D:resourcetype>\n");
@@ -1624,6 +1757,7 @@ mod tests {
                     auth: GatewayAuth::new(Some(x_disk_spec::SecretString::new(format!(
                         "{SECRET}-TOKEN"
                     )))),
+                    ..WebDavConfig::default()
                 },
             ),
         );
@@ -1869,6 +2003,7 @@ mod tests {
                     mount_prefix: "/dav".to_string(),
                     allow_direct_link: false,
                     auth: auth.clone(),
+                    ..WebDavConfig::default()
                 },
             ),
         );
@@ -1923,7 +2058,7 @@ mod tests {
         let allowed = probe.headers()[header::ALLOW].to_str().unwrap();
         assert_eq!(
             allowed,
-            "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, COPY, MOVE, LOCK, UNLOCK"
+            "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND, PROPPATCH, COPY, MOVE, LOCK, UNLOCK"
         );
         assert_eq!(probe.headers()["DAV"], "1, 2");
 
@@ -2035,6 +2170,7 @@ mod tests {
                     mount_prefix: "/dav".to_string(),
                     allow_direct_link: false,
                     auth,
+                    ..WebDavConfig::default()
                 },
             ),
         );
@@ -2957,5 +3093,92 @@ mod tests {
                 .status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_options_ignores_if_header_and_read_only_blocks_writes() {
+        let auth = GatewayAuth::new(Some(x_disk_spec::SecretString::new("dav-token")));
+        let vfs = Arc::new(VfsService::new());
+        let driver = Arc::new(MockDriver::new(None));
+        driver
+            .write(
+                &VfsPath::parse("/secret.txt").unwrap(),
+                Bytes::from_static(b"hi"),
+            )
+            .await
+            .unwrap();
+        vfs.mount(VfsPath::parse("/demo").unwrap(), driver).unwrap();
+
+        let app = Router::new().nest_service(
+            "/dav",
+            webdav_router(
+                Arc::clone(&vfs),
+                WebDavConfig {
+                    mount_prefix: "/dav".to_string(),
+                    allow_direct_link: false,
+                    auth,
+                    read_only: false,
+                },
+            ),
+        );
+        // Unauthenticated OPTIONS with an If header must return 200 (not 412/400 oracle).
+        let opts = send(
+            &app,
+            "OPTIONS",
+            "/dav/demo/secret.txt",
+            &[("If", "([\"etag-2\"])".to_string())],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(opts.status(), StatusCode::OK);
+
+        // read_only WebDAV rejects mutations with 403 Forbidden.
+        let ro_app = Router::new().nest_service(
+            "/dav",
+            webdav_router(
+                vfs,
+                WebDavConfig {
+                    mount_prefix: "/dav".to_string(),
+                    allow_direct_link: false,
+                    auth: GatewayAuth::default(),
+                    read_only: true,
+                },
+            ),
+        );
+        for (method, uri) in [
+            ("PUT", "/dav/demo/new.txt"),
+            ("MKCOL", "/dav/demo/dir"),
+            ("DELETE", "/dav/demo/secret.txt"),
+            ("PROPPATCH", "/dav/demo/secret.txt"),
+        ] {
+            let res = send(&ro_app, method, uri, &[], Body::from("x")).await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+        }
+        assert_eq!(
+            send(&ro_app, "GET", "/dav/demo/secret.txt", &[], Body::empty())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn modified_at_ms_of_parses_utc_rfc3339_and_negative_rfc1123_offsets() {
+        let z = modified_at_ms_of("2026-12-07T12:00:00Z").unwrap();
+        let z_frac = modified_at_ms_of("2026-12-07T12:00:00.123Z").unwrap();
+        assert_eq!(z, z_frac);
+        let plus = modified_at_ms_of("2026-12-07T14:00:00+02:00").unwrap();
+        assert_eq!(z, plus);
+        let neg_rfc1123 = modified_at_ms_of("Mon, 07 Dec 2026 07:00:00 -0500").unwrap();
+        assert_eq!(z, neg_rfc1123);
+        let formatted = format_http_date(z).unwrap();
+        assert_eq!(formatted, "Mon, 07 Dec 2026 12:00:00 GMT");
+    }
+
+    #[test]
+    fn parse_destination_header_rejects_paths_outside_mount_prefix() {
+        assert!(parse_destination_header("HTTPS://example.com/dav/demo/a.txt", "/dav").is_ok());
+        assert!(parse_destination_header("http://example.com/other/a.txt", "/dav").is_err());
+        assert!(parse_destination_header("/dav2/demo/a.txt", "/dav").is_err());
     }
 }

@@ -76,6 +76,9 @@ impl FuseOptions {
 /// A handle `create` left behind that no `open` ever picked up is dropped after this long.
 const UNSWEPT_CREATE: Duration = Duration::from_secs(60);
 
+/// Sentinel for [`Handle::staged_len`] meaning no local staging file is attached.
+const UNSTAGED_LEN: u64 = u64::MAX;
+
 /// The VFS namespace as `unifuse` presents it to the kernel.
 pub struct VfsFuse {
     /// The open files. The VFS shows what they stage to every gateway.
@@ -109,6 +112,11 @@ struct Handle {
     writable: bool,
     /// The staged content, once this handle created, wrote or truncated the file.
     staged: Staged<Option<StagingFile>>,
+    /// Atomic mirror of the staged file length (`UNSTAGED_LEN` when unstaged), readable without
+    /// locking `staged` while an upload or fetch is in flight.
+    staged_len: AtomicU64,
+    /// Modified time requested while edits are staged, applied right after upload succeeds.
+    pending_mtime: Mutex<Option<i64>>,
     /// Staged content the drive does not hold yet.
     dirty: AtomicBool,
     /// Handed out by `create` and not picked up by `open` yet.
@@ -131,12 +139,15 @@ impl Handle {
         spool: Option<StagingFile>,
         fresh: bool,
     ) -> Self {
+        let staged_len = spool.as_ref().map_or(UNSTAGED_LEN, StagingFile::size);
         Self {
             id,
             path: Mutex::new(path),
             former: Mutex::new(Vec::new()),
             writable,
             dirty: AtomicBool::new(spool.is_some()),
+            staged_len: AtomicU64::new(staged_len),
+            pending_mtime: Mutex::new(None),
             staged: Staged::new(spool),
             fresh: AtomicBool::new(fresh),
             orphaned: AtomicBool::new(false),
@@ -153,6 +164,8 @@ impl Handle {
             former: Mutex::new(Vec::new()),
             writable: true,
             staged: Staged::new(None),
+            staged_len: AtomicU64::new(UNSTAGED_LEN),
+            pending_mtime: Mutex::new(None),
             dirty: AtomicBool::new(false),
             fresh: AtomicBool::new(fresh),
             orphaned: AtomicBool::new(false),
@@ -160,6 +173,11 @@ impl Handle {
             created: Instant::now(),
             edited: AtomicU64::new(0),
         }
+    }
+
+    fn staged_size(&self) -> Option<u64> {
+        let len = self.staged_len.load(Ordering::SeqCst);
+        (len != UNSTAGED_LEN).then_some(len)
     }
 
     fn path(&self) -> VfsPath {
@@ -180,7 +198,8 @@ impl VfsFuse {
         Self {
             open,
             options,
-            next_handle: AtomicU64::new(0),
+            // Start at 1 so registered handles never collide with `mknod`'s `FileHandle(0)`.
+            next_handle: AtomicU64::new(1),
         }
     }
 
@@ -268,13 +287,7 @@ impl VfsFuse {
         // The same goes for a file deleted while it is open: it exists until the handle
         // closes, as an unnamed file does on a disk.
         match self.open.handles_below(&current, false).first() {
-            Some(ghost) => {
-                let staged = match ghost.staged.try_lock() {
-                    Ok(slot) => slot.as_ref().map_or(0, StagingFile::size),
-                    Err(_) => 0,
-                };
-                Ok(self.file_attr(staged))
-            }
+            Some(ghost) => Ok(self.file_attr(ghost.staged_size().unwrap_or(0))),
             None => Err(FsError::NotFound),
         }
     }
@@ -316,7 +329,7 @@ impl VfsFuse {
                     .resize(size)
                     .await
                     .map_err(|err| translate(err, path))?;
-                self.open.note_edit(&handle);
+                self.open.note_edit(&handle, size);
                 staged = true;
             }
         }
@@ -356,9 +369,11 @@ impl OpenFiles {
     }
 
     /// Notes that `handle` changed the staged content of its file.
-    fn note_edit(&self, handle: &Handle) {
+    fn note_edit(&self, handle: &Handle, size: u64) {
+        handle.staged_len.store(size, Ordering::SeqCst);
         handle.edited.store(self.tick(), Ordering::SeqCst);
         handle.dirty.store(true, Ordering::SeqCst);
+        *lock(&handle.pending_mtime) = None;
     }
 
     /// The handle that staged content for `path` last, other than `except`: what such a file
@@ -367,7 +382,7 @@ impl OpenFiles {
         self.live_handles(path)
             .into_iter()
             .filter(|handle| !handle.sink && handle.id != except)
-            .filter(|handle| matches!(handle.staged.try_lock(), Ok(slot) if slot.is_some()))
+            .filter(|handle| handle.staged_size().is_some())
             .max_by_key(|handle| handle.edited.load(Ordering::SeqCst))
     }
 
@@ -424,11 +439,16 @@ impl OpenFiles {
             .cloned()
     }
 
-    /// Takes the handle `create` left for `path`, if nobody used it yet.
-    fn pick_up(&self, path: &VfsPath) -> Option<FileHandle> {
+    /// Takes the handle `create` left for `path`, if nobody used it yet with compatible access.
+    fn pick_up(&self, path: &VfsPath, writable: bool) -> Option<FileHandle> {
         lock(&self.handles)
             .values()
-            .find(|handle| handle.path() == *path && handle.fresh.swap(false, Ordering::SeqCst))
+            .find(|handle| {
+                !handle.sink
+                    && handle.path() == *path
+                    && handle.writable == writable
+                    && handle.fresh.swap(false, Ordering::SeqCst)
+            })
             .map(|handle| FileHandle(handle.id))
     }
 
@@ -454,6 +474,10 @@ impl OpenFiles {
         let path = handle.path();
         let meta = spool.upload(&self.vfs, &path).await?;
         handle.dirty.store(false, Ordering::SeqCst);
+        let pending = lock(&handle.pending_mtime).take();
+        if let Some(ms) = pending {
+            let _ = self.vfs.set_mtime(&path, ms).await;
+        }
         debug!(
             path = %path,
             size = meta.size,
@@ -496,17 +520,14 @@ impl OpenFiles {
 impl StagedView for OpenFiles {
     /// A file a handle is editing is as long as what the handle that edited it last staged.
     fn staged_size(&self, path: &VfsPath) -> Option<u64> {
-        let editor = self.last_editor(path, u64::MAX)?;
-        let staged = editor.staged.try_lock().ok()?;
-        staged.as_ref().map(StagingFile::size)
+        self.last_editor(path, u64::MAX)?.staged_size()
     }
 
     fn staged_children(&self, dir: &VfsPath) -> Vec<(String, u64)> {
         self.live_children(dir)
             .into_iter()
             .filter_map(|handle| {
-                let staged = handle.staged.try_lock().ok()?;
-                let size = staged.as_ref().map(StagingFile::size)?;
+                let size = handle.staged_size()?;
                 Some((handle.path().file_name()?.to_owned(), size))
             })
             .collect()
@@ -535,6 +556,12 @@ impl StagedView for OpenFiles {
 
     async fn relocate(&self, from: &VfsPath, to: &VfsPath) {
         self.follow(from, to);
+    }
+
+    fn discard(&self, prefix: &VfsPath) {
+        for handle in self.handles_below(prefix, true) {
+            handle.orphaned.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -612,29 +639,38 @@ impl UniFuseFilesystem for VfsFuse {
         if path.is_os_metadata_noise() {
             return Ok(self.file_attr(0));
         }
-        // A modified time the caller carries reaches the drive when it keeps one (section 4);
-        // what it does not keep is accepted and dropped.
-        if let Some(at) = mtime {
-            let ms = at
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|passed| passed.as_millis() as i64)
-                .unwrap_or(0);
-            let _ = self.open.vfs.set_mtime(&path, ms).await;
-        }
-        let Some(size) = size else {
-            // Mode bits have no counterpart on a drive: the file is reported as it is, and a
-            // missing one is still missing.
-            return self.attr(&path).await;
-        };
         self.deny_changes()?;
-        let current = self.attr(&path).await?;
-        if current.kind != FileType::RegularFile {
-            return Err(FsError::IsADirectory);
+        if let Some(size) = size {
+            let current = self.attr(&path).await?;
+            if current.kind != FileType::RegularFile {
+                return Err(FsError::IsADirectory);
+            }
+            if current.size != size {
+                self.truncate(&path, size).await?;
+            }
         }
-        if current.size != size {
-            self.truncate(&path, size).await?;
+        // A modified time the caller carries reaches the drive when it keeps one (section 4);
+        // what it does not keep is accepted and dropped. If dirty staged edits exist, defer
+        // `set_mtime` until after upload so flushing does not overwrite the timestamp.
+        if let Some(at) = mtime {
+            let ms = match at.duration_since(std::time::UNIX_EPOCH) {
+                Ok(passed) => i64::try_from(passed.as_millis()).unwrap_or(i64::MAX),
+                Err(earlier) => {
+                    -(i64::try_from(earlier.duration().as_millis()).unwrap_or(i64::MAX))
+                }
+            };
+            let mut deferred = false;
+            for handle in self.open.live_handles(&path) {
+                if handle.dirty.load(Ordering::SeqCst) {
+                    *lock(&handle.pending_mtime) = Some(ms);
+                    deferred = true;
+                }
+            }
+            if !deferred {
+                let _ = self.open.vfs.set_mtime(&path, ms).await;
+            }
         }
-        Ok(self.file_attr(size))
+        self.attr(&path).await
     }
 
     async fn lookup(&self, parent: &Path, name: &OsStr) -> Result<FileAttr, FsError> {
@@ -643,12 +679,14 @@ impl UniFuseFilesystem for VfsFuse {
 
     async fn open(&self, path: &Path, flags: OpenFlags) -> Result<FileHandle, FsError> {
         let path = locate(path)?;
+        self.open.sweep(UNSWEPT_CREATE);
         if path.is_os_metadata_noise() {
             return Ok(self.register(|id| Handle::sink(id, path, false)));
         }
-        // The platform adapters drop the handle `create` returns and call `open` right after it;
-        // that handle is picked up here so its staged content is neither lost nor leaked.
-        if let Some(handle) = self.open.pick_up(&path) {
+        // The platform adapters drop the handle `create` returns and call `open` right after it
+        // (carrying the same flags, including `O_TRUNC`); that handle is picked up here so its
+        // staged content is neither lost nor leaked.
+        if let Some(handle) = self.open.pick_up(&path, flags.write) {
             return Ok(handle);
         }
         // `attr` knows about files that are created but not on the drive yet.
@@ -663,6 +701,15 @@ impl UniFuseFilesystem for VfsFuse {
         if flags.write || flags.truncate {
             self.deny_changes()?;
             self.deny_changes_to(&path).await?;
+        }
+        if flags.truncate {
+            for other in self.open.handles_below(&path, false) {
+                let mut slot = other.staged.lock().await;
+                if let Some(spool) = slot.as_mut() {
+                    spool.resize(0).await.map_err(|err| translate(err, &path))?;
+                    self.open.note_edit(&other, 0);
+                }
+            }
         }
         let spool = if flags.truncate {
             Some(self.stage().await?)
@@ -717,12 +764,21 @@ impl UniFuseFilesystem for VfsFuse {
         // The file reaches the drive when its content is first flushed, so one that is created
         // and dropped again never becomes an object up there.
         let replaces = existing.is_none() || flags.truncate;
+        if flags.truncate {
+            for other in self.open.handles_below(&path, false) {
+                let mut slot = other.staged.lock().await;
+                if let Some(spool) = slot.as_mut() {
+                    spool.resize(0).await.map_err(|err| translate(err, &path))?;
+                    self.open.note_edit(&other, 0);
+                }
+            }
+        }
         let spool = if replaces {
             Some(self.stage().await?)
         } else {
             None
         };
-        let handle = self.register(|id| Handle::file(id, path, true, spool, true));
+        let handle = self.register(|id| Handle::file(id, path, flags.write, spool, true));
         let size = match (&existing, replaces) {
             (Some(meta), false) => meta.size,
             _ => 0,
@@ -738,6 +794,7 @@ impl UniFuseFilesystem for VfsFuse {
         size: u32,
     ) -> Result<Vec<u8>, FsError> {
         let handle = self.open.handle(fh)?;
+        handle.fresh.store(false, Ordering::SeqCst);
         if handle.sink {
             return Ok(Vec::new());
         }
@@ -781,6 +838,7 @@ impl UniFuseFilesystem for VfsFuse {
         data: &[u8],
     ) -> Result<u32, FsError> {
         let handle = self.open.handle(fh)?;
+        handle.fresh.store(false, Ordering::SeqCst);
         if !handle.writable {
             return Err(FsError::PermissionDenied);
         }
@@ -810,6 +868,7 @@ impl UniFuseFilesystem for VfsFuse {
                     .await
                     .map_err(|err| translate(err, &path))?;
                 *slot = Some(fresh);
+                handle.staged_len.store(0, Ordering::SeqCst);
                 slot.as_mut()
                     .ok_or_else(|| FsError::Other("staging slot is empty".to_owned()))?
             }
@@ -818,12 +877,13 @@ impl UniFuseFilesystem for VfsFuse {
             .write_at(offset, data)
             .await
             .map_err(|err| translate(err, &path))?;
-        self.open.note_edit(&handle);
+        self.open.note_edit(&handle, spool.size());
         Ok(data.len() as u32)
     }
 
     async fn flush(&self, _path: &Path, fh: FileHandle) -> Result<(), FsError> {
         let handle = self.open.handle(fh)?;
+        handle.fresh.store(false, Ordering::SeqCst);
         if !handle.sink {
             self.sync(&handle).await?;
         }
@@ -834,6 +894,7 @@ impl UniFuseFilesystem for VfsFuse {
         let Some(handle) = lock(&self.open.handles).get(&fh.0).cloned() else {
             return Ok(());
         };
+        handle.fresh.store(false, Ordering::SeqCst);
         // Content nobody flushed belongs on the drive all the same, unless the file is gone.
         let pending = !handle.sink
             && handle.dirty.load(Ordering::SeqCst)
@@ -943,6 +1004,7 @@ impl UniFuseFilesystem for VfsFuse {
     async fn rename(&self, from: &Path, to: &Path, flags: u32) -> Result<(), FsError> {
         let from = locate(from)?;
         let to = locate(to)?;
+        self.open.sweep(UNSWEPT_CREATE);
         if from.is_os_metadata_noise() || to.is_os_metadata_noise() {
             // Finder renames the `._` file together with the file it belongs to. The platform
             // asks about the new name right after: a sink handle keeps the answer ready until
@@ -960,6 +1022,15 @@ impl UniFuseFilesystem for VfsFuse {
             .stat(&from)
             .await
             .map_err(|err| translate(err, &from))?;
+        if from == to {
+            return Ok(());
+        }
+        if to.strip_prefix(&from).is_some() {
+            return Err(FsError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{to} is inside {from}"),
+            )));
+        }
         let replaces_dir = source.kind == EntryKind::Directory
             && self
                 .open

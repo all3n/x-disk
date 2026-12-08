@@ -106,7 +106,7 @@ pub async fn mount(
     // The platform reports its own failures at once; one that says nothing is not waited on for good.
     #[cfg(unix)]
     let result = {
-        let before = device_of(target);
+        let before = device_of(target).await;
         tokio::select! {
             result = &mut session => result,
             mounted = mounted_within(target, before, MOUNT_TIMEOUT) => match mounted {
@@ -132,7 +132,7 @@ pub async fn mount(
 async fn mounted_within(target: &Path, before: Option<u64>, limit: Duration) -> Result<(), ()> {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
-        if let (Some(now), Some(before)) = (device_of(target), before) {
+        if let (Some(now), Some(before)) = (device_of(target).await, before) {
             if now != before {
                 return Ok(());
             }
@@ -146,10 +146,10 @@ async fn mounted_within(target: &Path, before: Option<u64>, limit: Duration) -> 
 
 /// The device a path lives on.
 #[cfg(unix)]
-fn device_of(path: &Path) -> Option<u64> {
+async fn device_of(path: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
 
-    std::fs::metadata(path).ok().map(|meta| meta.dev())
+    tokio::fs::metadata(path).await.ok().map(|meta| meta.dev())
 }
 
 #[cfg(test)]
@@ -200,7 +200,7 @@ mod tests {
             let started = Instant::now();
             let limit = Duration::from_millis(300);
             assert_eq!(
-                mounted_within(dir.path(), device_of(dir.path()), limit).await,
+                mounted_within(dir.path(), device_of(dir.path()).await, limit).await,
                 Err(())
             );
             assert!(
@@ -212,7 +212,7 @@ mod tests {
         #[tokio::test]
         async fn a_directory_on_another_device_than_before_is_mounted_on() {
             let dir = tempfile::TempDir::new().expect("a temp dir");
-            let before = device_of(dir.path()).map(|dev| dev + 1);
+            let before = device_of(dir.path()).await.map(|dev| dev + 1);
             assert_eq!(
                 mounted_within(dir.path(), before, Duration::from_secs(5)).await,
                 Ok(())

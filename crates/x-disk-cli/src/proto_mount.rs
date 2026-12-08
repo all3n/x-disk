@@ -172,6 +172,7 @@ impl Gateways {
                 mount_prefix: prefix.clone(),
                 allow_direct_link: false,
                 auth: GatewayAuth::new(None),
+                ..WebDavConfig::default()
             },
         );
         let router = axum::Router::new().nest_service(prefix.as_str(), gateway);

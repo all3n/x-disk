@@ -768,6 +768,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         mount_prefix: "/dav".to_string(),
         allow_direct_link: args.enable_direct_link,
         auth: gateway_auth.clone(),
+        ..WebDavConfig::default()
     };
 
     let resolved_web_dir = resolve_web_dir(args.web_dir.as_deref())?;
