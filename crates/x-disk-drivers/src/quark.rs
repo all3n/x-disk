@@ -1,18 +1,20 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use moka::future::Cache;
-use reqwest::header::{CONTENT_LENGTH, COOKIE, ORIGIN, RANGE, REFERER, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, ACCEPT, CONTENT_LENGTH, COOKIE, RANGE, REFERER, SET_COOKIE, USER_AGENT,
+};
 use reqwest::{Body, Client};
 use serde::Deserialize;
 use tokio::io::AsyncSeekExt;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
-use x_disk_core::{ByteStream, StorageDriver, VfsPath};
+use x_disk_core::{ByteStream, CredentialSink, StorageDriver, VfsPath};
 use x_disk_spec::{
     CredentialState, CredentialStatus, DriverCapabilities, DriverKind, EntryKind, EntryMeta,
     ProxyProfile, QuarkDriverConfig, ReadRange, SecretString, VfsError, VfsResult,
@@ -25,10 +27,10 @@ use crate::proxy::{build_http_client, request_failed};
 use crate::spool::{spool_body, StagingFile};
 use crate::token::send_again;
 
-const DEFAULT_QUARK_API_BASE: &str = "https://drive-pc.quark.cn";
+const DEFAULT_QUARK_API_BASE: &str = "https://drive.quark.cn";
 const DEFAULT_QUARK_REFERER: &str = "https://pan.quark.cn/";
 const DEFAULT_QUARK_USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
 const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 1800;
 /// Page size for Quark's `file/sort` endpoint.
 const QUARK_PAGE_SIZE: usize = 200;
@@ -105,6 +107,16 @@ struct QuarkGenericResp {
 }
 
 #[derive(Debug, Deserialize)]
+struct QuarkErrorResp {
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    status: i64,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct QuarkCreateData {
     fid: Option<String>,
     upload_url: Option<String>,
@@ -162,7 +174,7 @@ enum UploadBody {
 pub struct QuarkDriver {
     id: String,
     api_base: String,
-    cookie: SecretString,
+    cookie: Arc<StdRwLock<SecretString>>,
     root_fid: String,
     referer: String,
     user_agent: String,
@@ -173,6 +185,7 @@ pub struct QuarkDriver {
     listed_dirs: Cache<String, ()>,
     /// What the drive said of the Cookie when it could tell, and whether it ever could.
     cookie_state: Arc<Cookie>,
+    sink: Arc<StdRwLock<Option<Arc<dyn CredentialSink>>>>,
     /// How often the Cookie is probed once the driver is started.
     heartbeat_every: Duration,
     /// The task probing the Cookie, from the moment the driver is started.
@@ -222,11 +235,12 @@ impl Cookie {
 struct Probe {
     driver_id: String,
     api_base: String,
-    cookie: SecretString,
+    cookie: Arc<StdRwLock<SecretString>>,
     referer: String,
     user_agent: String,
     http: Client,
     cookie_state: Arc<Cookie>,
+    sink: Arc<StdRwLock<Option<Arc<dyn CredentialSink>>>>,
 }
 
 impl QuarkDriver {
@@ -301,7 +315,7 @@ impl QuarkDriver {
         Ok(Self {
             id: driver_id,
             api_base,
-            cookie,
+            cookie: Arc::new(StdRwLock::new(cookie)),
             root_fid,
             referer,
             user_agent,
@@ -318,6 +332,7 @@ impl QuarkDriver {
                 checked: AtomicBool::new(false),
                 alive: AtomicBool::new(true),
             }),
+            sink: Arc::new(StdRwLock::new(None)),
             heartbeat_every,
             heartbeat: StdMutex::new(None),
         })
@@ -339,18 +354,34 @@ impl QuarkDriver {
         Probe {
             driver_id: self.id.clone(),
             api_base: self.api_base.clone(),
-            cookie: self.cookie.clone(),
+            cookie: Arc::clone(&self.cookie),
             referer: self.referer.clone(),
             user_agent: self.user_agent.clone(),
             http: self.http.clone(),
             cookie_state: Arc::clone(&self.cookie_state),
+            sink: Arc::clone(&self.sink),
         }
     }
 
+    fn current_cookie(&self) -> SecretString {
+        self.cookie
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn apply_quark_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        req.header(COOKIE, self.cookie.expose_secret())
+        let cookie = self.current_cookie();
+        req.header(COOKIE, cookie.expose_secret())
             .header(REFERER, &self.referer)
-            .header(ORIGIN, "https://pan.quark.cn")
+            .header(ACCEPT, "application/json, text/plain, */*")
+            .header(USER_AGENT, &self.user_agent)
+    }
+
+    fn apply_download_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let cookie = self.current_cookie();
+        req.header(COOKIE, cookie.expose_secret())
+            .header(REFERER, &self.referer)
             .header(USER_AGENT, &self.user_agent)
     }
 
@@ -369,7 +400,7 @@ impl QuarkDriver {
                 ("_sort", "file_type:asc,file_name:asc"),
             ]);
             let resp = send_again(req, "quark list").await?;
-            self.check_http_status(resp.status(), "list")?;
+            let resp = self.check_api_response(resp, "list").await?;
 
             let parsed: QuarkSortResp = resp
                 .json()
@@ -746,6 +777,24 @@ impl QuarkDriver {
         Ok(())
     }
 
+    /// Checks a Quark JSON API response: absorbs rotated `Set-Cookie` updates, and decodes
+    /// Quark JSON error payloads on non-2xx statuses so callers see real codes and messages.
+    async fn check_api_response(
+        &self,
+        resp: reqwest::Response,
+        what: &str,
+    ) -> VfsResult<reqwest::Response> {
+        absorb_set_cookies(resp.headers(), &self.cookie, &self.sink);
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        let err = decode_error_response(status, &body, what);
+        self.note_expiry(Err(err))?;
+        unreachable!("note_expiry returns Err when given Err")
+    }
+
     /// Sends `request` and refuses an expired Cookie or a failed status alike.
     async fn send_checked(
         &self,
@@ -756,8 +805,7 @@ impl QuarkDriver {
             .send()
             .await
             .map_err(|e| request_failed(format!("quark {what} failed"), e))?;
-        self.check_http_status(resp.status(), what)?;
-        Ok(resp)
+        self.check_api_response(resp, what).await
     }
 
     /// Flags the Cookie as expired when `result` says the API rejected it.
@@ -911,7 +959,7 @@ impl StorageDriver for QuarkDriver {
         let end_inclusive = end - 1;
         let range_hdr = format!("bytes={}-{end_inclusive}", range.offset);
         let stream_req = self
-            .apply_quark_headers(self.http.get(&download_url))
+            .apply_download_headers(self.http.get(&download_url))
             .header(RANGE, range_hdr);
         let stream_resp = send_again(stream_req, "quark stream download").await?;
         let stream_status = stream_resp.status();
@@ -1191,6 +1239,10 @@ impl StorageDriver for QuarkDriver {
         self.check_heartbeat().await
     }
 
+    fn set_credential_sink(&self, sink: Arc<dyn CredentialSink>) {
+        *self.sink.write().unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
     fn start(&self) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -1230,41 +1282,38 @@ impl Probe {
     /// still taken.
     async fn run(&self) -> VfsResult<()> {
         let url = format!("{}/1/clouddrive/member", self.api_base);
+        let cookie = self
+            .cookie
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let resp = self
             .http
             .get(&url)
             .query(&[("pr", "ucpro"), ("fr", "pc")])
-            .header(COOKIE, self.cookie.expose_secret())
+            .header(COOKIE, cookie.expose_secret())
             .header(REFERER, &self.referer)
-            .header(ORIGIN, "https://pan.quark.cn")
+            .header(ACCEPT, "application/json, text/plain, */*")
             .header(USER_AGENT, &self.user_agent)
             .timeout(Duration::from_secs(30))
             .send()
             .await
             .map_err(|e| request_failed("quark heartbeat failed", e))?;
 
+        absorb_set_cookies(resp.headers(), &self.cookie, &self.sink);
         let status = resp.status();
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            self.cookie_state.refused();
-            warn!(
-                driver_id = %self.driver_id,
-                event = "quark_cookie_expired",
-                "the drive would not take the Cookie; the mount has to be authorized again"
-            );
-            return Err(VfsError::CredentialExpired(
-                "quark cookie expired".to_string(),
-            ));
-        }
-        if status.as_u16() == 429 {
-            return Err(VfsError::RateLimited {
-                retry_after_secs: Some(5),
-            });
-        }
         if !status.is_success() {
-            // What was answered tells nothing of the Cookie: it is thought of as it was.
-            return Err(VfsError::Backend(format!(
-                "quark heartbeat returned HTTP {status}"
-            )));
+            let body = resp.text().await.unwrap_or_default();
+            let err = decode_error_response(status, &body, "heartbeat");
+            if matches!(err, VfsError::CredentialExpired(_)) {
+                self.cookie_state.refused();
+                warn!(
+                    driver_id = %self.driver_id,
+                    event = "quark_cookie_expired",
+                    "the drive would not take the Cookie; the mount has to be authorized again"
+                );
+            }
+            return Err(err);
         }
 
         let parsed: QuarkGenericResp = resp
@@ -1290,11 +1339,127 @@ impl Probe {
     }
 }
 
+fn absorb_set_cookies(
+    headers: &HeaderMap,
+    cookie_lock: &StdRwLock<SecretString>,
+    sink_lock: &StdRwLock<Option<Arc<dyn CredentialSink>>>,
+) {
+    let mut rotated: Option<SecretString> = None;
+    for header in headers.get_all(SET_COOKIE) {
+        let Ok(raw) = header.to_str() else {
+            continue;
+        };
+        let Some(new_puus) = extract_cookie_pair(raw, "__puus") else {
+            continue;
+        };
+        let mut guard = cookie_lock.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(updated) = merge_cookie_pair(guard.expose_secret(), "__puus", new_puus) {
+            let secret = SecretString::from(updated);
+            *guard = secret.clone();
+            rotated = Some(secret);
+        }
+    }
+    if let Some(secret) = rotated {
+        let sink = sink_lock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink.rotated("cookie", secret);
+        }
+    }
+}
+
+fn extract_cookie_pair<'a>(set_cookie: &'a str, target_name: &str) -> Option<&'a str> {
+    let pair = set_cookie.split(';').next()?.trim();
+    let (name, value) = pair.split_once('=')?;
+    if !name.trim().eq_ignore_ascii_case(target_name) {
+        return None;
+    }
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn merge_cookie_pair(cookie: &str, name: &str, value: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut found = false;
+    let mut changed = false;
+
+    for segment in cookie.split(';') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some((existing_name, existing_value)) = seg.split_once('=') {
+            if existing_name.trim().eq_ignore_ascii_case(name) {
+                if found {
+                    changed = true;
+                    continue;
+                }
+                found = true;
+                if existing_value.trim() != value {
+                    changed = true;
+                }
+                parts.push(format!("{name}={value}"));
+                continue;
+            }
+        }
+        parts.push(seg.to_string());
+    }
+
+    if !found {
+        changed = true;
+        parts.push(format!("{name}={value}"));
+    }
+
+    changed.then(|| parts.join("; "))
+}
+
+fn decode_error_response(status: reqwest::StatusCode, body: &str, what: &str) -> VfsError {
+    if status.as_u16() == 429 {
+        return VfsError::RateLimited {
+            retry_after_secs: Some(5),
+        };
+    }
+
+    let parsed = serde_json::from_str::<QuarkErrorResp>(body).ok();
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        let detail = parsed
+            .as_ref()
+            .and_then(|err| err.message.as_deref())
+            .map(str::trim)
+            .filter(|msg| !msg.is_empty());
+        let code = parsed.as_ref().map(|err| err.code).filter(|&c| c != 0);
+        let reason = match (code, detail) {
+            (Some(c), Some(msg)) => format!("quark {what} HTTP {status} (code={c}): {msg}"),
+            (Some(c), None) => format!("quark {what} HTTP {status} (code={c})"),
+            (None, Some(msg)) => format!("quark {what} HTTP {status}: {msg}"),
+            (None, None) => format!("quark {what} HTTP {status}"),
+        };
+        return VfsError::CredentialExpired(reason);
+    }
+
+    if let Some(err) = parsed {
+        if err.code != 0 || err.message.is_some() {
+            let api_status = if err.status != 0 {
+                err.status
+            } else {
+                i64::from(status.as_u16())
+            };
+            if let Err(mapped) = check_quark_status(err.code, api_status, err.message.as_deref()) {
+                return mapped;
+            }
+        }
+    }
+
+    VfsError::Backend(format!("quark {what} returned HTTP {status}"))
+}
+
 fn check_quark_status(code: i64, status: i64, msg: Option<&str>) -> VfsResult<()> {
     if (code == 0 || code == 200) && (status == 0 || status == 200) {
         return Ok(());
     }
-    if status == 401 || status == 403 || code == 41001 || code == 10001 {
+    if status == 401 || status == 403 || code == 41001 || code == 10001 || code == 31001 {
         return Err(VfsError::CredentialExpired(
             msg.unwrap_or("quark authentication expired").to_string(),
         ));
@@ -1885,5 +2050,183 @@ mod tests {
             matches!(error, VfsError::NotFound(ref message) if message == "file not exist"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn download_uses_quark_desktop_ua_absorbs_puus_cookie_and_surfaces_api_errors() {
+        use axum::http::{header::SET_COOKIE, HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use tokio::sync::Mutex;
+
+        #[derive(Default)]
+        struct Seen {
+            download_uas: Mutex<Vec<String>>,
+            stream_uas: Mutex<Vec<String>>,
+            stream_cookies: Mutex<Vec<String>>,
+            rotated: StdMutex<Vec<(String, String)>>,
+        }
+
+        struct Sink(Arc<Seen>);
+        impl CredentialSink for Sink {
+            fn rotated(&self, field: &str, value: SecretString) {
+                self.0
+                    .rotated
+                    .lock()
+                    .unwrap()
+                    .push((field.to_string(), value.expose_secret().to_string()));
+            }
+        }
+
+        let seen = Arc::new(Seen::default());
+        let mode = Arc::new(StdMutex::new(0_u8)); // 0: ok + Set-Cookie, 1: 400 size limit, 2: 400 require login
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let seen_dl = Arc::clone(&seen);
+        let mode_dl = Arc::clone(&mode);
+        let seen_stream = Arc::clone(&seen);
+        let app = Router::new()
+            .route(
+                "/1/clouddrive/file/sort",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": 200,
+                        "code": 0,
+                        "data": {
+                            "list": [{
+                                "fid": "fid-video",
+                                "file_name": "video.mp4",
+                                "size": 5,
+                                "dir": false,
+                                "updated_at": 1700000000000_i64
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/1/clouddrive/file/download",
+                post(move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen_dl);
+                    let mode = Arc::clone(&mode_dl);
+                    async move {
+                        let ua = headers
+                            .get(USER_AGENT)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        seen.download_uas.lock().await.push(ua);
+                        match *mode.lock().unwrap() {
+                            0 => (
+                                StatusCode::OK,
+                                [(SET_COOKIE, "__puus=fresh-puus; Path=/; HttpOnly")],
+                                Json(serde_json::json!({
+                                    "status": 200,
+                                    "code": 0,
+                                    "data": [{ "download_url": format!("http://{addr}/cdn/video.mp4") }]
+                                })),
+                            )
+                                .into_response(),
+                            1 => (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "status": 400,
+                                    "code": 23018,
+                                    "message": "download file size limit"
+                                })),
+                            )
+                                .into_response(),
+                            _ => (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "status": 400,
+                                    "code": 31001,
+                                    "message": "require login"
+                                })),
+                            )
+                                .into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/cdn/video.mp4",
+                get(move |headers: HeaderMap| {
+                    let seen = Arc::clone(&seen_stream);
+                    async move {
+                        if let Some(ua) = headers.get(USER_AGENT).and_then(|v| v.to_str().ok()) {
+                            seen.stream_uas.lock().await.push(ua.to_string());
+                        }
+                        if let Some(cookie) = headers.get(COOKIE).and_then(|v| v.to_str().ok()) {
+                            seen.stream_cookies.lock().await.push(cookie.to_string());
+                        }
+                        (StatusCode::PARTIAL_CONTENT, Bytes::from_static(b"hello")).into_response()
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = QuarkDriverConfig {
+            cookie: SecretString::new("__pus=abc; __puus=old-puus"),
+            root_fid: Some("0".to_string()),
+            referer: None,
+            user_agent: None,
+            heartbeat_interval_secs: Some(0),
+        };
+        let driver =
+            QuarkDriver::with_api_base("quark-dl-test", &cfg, format!("http://{addr}")).unwrap();
+        driver.set_credential_sink(Arc::new(Sink(Arc::clone(&seen))));
+
+        let file = VfsPath::parse("/video.mp4").unwrap();
+        let bytes = driver.read_range(&file, ReadRange::full()).await.unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"hello"));
+
+        let dl_uas = seen.download_uas.lock().await;
+        assert!(dl_uas[0].contains("quark-cloud-drive/"), "{}", dl_uas[0]);
+        let st_uas = seen.stream_uas.lock().await;
+        assert!(st_uas[0].contains("quark-cloud-drive/"), "{}", st_uas[0]);
+        let st_cookies = seen.stream_cookies.lock().await;
+        assert_eq!(st_cookies[0], "__pus=abc; __puus=fresh-puus");
+        let rotated = seen.rotated.lock().unwrap().clone();
+        assert_eq!(
+            rotated,
+            vec![(
+                "cookie".to_string(),
+                "__pus=abc; __puus=fresh-puus".to_string()
+            )]
+        );
+        drop(dl_uas);
+        drop(st_uas);
+        drop(st_cookies);
+
+        // Mode 1: HTTP 400 with Quark error JSON surfaces code and message.
+        *mode.lock().unwrap() = 1;
+        let err = driver
+            .read_range(&file, ReadRange::full())
+            .await
+            .expect_err("HTTP 400 must fail");
+        let text = err.to_string();
+        assert!(
+            text.contains("23018") && text.contains("download file size limit"),
+            "{text}"
+        );
+        assert!(driver.is_cookie_alive());
+
+        // Mode 2: HTTP 400 with code 31001 marks cookie expired and returns CredentialExpired.
+        *mode.lock().unwrap() = 2;
+        let err = driver
+            .read_range(&file, ReadRange::full())
+            .await
+            .expect_err("code 31001 must fail");
+        assert!(
+            matches!(err, VfsError::CredentialExpired(ref msg) if msg == "require login"),
+            "{err}"
+        );
+        assert!(!driver.is_cookie_alive());
     }
 }
