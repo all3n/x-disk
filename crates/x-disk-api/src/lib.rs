@@ -29,8 +29,8 @@ use utoipa::openapi::security::{ApiKey, ApiKeyValue, Http, HttpAuthScheme, Secur
 use utoipa::OpenApi;
 use x_disk_core::auth::{www_authenticate, Unauthenticated};
 use x_disk_core::{
-    AuthStatus, CacheMode, DriverFactory, GatewayAuth, PersistedMount, SecretStore,
-    StoredCredentials, VfsPath, VfsService, SESSION_COOKIE_NAME,
+    AuthStatus, CacheMode, DriverFactory, GatewayAuth, LocalMountController, PersistedMount,
+    SecretStore, StoredCredentials, VfsPath, VfsService, SESSION_COOKIE_NAME,
 };
 use x_disk_spec::{
     parse_google_oauth_json, ApiError, AuthLoginRequest, AuthStatusResponse, BaiduDriverConfig,
@@ -40,12 +40,12 @@ use x_disk_spec::{
     EntryMeta, ExchangeBaiduOAuthCodeRequest, ExchangeBaiduOAuthCodeResponse,
     ExchangeGoogleOAuthCodeRequest, ExchangeGoogleOAuthCodeResponse, GDriveDriverConfig,
     HealthResponse, HostInfo, ListEntriesQuery, ListEntriesResponse, LocalDriverConfig,
-    MemoryDriverConfig, MetricsSnapshot, MountConfigSnapshot, MountInfo,
-    ParseCredentialFileRequest, ParseCredentialFileResponse, ProcessInfo, ProxyListResponse,
-    ProxyProfile, ProxyProtocol, ProxySummary, PutProxyRequest, PutSecretRequest,
-    PutSecretResponse, QuarkDriverConfig, ResourceUsage, S3DriverConfig, SecretListResponse,
-    SecretMountUpdate, SecretString, SecretSummary, ServerStatus, UnmountQuery, VfsError,
-    VfsResult,
+    LocalMountState, LocalMountStatus, LocalMountVia, MemoryDriverConfig, MetricsSnapshot,
+    MountConfigSnapshot, MountInfo, ParseCredentialFileRequest, ParseCredentialFileResponse,
+    ProcessInfo, ProxyListResponse, ProxyProfile, ProxyProtocol, ProxySummary, PutProxyRequest,
+    PutSecretRequest, PutSecretResponse, QuarkDriverConfig, ResourceUsage, S3DriverConfig,
+    SecretListResponse, SecretMountUpdate, SecretString, SecretSummary, ServerStatus,
+    StartLocalMountRequest, UnmountQuery, VfsError, VfsResult,
 };
 
 /// Shared runtime state injected into control-plane handlers.
@@ -56,6 +56,8 @@ pub struct ApiState {
     pub driver_factory: Option<Arc<dyn DriverFactory>>,
     pub secret_store: Option<Arc<dyn SecretStore>>,
     pub api_token: Option<SecretString>,
+    /// Optional host local directory mount controller (`x-disk serve` wires this).
+    pub local_mount: Option<Arc<dyn LocalMountController>>,
     /// The gateway process and its host, for the system status and the metrics stream.
     pub system: Arc<SystemMonitor>,
 }
@@ -89,6 +91,9 @@ impl ApiState {
         create_mount,
         update_mount,
         delete_mount,
+        get_local_mount,
+        start_local_mount,
+        stop_local_mount,
         list_secrets,
         put_secret,
         delete_secret,
@@ -129,6 +134,10 @@ impl ApiState {
         CreateMountRequest,
         MountConfigSnapshot,
         MountInfo,
+        LocalMountVia,
+        LocalMountState,
+        StartLocalMountRequest,
+        LocalMountStatus,
         CredentialEvent,
         SecretSummary,
         PutSecretRequest,
@@ -235,6 +244,12 @@ pub fn api_router(state: ApiState) -> Router {
                 .delete(delete_mount),
         )
         .route("/api/v1/mounts/config", get(get_mount_config))
+        .route(
+            "/api/v1/local-mount",
+            get(get_local_mount)
+                .post(start_local_mount)
+                .delete(stop_local_mount),
+        )
         .route("/api/v1/secrets", get(list_secrets))
         .route(
             "/api/v1/secrets/{key}",
@@ -1070,6 +1085,90 @@ async fn delete_mount(
         }
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/local-mount",
+    responses(
+        (status = 200, description = "Current host local directory mount status and capabilities", body = LocalMountStatus),
+        (status = 401, description = "Missing or invalid Bearer token", body = ApiError)
+    )
+)]
+async fn get_local_mount(_auth: RequireAuth, State(state): State<ApiState>) -> Response {
+    let Some(controller) = &state.local_mount else {
+        return Json(LocalMountStatus {
+            supported: false,
+            state: LocalMountState::Unmounted,
+            default_target: String::new(),
+            target: None,
+            configured_via: None,
+            effective_via: None,
+            read_only: false,
+            allow_other: false,
+            supported_vias: Vec::new(),
+            fuse_ready: false,
+            fuse_summary: None,
+            fuse_hint: Some("当前服务端实例未启用宿主机本地目录挂载控制器".to_string()),
+            mounted_at_ms: None,
+            last_error: None,
+        })
+        .into_response();
+    };
+    match controller.status().await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => api_error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/local-mount",
+    request_body = StartLocalMountRequest,
+    responses(
+        (status = 200, description = "Host local directory mount started", body = LocalMountStatus),
+        (status = 400, description = "Invalid local mount target or options", body = ApiError),
+        (status = 401, description = "Missing or invalid Bearer token", body = ApiError),
+        (status = 409, description = "Host local directory is already mounted or mounting", body = ApiError),
+        (status = 501, description = "Host local mount controller is not enabled on this server", body = ApiError),
+        (status = 502, description = "Failed to initialize host local mount", body = ApiError)
+    )
+)]
+async fn start_local_mount(
+    _auth: RequireAuth,
+    State(state): State<ApiState>,
+    Json(req): Json<StartLocalMountRequest>,
+) -> Response {
+    let Some(controller) = &state.local_mount else {
+        return api_error_response(&VfsError::Unsupported(
+            "host local mount controller is not enabled on this server".to_string(),
+        ));
+    };
+    match controller.mount(req).await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => api_error_response(&err),
+    }
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/local-mount",
+    responses(
+        (status = 200, description = "Host local directory unmounted (idempotent)", body = LocalMountStatus),
+        (status = 401, description = "Missing or invalid Bearer token", body = ApiError),
+        (status = 501, description = "Host local mount controller is not enabled on this server", body = ApiError)
+    )
+)]
+async fn stop_local_mount(_auth: RequireAuth, State(state): State<ApiState>) -> Response {
+    let Some(controller) = &state.local_mount else {
+        return api_error_response(&VfsError::Unsupported(
+            "host local mount controller is not enabled on this server".to_string(),
+        ));
+    };
+    match controller.unmount().await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => api_error_response(&err),
+    }
 }
 
 #[utoipa::path(
@@ -2057,6 +2156,7 @@ mod tests {
             driver_factory: Some(Arc::clone(&factory) as Arc<dyn DriverFactory>),
             secret_store: Some(Arc::clone(&store) as Arc<dyn SecretStore>),
             api_token: Some(SecretString::new("test-token")),
+            local_mount: None,
         };
         let app = api_router(state);
 
@@ -2285,6 +2385,7 @@ mod tests {
             driver_factory: None,
             secret_store: None,
             api_token: Some(SecretString::new("test-token")),
+            local_mount: None,
         });
 
         // 1. Parse installed client JSON -> returns fields + auth_url
@@ -2459,6 +2560,7 @@ mod tests {
             driver_factory: None,
             secret_store: Some(Arc::clone(&store) as Arc<dyn SecretStore>),
             api_token: Some(SecretString::new("test-token")),
+            local_mount: None,
         });
 
         // 1. Requires auth
@@ -2655,6 +2757,7 @@ mod tests {
             driver_factory: None,
             secret_store: None,
             api_token: Some(SecretString::new(format!("{SECRET}-TOKEN"))),
+            local_mount: None,
         });
 
         // Every way there is to present the credential, and a wrong one.
@@ -2732,6 +2835,7 @@ mod tests {
             driver_factory: None,
             secret_store: None,
             api_token: Some(SecretString::new("test-token")),
+            local_mount: None,
         });
 
         // Baidu takes the credential in the address, Google in the body.
@@ -2798,6 +2902,7 @@ mod tests {
             driver_factory: Some(Arc::clone(&factory) as Arc<dyn DriverFactory>),
             secret_store: Some(Arc::clone(&store) as Arc<dyn SecretStore>),
             api_token: Some(SecretString::new("test-token")),
+            local_mount: None,
         });
 
         // 1. PUT /api/v1/proxies/hk-socks
@@ -2958,6 +3063,7 @@ mod tests {
             driver_factory: None,
             secret_store: Some(Arc::clone(&store) as Arc<dyn SecretStore>),
             api_token: Some(SecretString::new("secret-api-token-value")),
+            local_mount: None,
         });
 
         // 1. Initial auth status is unauthenticated
@@ -3108,6 +3214,7 @@ mod tests {
             driver_factory: Some(Arc::clone(&factory) as Arc<dyn DriverFactory>),
             secret_store: Some(Arc::clone(&store) as Arc<dyn SecretStore>),
             api_token: Some(SecretString::new("test-token")),
+            local_mount: None,
         });
 
         // 1. Create initial Google Drive mount without proxy
@@ -3257,6 +3364,7 @@ mod tests {
             driver_factory: None,
             secret_store: None,
             api_token: token.map(SecretString::new),
+            local_mount: None,
         })
     }
 
@@ -3353,6 +3461,7 @@ mod tests {
             driver_factory: None,
             secret_store: None,
             api_token: Some(SecretString::new(token)),
+            local_mount: None,
         });
         let uri = "/api/v1/fs/list?path=/drive";
         let shown = format!("Bearer {token}");
@@ -3493,6 +3602,7 @@ mod tests {
             driver_factory: None,
             secret_store: None,
             api_token: Some(SecretString::new(token)),
+            local_mount: None,
         });
         (app, vfs, drive)
     }
@@ -3710,6 +3820,7 @@ mod tests {
             driver_factory: Some(Arc::clone(&drive) as Arc<dyn DriverFactory>),
             secret_store: Some(store),
             api_token: Some(SecretString::new(token)),
+            local_mount: None,
         });
         (app, vfs, drive)
     }
@@ -4224,5 +4335,189 @@ mod tests {
             checked >= READ_ONLY_ROUTES.len() + 10,
             "the contract walk must actually cover the protected surface ({checked})"
         );
+    }
+
+    struct StubLocalMountController {
+        status: Mutex<LocalMountStatus>,
+    }
+
+    impl StubLocalMountController {
+        fn new() -> Self {
+            Self {
+                status: Mutex::new(LocalMountStatus {
+                    supported: true,
+                    state: LocalMountState::Unmounted,
+                    default_target: "/home/alice/x-disk".to_string(),
+                    target: None,
+                    configured_via: None,
+                    effective_via: None,
+                    read_only: false,
+                    allow_other: false,
+                    supported_vias: vec![LocalMountVia::Auto, LocalMountVia::Fuse],
+                    fuse_ready: true,
+                    fuse_summary: Some("fuse ready".to_string()),
+                    fuse_hint: None,
+                    mounted_at_ms: None,
+                    last_error: None,
+                }),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LocalMountController for StubLocalMountController {
+        async fn status(&self) -> VfsResult<LocalMountStatus> {
+            Ok(self.status.lock().unwrap().clone())
+        }
+
+        async fn mount(&self, request: StartLocalMountRequest) -> VfsResult<LocalMountStatus> {
+            let mut guard = self.status.lock().unwrap();
+            if matches!(
+                guard.state,
+                LocalMountState::Mounting | LocalMountState::Mounted
+            ) {
+                return Err(VfsError::AlreadyExists("already mounted".to_string()));
+            }
+            guard.state = LocalMountState::Mounted;
+            guard.target = Some(
+                request
+                    .target
+                    .unwrap_or_else(|| guard.default_target.clone()),
+            );
+            guard.configured_via = Some(request.via.unwrap_or(LocalMountVia::Auto));
+            guard.effective_via = Some(LocalMountVia::Fuse);
+            guard.read_only = request.read_only;
+            guard.allow_other = request.allow_other;
+            guard.mounted_at_ms = Some(1_700_000_000_000);
+            guard.last_error = None;
+            Ok(guard.clone())
+        }
+
+        async fn unmount(&self) -> VfsResult<LocalMountStatus> {
+            let mut guard = self.status.lock().unwrap();
+            guard.state = LocalMountState::Unmounted;
+            guard.target = None;
+            guard.configured_via = None;
+            guard.effective_via = None;
+            guard.mounted_at_ms = None;
+            Ok(guard.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn local_mount_endpoints_enforce_auth_and_delegate_to_controller() {
+        // Without a controller, GET reports supported=false and POST/DELETE return 501.
+        let unconfigured_app = guarded_app(Some("lm-token"));
+        let res = unconfigured_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/local-mount")
+                    .header(header::AUTHORIZATION, "Bearer lm-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let status: LocalMountStatus =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(!status.supported);
+
+        let post_res = unconfigured_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/local-mount")
+                    .header(header::AUTHORIZATION, "Bearer lm-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_res.status(), StatusCode::NOT_IMPLEMENTED);
+
+        // With a controller wired, mount -> duplicate conflict -> unmount works cleanly.
+        let controller = Arc::new(StubLocalMountController::new());
+        let app = api_router(ApiState {
+            system: Arc::clone(&SYSTEM),
+            vfs: Arc::new(VfsService::new()),
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: None,
+            secret_store: None,
+            api_token: Some(SecretString::new("lm-token")),
+            local_mount: Some(controller),
+        });
+
+        let unauth_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/local-mount")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
+
+        let mount_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/local-mount")
+                    .header(header::AUTHORIZATION, "Bearer lm-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"target":"~/custom-mount","via":"fuse","read_only":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mount_res.status(), StatusCode::OK);
+        let mounted: LocalMountStatus =
+            serde_json::from_slice(&mount_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(mounted.supported);
+        assert_eq!(mounted.state, LocalMountState::Mounted);
+        assert_eq!(mounted.target.as_deref(), Some("~/custom-mount"));
+        assert_eq!(mounted.effective_via, Some(LocalMountVia::Fuse));
+        assert!(mounted.read_only);
+
+        let conflict_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/local-mount")
+                    .header(header::AUTHORIZATION, "Bearer lm-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_res.status(), StatusCode::CONFLICT);
+
+        let unmount_res = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/local-mount")
+                    .header(header::AUTHORIZATION, "Bearer lm-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unmount_res.status(), StatusCode::OK);
+        let unmounted: LocalMountStatus =
+            serde_json::from_slice(&unmount_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(unmounted.state, LocalMountState::Unmounted);
+        assert!(unmounted.target.is_none());
     }
 }

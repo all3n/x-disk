@@ -8,6 +8,7 @@ import type {
   ExchangeCredentialCodeResponse,
   HealthResponse,
   ListEntriesResponse,
+  LocalMountStatus,
   MetricsSnapshot,
   MountConfigSnapshot,
   MountInfo,
@@ -18,6 +19,7 @@ import type {
   PutProxyPayload,
   SecretListResponse,
   ServerStatus,
+  StartLocalMountRequest,
 } from "./types";
 
 const TOKEN_STORAGE_KEY = "x_disk_api_token";
@@ -181,6 +183,25 @@ export function updateMount(payload: CreateMountPayload): Promise<MountInfo> {
 export function deleteMount(path: string): Promise<void> {
   const params = new URLSearchParams({ path });
   return apiFetch<void>(`/api/v1/mounts?${params.toString()}`, {
+    method: "DELETE",
+  });
+}
+
+export function fetchLocalMount(): Promise<LocalMountStatus> {
+  return apiFetch<LocalMountStatus>("/api/v1/local-mount");
+}
+
+export function startLocalMount(
+  payload: StartLocalMountRequest
+): Promise<LocalMountStatus> {
+  return apiFetch<LocalMountStatus>("/api/v1/local-mount", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function stopLocalMount(): Promise<LocalMountStatus> {
+  return apiFetch<LocalMountStatus>("/api/v1/local-mount", {
     method: "DELETE",
   });
 }

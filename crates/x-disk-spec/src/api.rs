@@ -457,3 +457,82 @@ pub struct MountConfigSnapshot {
     #[serde(default)]
     pub redacted_secret_fields: Vec<String>,
 }
+
+/// Transport mechanism used to expose the host local mount directory (`POST /api/v1/local-mount`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalMountVia {
+    #[default]
+    Auto,
+    Fuse,
+    Webdav,
+    Smb,
+    Nfs,
+}
+
+/// Lifecycle state of the host local directory mount managed by `x-disk serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalMountState {
+    #[default]
+    Unmounted,
+    Mounting,
+    Mounted,
+    Error,
+}
+
+/// Request payload for `POST /api/v1/local-mount`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct StartLocalMountRequest {
+    /// Target host directory path (defaults to the server's configured `default_target`, typically `~/x-disk`).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Preferred mount transport (`auto` by default).
+    #[serde(default)]
+    pub via: Option<LocalMountVia>,
+    /// Mount as read-only when true.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Allow other host OS users to access a FUSE mount (`allow_other`).
+    #[serde(default)]
+    pub allow_other: bool,
+}
+
+/// Current host local directory mount status (`GET` / `POST` / `DELETE /api/v1/local-mount`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LocalMountStatus {
+    /// Whether host local mounting is supported by the running server.
+    pub supported: bool,
+    /// Current lifecycle state.
+    pub state: LocalMountState,
+    /// Server-configured default mount directory (e.g. `~/x-disk` resolved for the host user).
+    pub default_target: String,
+    /// Active target directory when mounted or mounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Transport configured for the current mount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_via: Option<LocalMountVia>,
+    /// Effective transport actually used (e.g. `fuse` or `webdav` when `auto` resolves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_via: Option<LocalMountVia>,
+    pub read_only: bool,
+    pub allow_other: bool,
+    /// Transports supported on the current host OS.
+    #[serde(default)]
+    pub supported_vias: Vec<LocalMountVia>,
+    /// Whether the local FUSE environment check passes.
+    pub fuse_ready: bool,
+    /// Human-readable FUSE environment summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuse_summary: Option<String>,
+    /// Actionable hint when FUSE is not ready or unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuse_hint: Option<String>,
+    /// Timestamp (ms since epoch) when the active mount was established.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounted_at_ms: Option<u64>,
+    /// Last mount error message, if `state == error` or failed to stay mounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}

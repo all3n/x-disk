@@ -279,6 +279,91 @@ paths:
                 $ref: '#/components/schemas/HealthResponse'
       security:
       - {}
+  /api/v1/local-mount:
+    get:
+      tags: []
+      operationId: get_local_mount
+      responses:
+        '200':
+          description: Current host local directory mount status and capabilities
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocalMountStatus'
+        '401':
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+    post:
+      tags: []
+      operationId: start_local_mount
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartLocalMountRequest'
+        required: true
+      responses:
+        '200':
+          description: Host local directory mount started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocalMountStatus'
+        '400':
+          description: Invalid local mount target or options
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Host local directory is already mounted or mounting
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '501':
+          description: Host local mount controller is not enabled on this server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '502':
+          description: Failed to initialize host local mount
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+    delete:
+      tags: []
+      operationId: stop_local_mount
+      responses:
+        '200':
+          description: Host local directory unmounted (idempotent)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocalMountStatus'
+        '401':
+          description: Missing or invalid Bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '501':
+          description: Host local mount controller is not enabled on this server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /api/v1/metrics/stream:
     get:
       tags: []
@@ -1483,6 +1568,92 @@ components:
         root_dir:
           type: string
           description: 宿主机本地目录绝对路径或相对路径
+    LocalMountState:
+      type: string
+      description: Lifecycle state of the host local directory mount managed by `x-disk serve`.
+      enum:
+      - unmounted
+      - mounting
+      - mounted
+      - error
+    LocalMountStatus:
+      type: object
+      description: Current host local directory mount status (`GET` / `POST` / `DELETE /api/v1/local-mount`).
+      required:
+      - supported
+      - state
+      - default_target
+      - read_only
+      - allow_other
+      - fuse_ready
+      properties:
+        allow_other:
+          type: boolean
+        configured_via:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/LocalMountVia'
+            description: Transport configured for the current mount.
+        default_target:
+          type: string
+          description: Server-configured default mount directory (e.g. `~/x-disk` resolved for the host user).
+        effective_via:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/LocalMountVia'
+            description: Effective transport actually used (e.g. `fuse` or `webdav` when `auto` resolves).
+        fuse_hint:
+          type:
+          - string
+          - 'null'
+          description: Actionable hint when FUSE is not ready or unavailable.
+        fuse_ready:
+          type: boolean
+          description: Whether the local FUSE environment check passes.
+        fuse_summary:
+          type:
+          - string
+          - 'null'
+          description: Human-readable FUSE environment summary.
+        last_error:
+          type:
+          - string
+          - 'null'
+          description: Last mount error message, if `state == error` or failed to stay mounted.
+        mounted_at_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Timestamp (ms since epoch) when the active mount was established.
+          minimum: 0
+        read_only:
+          type: boolean
+        state:
+          $ref: '#/components/schemas/LocalMountState'
+          description: Current lifecycle state.
+        supported:
+          type: boolean
+          description: Whether host local mounting is supported by the running server.
+        supported_vias:
+          type: array
+          items:
+            $ref: '#/components/schemas/LocalMountVia'
+          description: Transports supported on the current host OS.
+        target:
+          type:
+          - string
+          - 'null'
+          description: Active target directory when mounted or mounting.
+    LocalMountVia:
+      type: string
+      description: Transport mechanism used to expose the host local mount directory (`POST /api/v1/local-mount`).
+      enum:
+      - auto
+      - fuse
+      - webdav
+      - smb
+      - nfs
     MemoryDriverConfig:
       type: object
       description: Configuration schema for the in-memory driver.
@@ -1953,6 +2124,26 @@ components:
         process:
           $ref: '#/components/schemas/ProcessInfo'
           description: The gateway process.
+    StartLocalMountRequest:
+      type: object
+      description: Request payload for `POST /api/v1/local-mount`.
+      properties:
+        allow_other:
+          type: boolean
+          description: Allow other host OS users to access a FUSE mount (`allow_other`).
+        read_only:
+          type: boolean
+          description: Mount as read-only when true.
+        target:
+          type:
+          - string
+          - 'null'
+          description: Target host directory path (defaults to the server's configured `default_target`, typically `~/x-disk`).
+        via:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/LocalMountVia'
+            description: Preferred mount transport (`auto` by default).
   securitySchemes:
     basic_auth:
       type: http

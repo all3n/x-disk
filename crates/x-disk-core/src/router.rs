@@ -778,7 +778,7 @@ impl VfsService {
             // A file a gateway created is on the drive only once it was uploaded: one that
             // never got there is gone all the same.
             Err(VfsError::NotFound(_)) if staged || sealed.iter().any(|s| s.count() > 0) => {
-                self.invalidate_after_mutation(path, true).await;
+                self.invalidate_after_delete(path).await;
             }
             // Dropped here, what was stopped gets back what it was.
             Err(err) => return Err(err),
@@ -803,7 +803,7 @@ impl VfsService {
             )));
         }
         driver.delete(&rel_path).await?;
-        self.invalidate_after_mutation(path, true).await;
+        self.invalidate_after_delete(path).await;
         Ok(())
     }
 
@@ -1254,6 +1254,40 @@ impl VfsService {
         }
     }
 
+    /// Updates cached metadata after a delete at `path`: removes `path` and its cached
+    /// descendants, and prunes the deleted entry in place from a fresh parent listing so
+    /// sequential `rm -rf` / recursive unlinks do not force repeated cloud `list` round-trips.
+    async fn invalidate_after_delete(&self, path: &VfsPath) {
+        self.advance_epoch();
+        self.invalidate_entry(path).await;
+        if !path.is_root() {
+            let prefix = format!("{}/", path.as_str());
+            self.invalidate_prefixed(&self.stat_cache, &prefix).await;
+            self.invalidate_prefixed(&self.list_cache, &prefix).await;
+        }
+        if let Some(parent) = path.parent() {
+            let _guard = self.list_locks.acquire(parent.as_str()).await;
+            if let Some(mut listing) = self.list_cache.get(parent.as_str()).await {
+                if self.is_fresh(listing.fetched_at) {
+                    let before = listing.entries.len();
+                    listing.entries.retain(|entry| entry.path != path.as_str());
+                    if listing.entries.len() < before {
+                        self.list_cache
+                            .insert(parent.as_str().to_string(), listing)
+                            .await;
+                    } else if self
+                        .resolve_driver(path)
+                        .is_ok_and(|(_, _, driver)| driver.capabilities().case_insensitive)
+                    {
+                        self.list_cache.invalidate(parent.as_str()).await;
+                    }
+                } else {
+                    self.list_cache.invalidate(parent.as_str()).await;
+                }
+            }
+        }
+    }
+
     /// Lets the driver backing `path` drop its own internal caches (forced refresh only).
     async fn invalidate_driver_cache(&self, path: &VfsPath) {
         if let Ok((_, _, driver)) = self.resolve_driver(path) {
@@ -1660,6 +1694,53 @@ mod tests {
             names(&vfs.list(&VfsPath::parse("/d").unwrap()).await.unwrap()),
             vec!["a.txt"]
         );
+    }
+
+    #[tokio::test]
+    async fn deleting_children_updates_parent_listing_in_place_without_extra_backend_lists() {
+        let driver = sample_tree();
+        let vfs = VfsService::new();
+        vfs.mount(VfsPath::parse("/").unwrap(), driver.clone())
+            .unwrap();
+
+        assert_eq!(
+            names(&vfs.list(&VfsPath::parse("/d").unwrap()).await.unwrap()),
+            vec!["a.txt", "sub"]
+        );
+        let initial_lists = driver.counts().0;
+        assert_eq!(initial_lists, 1);
+
+        vfs.delete(&VfsPath::parse("/d/a.txt").unwrap())
+            .await
+            .unwrap();
+
+        // Sibling stat and parent listing both remain served from the pruned parent cache.
+        assert_eq!(
+            vfs.stat(&VfsPath::parse("/d/sub").unwrap())
+                .await
+                .unwrap()
+                .kind,
+            EntryKind::Directory
+        );
+        assert_eq!(
+            names(&vfs.list(&VfsPath::parse("/d").unwrap()).await.unwrap()),
+            vec!["sub"]
+        );
+        assert_eq!(
+            driver.counts(),
+            (initial_lists, 0, 0),
+            "deleting a child must prune parent listing in place without extra backend list/stat"
+        );
+
+        vfs.delete(&VfsPath::parse("/d/sub").unwrap())
+            .await
+            .unwrap();
+        assert!(vfs
+            .list(&VfsPath::parse("/d").unwrap())
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(driver.counts(), (initial_lists, 0, 0));
     }
 
     #[tokio::test]

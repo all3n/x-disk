@@ -19,6 +19,7 @@ To clearly separate end-user `x-disk` CLI workflows from repository development 
 | Document | Description |
 | :--- | :--- |
 | [x-disk CLI User Guide](./docs/en/cli.md) | Complete usage of the `x-disk` binary: `serve`, local directory `mount`, remote `secret` / `proxies` / `mounts` administration, and environment variables |
+| [Local Mount Caveats & Performance Guide](./docs/en/mount-caveats.md) | Important trade-offs for local mounts: `rm -rf` vs Web delete, massive small files, in-place large edits, Finder thumbnails, and `cp`/`mv` best practices |
 | [Development & Manager Script Guide](./docs/en/development.md) | Source builds, local installation/symlinks, daemon lifecycle, frontend/backend co-development, spec export, and `./manager check` quality gates |
 | [Architecture, Protocol Gateways & Drivers](./docs/en/architecture.md) | Four-layer one-way decoupled architecture, workspace crate responsibilities, protocol gateway comparison, staging/caching, drivers, and credential lifecycle |
 | [Engineering Guidelines (AGENTS.md)](./AGENTS.md) | Architectural boundaries, Spec-First rules, and contribution workflow (in Chinese) |
@@ -89,13 +90,15 @@ x-disk mounts add-s3 \
 x-disk mounts list
 ```
 
-3. **Mount drives onto a local directory**:
+3. **Mount drives onto a local directory** (one-click host mount to `~/x-disk` from the Web Console Mounts page, or via CLI):
 
 ```bash
 mkdir -p /tmp/x-disk-mnt
 X_DISK_MASTER_KEY="change-me-in-prod" x-disk mount /tmp/x-disk-mnt --cache-dir ./x-disk-cache
 # Or force a driverless protocol mount on macOS: --via smb / --via webdav / --via nfs
 ```
+
+> **Performance Note**: Operations such as `rm -rf` on large folders, extracting thousands of small files, `git`/`pnpm`, or modifying large files in place are much slower over any local POSIX mount (use the Web Console or WebDAV `DELETE`/`COPY` for large folders). See the [Local Mount Caveats & Performance Guide](./docs/en/mount-caveats.md).
 
 ---
 

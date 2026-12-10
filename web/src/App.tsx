@@ -4,6 +4,7 @@ import {
   DashboardOutlined,
   FolderOpenOutlined,
   GlobalOutlined,
+  HddOutlined,
   KeyOutlined,
   LockOutlined,
   PieChartOutlined,
@@ -26,6 +27,7 @@ import zhCN from "antd/locale/zh_CN";
 import {
   fetchAuthStatus,
   fetchHealth,
+  fetchLocalMount,
   fetchMounts,
   fetchSystemStatus,
   loginWithToken,
@@ -37,6 +39,7 @@ import type {
   CredentialEvent,
   CredentialState,
   HealthResponse,
+  LocalMountStatus,
   MetricsSnapshot,
   MountInfo,
   ServerStatus,
@@ -93,6 +96,7 @@ export function App() {
   const [authRevision, setAuthRevision] = useState(0);
   // FilesPage keeps its directory position and listing cache once opened.
   const [filesVisited, setFilesVisited] = useState(false);
+  const [localMount, setLocalMount] = useState<LocalMountStatus | null>(null);
 
   const refreshAuth = useCallback(async () => {
     try {
@@ -109,12 +113,29 @@ export function App() {
     }
   }, []);
 
+  const refreshLocalMount = useCallback(async () => {
+    try {
+      const lm = await fetchLocalMount();
+      setLocalMount(lm);
+    } catch {
+      // Ignore transient auth/offline errors; handled by global status.
+    }
+  }, []);
+
   const refreshGlobal = useCallback(async () => {
     try {
-      const [h, m, s] = await Promise.all([fetchHealth(), fetchMounts(), fetchSystemStatus()]);
+      const [h, m, s, lm] = await Promise.all([
+        fetchHealth(),
+        fetchMounts(),
+        fetchSystemStatus(),
+        fetchLocalMount().catch(() => null),
+      ]);
       setHealth(h);
       setMounts(m);
       setSystemStatus(s);
+      if (lm) {
+        setLocalMount(lm);
+      }
     } catch {
       setHealth(null);
     }
@@ -124,6 +145,16 @@ export function App() {
     void refreshGlobal();
     void refreshAuth();
   }, [refreshGlobal, refreshAuth]);
+
+  useEffect(() => {
+    if (localMount?.state !== "mounted" && localMount?.state !== "mounting") {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void refreshLocalMount();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [localMount?.state, refreshLocalMount]);
 
   // A mount's drive said something of its credentials: it is shown on the mount, a refusal
   // the stream has not told before is said out loud, and a mount that was authorized again is
@@ -221,6 +252,7 @@ export function App() {
     try {
       const next = await logoutSession();
       setAuthStatus(next);
+      setLocalMount(null);
       setTokenDraft("");
       setTokenModalOpen(false);
       setAuthRevision((r) => r + 1);
@@ -322,6 +354,31 @@ export function App() {
               <Tag color="cyan">DB: {health.database_kind}</Tag>
             )}
             <Tag color="blue">挂载: {mounts.length}</Tag>
+            {localMount?.supported && (
+              <Tag
+                color={
+                  localMount.state === "mounted"
+                    ? "success"
+                    : localMount.state === "error"
+                      ? "error"
+                      : "default"
+                }
+                icon={<HddOutlined />}
+                style={{ cursor: "pointer" }}
+                title={
+                  localMount.state === "mounted" && localMount.target
+                    ? `宿主机已挂载: ${localMount.target} (${localMount.effective_via ?? localMount.configured_via ?? "auto"})`
+                    : `点击前往配置宿主机本地目录挂载 (默认 ${localMount.default_target || "~/x-disk"})`
+                }
+                onClick={() => setActiveTab("mounts")}
+              >
+                {localMount.state === "mounted"
+                  ? `本地: ${localMount.target ?? "~/x-disk"}`
+                  : localMount.state === "mounting"
+                    ? "本地挂载中..."
+                    : "本地未挂载"}
+              </Tag>
+            )}
             {refusedMounts.length > 0 && (
               <Button
                 size="small"
@@ -411,6 +468,8 @@ export function App() {
             <MountsPage
               key={`mounts-${authRevision}`}
               mounts={mounts}
+              localMount={localMount}
+              onRefreshLocalMount={refreshLocalMount}
               onRefreshMounts={refreshGlobal}
               onAuthorizedAgain={authorizedAgain}
             />

@@ -85,32 +85,74 @@ pub async fn mount(args: &MountArgs, via: Via) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-async fn mounted(args: &MountArgs, via: Via) -> Result<(), String> {
-    x_disk_proto_fuse::check_mount_point(&args.target)?;
-    let target = std::fs::canonicalize(&args.target).unwrap_or_else(|_| args.target.clone());
-    let assembled = assemble(&args.source).await?;
-    let vfs = assembled.vfs;
+pub(crate) struct ActiveProtocolMount {
+    target: std::path::PathBuf,
+    before: Option<u64>,
+    gateways: Gateways,
+}
 
-    // The credential of this run. It is good for as long as this process lives, and it never
+#[cfg(target_os = "macos")]
+impl ActiveProtocolMount {
+    pub(crate) fn target(&self) -> &Path {
+        &self.target
+    }
+
+    pub(crate) async fn is_still_mounted(&self) -> bool {
+        device_of(&self.target).await != self.before
+    }
+
+    /// Polls until the OS client unmounts `target` externally (e.g. Finder Eject / `umount`).
+    pub(crate) async fn wait_external_unmount(&self) {
+        loop {
+            tokio::time::sleep(WATCH_EVERY).await;
+            if device_of(&self.target).await == self.before {
+                break;
+            }
+        }
+    }
+
+    /// Attempts to unmount the OS client and returns `true` if `target` returned to its previous device.
+    pub(crate) async fn unmount_os(&self) -> bool {
+        unmount(&self.target, self.before).await;
+        device_of(&self.target).await == self.before
+    }
+
+    /// Stops all loopback protocol gateways and flushes staged writes.
+    pub(crate) async fn stop_gateways(self) {
+        self.gateways.stop().await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn start_protocol_mount(
+    vfs: Arc<VfsService>,
+    target: &Path,
+    via: Via,
+    read_only: bool,
+) -> Result<ActiveProtocolMount, String> {
+    x_disk_proto_fuse::check_mount_point(target)?;
+    let target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+
+    // The credential of this run. It is good for as long as this mount lives, and it never
     // reaches the log: the system's mount command takes it on its command line (section 14).
     let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let mut gateways = Gateways::default();
     let address = match via {
         Via::Webdav => {
             gateways
-                .serve_webdav(Arc::clone(&vfs), &secret, args.read_only)
+                .serve_webdav(Arc::clone(&vfs), &secret, read_only)
                 .await?
         }
         Via::Smb => {
             gateways
-                .serve_smb(Arc::clone(&vfs), &secret, args.read_only)
+                .serve_smb(Arc::clone(&vfs), &secret, read_only)
                 .await?
         }
-        Via::Nfs => gateways.serve_nfs(Arc::clone(&vfs), args.read_only).await?,
+        Via::Nfs => gateways.serve_nfs(Arc::clone(&vfs), read_only).await?,
         Via::Fuse | Via::Auto => unreachable!("a protocol was chosen to mount through"),
     };
     let before = device_of(&target).await;
-    let told = tell_to_mount(via, address, &secret, &target, args.read_only).await;
+    let told = tell_to_mount(via, address, &secret, &target, read_only).await;
     if let Err(refused) = told {
         gateways.stop().await;
         return Err(refused);
@@ -122,8 +164,20 @@ async fn mounted(args: &MountArgs, via: Via) -> Result<(), String> {
             target.display()
         ));
     }
+    Ok(ActiveProtocolMount {
+        target,
+        before,
+        gateways,
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn mounted(args: &MountArgs, via: Via) -> Result<(), String> {
+    let assembled = assemble(&args.source).await?;
+    let vfs = assembled.vfs;
+    let active = start_protocol_mount(Arc::clone(&vfs), &args.target, via, args.read_only).await?;
     info!(
-        target = %target.display(),
+        target = %active.target().display(),
         via = %via,
         read_only = args.read_only,
         drives = vfs.mounts().len(),
@@ -131,33 +185,22 @@ async fn mounted(args: &MountArgs, via: Via) -> Result<(), String> {
     );
 
     // Ends on a stop signal, or when the directory is unmounted by anything else.
-    let signalled = super::until_signalled(async {
-        loop {
-            tokio::time::sleep(WATCH_EVERY).await;
-            if device_of(&target).await == before {
-                break;
+    let signalled = super::until_signalled(active.wait_external_unmount()).await?;
+    if signalled.is_none() && !active.unmount_os().await {
+        // A mount whose gateway is gone hangs for good, so the gateway stays until the
+        // mount does go — or until a second stop signal tells us to quit anyway.
+        warn!(
+            target = %active.target().display(),
+            "the directory could not be unmounted; the gateways keep running until it is (umount -f or press Ctrl-C again)"
+        );
+        let _ = super::until_signalled(async {
+            while active.is_still_mounted().await {
+                tokio::time::sleep(WATCH_EVERY).await;
             }
-        }
-    })
-    .await?;
-    if signalled.is_none() {
-        unmount(&target, before).await;
-        if device_of(&target).await != before {
-            // A mount whose gateway is gone hangs for good, so the gateway stays until the
-            // mount does go — or until a second stop signal tells us to quit anyway.
-            warn!(
-                target = %target.display(),
-                "the directory could not be unmounted; the gateways keep running until it is (umount -f or press Ctrl-C again)"
-            );
-            let _ = super::until_signalled(async {
-                while device_of(&target).await != before {
-                    tokio::time::sleep(WATCH_EVERY).await;
-                }
-            })
-            .await;
-        }
+        })
+        .await;
     }
-    gateways.stop().await;
+    active.stop_gateways().await;
     Ok(())
 }
 

@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod credential;
 pub mod driver;
+pub mod local_mount;
 pub mod path;
 pub mod router;
 pub mod staging;
@@ -15,6 +16,7 @@ pub mod conformance;
 pub use auth::{AuthMethod, AuthStatus, GatewayAuth, SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECS};
 pub use credential::StoredCredentials;
 pub use driver::{BlockCacheObserver, ByteStream, CredentialSink, DriverFactory, StorageDriver};
+pub use local_mount::LocalMountController;
 pub use path::VfsPath;
 pub use router::{CacheMode, VfsService, GATEWAY_CHUNK};
 pub use staging::{Sealed, StagedView};

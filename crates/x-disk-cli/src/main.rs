@@ -24,8 +24,8 @@ use x_disk_cache::{
     BlockCache, CacheConfig, CachedDriverFactory, Staging, StagingConfig, DEFAULT_READ_AHEAD,
 };
 use x_disk_core::{
-    derive_master_key, BlockCacheObserver, DriverFactory, GatewayAuth, SecretStore, SqlSecretStore,
-    StoredCredentials, VfsPath, VfsService,
+    derive_master_key, BlockCacheObserver, DriverFactory, GatewayAuth, LocalMountController,
+    SecretStore, SqlSecretStore, StoredCredentials, VfsPath, VfsService,
 };
 use x_disk_drivers::{
     builtin_driver_schema_descriptors, create_local_driver, create_memory_driver,
@@ -42,6 +42,7 @@ use x_disk_spec::{
     S3DriverConfig, SecretListResponse, SecretString,
 };
 
+mod local_mount;
 mod proto_mount;
 
 #[derive(Parser)]
@@ -118,6 +119,10 @@ struct ServeArgs {
     /// Optional directory containing built React web UI assets (defaults to ./web/dist if present).
     #[arg(long, env = "X_DISK_WEB_DIR", value_name = "DIR")]
     web_dir: Option<PathBuf>,
+
+    /// Default host directory used when triggering a local mount from the Web console (defaults to ~/x-disk).
+    #[arg(long, env = "X_DISK_LOCAL_MOUNT_DIR", value_name = "DIR")]
+    local_mount_dir: Option<PathBuf>,
 
     /// Serve the drives over SMB too, for the file sharing the systems ship with (the Finder,
     /// Explorer, `mount_smbfs`, `mount.cifs`): HOST:PORT, or PORT alone for 127.0.0.1. Off
@@ -755,6 +760,10 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     let mut smb = smb_gateway(&args, &vfs, api_token.as_ref())
         .await?
         .map(|(gateway, staging)| (gateway.serve(), staging));
+    let local_mount = Arc::new(local_mount::LocalMountManager::new(
+        Arc::clone(&vfs),
+        args.local_mount_dir.clone(),
+    ));
 
     let api_state = ApiState {
         vfs: Arc::clone(&vfs),
@@ -762,6 +771,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         driver_factory: Some(Arc::clone(&driver_factory)),
         secret_store,
         api_token,
+        local_mount: Some(Arc::clone(&local_mount) as Arc<dyn LocalMountController>),
         system: SystemMonitor::start(build_info()),
     };
     let webdav_cfg = WebDavConfig {
@@ -832,11 +842,14 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
                 .map_err(|e| format!("server exited with error: {e}")),
         }
     };
-    // On a stop signal the HTTP server goes at once, as it always did; the SMB clients are
-    // given a moment to finish what they are doing.
+    // On a stop signal the HTTP server goes at once, as it always did; the SMB clients and any
+    // Web-triggered host local mount are cleaned up before exit.
     match until_signalled(serving).await? {
-        Some(result) => result,
-        None => stopped_on_signal(smb).await,
+        Some(result) => {
+            local_mount.shutdown().await;
+            result
+        }
+        None => stopped_on_signal(smb, local_mount).await,
     }
 }
 
@@ -889,7 +902,11 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// What a stop signal leaves to do before the process goes: the requests the SMB clients have
 /// in flight are answered and their connections close, then what they staged is uploaded.
-async fn stopped_on_signal(smb: Option<(Serving, Arc<Staging>)>) -> Result<(), String> {
+async fn stopped_on_signal(
+    smb: Option<(Serving, Arc<Staging>)>,
+    local_mount: Arc<local_mount::LocalMountManager>,
+) -> Result<(), String> {
+    local_mount.shutdown().await;
     if let Some((serving, staging)) = smb {
         serving.stop();
         if tokio::time::timeout(STOP_GRACE, serving.finished())

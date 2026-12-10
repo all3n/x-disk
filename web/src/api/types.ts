@@ -325,3 +325,31 @@ export interface MountConfigSnapshot {
   config: Record<string, unknown>;
   redacted_secret_fields: string[];
 }
+
+export type LocalMountVia = "auto" | "fuse" | "webdav" | "smb" | "nfs";
+
+export type LocalMountState = "unmounted" | "mounting" | "mounted" | "error";
+
+export interface StartLocalMountRequest {
+  target?: string | null;
+  via?: LocalMountVia | null;
+  read_only?: boolean;
+  allow_other?: boolean;
+}
+
+export interface LocalMountStatus {
+  supported: boolean;
+  state: LocalMountState;
+  default_target: string;
+  target?: string | null;
+  configured_via?: LocalMountVia | null;
+  effective_via?: LocalMountVia | null;
+  read_only: boolean;
+  allow_other: boolean;
+  supported_vias: LocalMountVia[];
+  fuse_ready: boolean;
+  fuse_summary?: string | null;
+  fuse_hint?: string | null;
+  mounted_at_ms?: number | null;
+  last_error?: string | null;
+}

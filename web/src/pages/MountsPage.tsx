@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   BookOutlined,
   DeleteOutlined,
+  DisconnectOutlined,
   EditOutlined,
+  HddOutlined,
   KeyOutlined,
   PlusOutlined,
   ReloadOutlined,
@@ -11,6 +13,7 @@ import {
   Alert,
   Button,
   Card,
+  Checkbox,
   Collapse,
   Form,
   Input,
@@ -32,6 +35,8 @@ import {
   fetchMountConfig,
   fetchProxies,
   fetchSecrets,
+  startLocalMount,
+  stopLocalMount,
   updateMount,
 } from "../api/client";
 import type {
@@ -41,6 +46,8 @@ import type {
   DriverKind,
   DriverSchemaDescriptor,
   DriverSetupGuide,
+  LocalMountStatus,
+  LocalMountVia,
   MountInfo,
   ProxySummary,
   SecretSummary,
@@ -51,9 +58,328 @@ import { formatTimestampMs } from "../utils/format";
 
 interface MountsPageProps {
   mounts: MountInfo[];
+  localMount: LocalMountStatus | null;
+  onRefreshLocalMount: () => Promise<void>;
   onRefreshMounts: () => Promise<void>;
   /** The mount was saved again in place of credentials its drive had refused. */
   onAuthorizedAgain: (mountPath: string) => void;
+}
+
+const LOCAL_MOUNT_PREFS_KEY = "x-disk:local-mount-prefs";
+
+interface LocalMountPrefs {
+  target?: string;
+  via?: LocalMountVia;
+  read_only?: boolean;
+  allow_other?: boolean;
+}
+
+const VIA_LABELS: Record<LocalMountVia, string> = {
+  auto: "自动 (优先 FUSE，macOS 无驱动自动回退协议挂载)",
+  fuse: "FUSE 内核驱动 (macFUSE / FUSE 3 / WinFsp)",
+  webdav: "WebDAV 回环挂载 (macOS 原生)",
+  smb: "SMB 回环挂载 (macOS Finder)",
+  nfs: "NFSv3 回环挂载 (macOS 原生)",
+};
+
+function loadLocalMountPrefs(): LocalMountPrefs {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_MOUNT_PREFS_KEY);
+    if (!raw) {
+      return {};
+    }
+    const parsed = JSON.parse(raw) as LocalMountPrefs;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalMountPrefs(prefs: LocalMountPrefs): void {
+  try {
+    window.localStorage.setItem(LOCAL_MOUNT_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
+function HostLocalMountCard({
+  status,
+  onRefresh,
+}: {
+  status: LocalMountStatus | null;
+  onRefresh: () => Promise<void>;
+}) {
+  const initialPrefs = useMemo(() => loadLocalMountPrefs(), []);
+  const [target, setTarget] = useState<string>(
+    initialPrefs.target ?? status?.default_target ?? "~/x-disk"
+  );
+  const [targetTouched, setTargetTouched] = useState<boolean>(
+    Boolean(initialPrefs.target)
+  );
+  const [via, setVia] = useState<LocalMountVia>(initialPrefs.via ?? "auto");
+  const [readOnly, setReadOnly] = useState<boolean>(
+    initialPrefs.read_only ?? false
+  );
+  const [allowOther, setAllowOther] = useState<boolean>(
+    initialPrefs.allow_other ?? false
+  );
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!targetTouched && status?.default_target) {
+      setTarget(status.default_target);
+    }
+  }, [status?.default_target, targetTouched]);
+
+  useEffect(() => {
+    if (status?.supported_vias.length && !status.supported_vias.includes(via)) {
+      setVia(status.supported_vias[0]);
+    }
+  }, [status?.supported_vias, via]);
+
+  if (status && !status.supported) {
+    return null;
+  }
+
+  const isMounted = status?.state === "mounted";
+  const isMounting = status?.state === "mounting";
+  const isLocked = isMounted || isMounting || busy;
+  const availableVias =
+    status?.supported_vias && status.supported_vias.length > 0
+      ? status.supported_vias
+      : (["auto", "fuse"] as LocalMountVia[]);
+  const allowOtherBlocked =
+    via === "webdav" || via === "smb" || via === "nfs";
+
+  const handleMount = async () => {
+    setBusy(true);
+    setActionError(null);
+    const trimmedTarget = target.trim();
+    saveLocalMountPrefs({
+      target: trimmedTarget || undefined,
+      via,
+      read_only: readOnly,
+      allow_other: allowOtherBlocked ? false : allowOther,
+    });
+    try {
+      const next = await startLocalMount({
+        target: trimmedTarget || null,
+        via,
+        read_only: readOnly,
+        allow_other: allowOtherBlocked ? false : allowOther,
+      });
+      message.success(`已挂载到宿主机目录 ${next.target ?? trimmedTarget}`);
+      await onRefresh();
+    } catch (err) {
+      const msg =
+        err instanceof ApiClientError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : "本地目录挂载失败";
+      setActionError(msg);
+      message.error(msg);
+      await onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUnmount = async () => {
+    setBusy(true);
+    setActionError(null);
+    try {
+      await stopLocalMount();
+      message.success("已卸载宿主机本地目录");
+      await onRefresh();
+    } catch (err) {
+      const msg =
+        err instanceof ApiClientError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : "卸载本地目录失败";
+      setActionError(msg);
+      message.error(msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resetToDefaultTarget = () => {
+    const fallback = status?.default_target || "~/x-disk";
+    setTarget(fallback);
+    setTargetTouched(false);
+    const prefs = loadLocalMountPrefs();
+    delete prefs.target;
+    saveLocalMountPrefs(prefs);
+  };
+
+  return (
+    <Card
+      title={
+        <Space>
+          <HddOutlined />
+          <span>宿主机本地目录挂载</span>
+          {status?.state === "mounted" ? (
+            <Tag color="success">已挂载</Tag>
+          ) : status?.state === "mounting" ? (
+            <Tag color="processing">挂载中</Tag>
+          ) : status?.state === "error" ? (
+            <Tag color="error">异常</Tag>
+          ) : (
+            <Tag>未挂载</Tag>
+          )}
+        </Space>
+      }
+      style={{ marginBlockEnd: 20 }}
+      extra={
+        <Button
+          size="small"
+          icon={<ReloadOutlined />}
+          onClick={() => void onRefresh()}
+          loading={busy}
+        >
+          刷新状态
+        </Button>
+      }
+    >
+      <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+        <Typography.Text type="secondary">
+          将当前网关内的全部网盘命名空间直接挂载到运行 x-disk 服务端的宿主机目录（默认{" "}
+          <Typography.Text code>{status?.default_target || "~/x-disk"}</Typography.Text>
+          ）；控制台后续新增、编辑或移除网盘挂载源后无需重启本地挂载即可实时生效。
+        </Typography.Text>
+
+        {isMounted && status?.target && (
+          <Alert
+            type="success"
+            showIcon
+            message={
+              <Space wrap>
+                <span>本地目录已就绪：</span>
+                <Typography.Text copyable className="xd-mono">
+                  {status.target}
+                </Typography.Text>
+                {status.effective_via && (
+                  <Tag color="cyan">{status.effective_via.toUpperCase()}</Tag>
+                )}
+                {status.read_only && <Tag color="orange">只读</Tag>}
+                {status.mounted_at_ms && (
+                  <Typography.Text type="secondary">
+                    挂载于 {formatTimestampMs(status.mounted_at_ms)}
+                  </Typography.Text>
+                )}
+              </Space>
+            }
+          />
+        )}
+
+        {(actionError || status?.last_error) && (
+          <Alert
+            type="error"
+            showIcon
+            message={actionError ?? status?.last_error}
+          />
+        )}
+
+        {status && !status.fuse_ready && (
+          <Alert
+            type="info"
+            showIcon
+            message={status.fuse_summary ?? "当前宿主机未检测到可用的 FUSE 内核驱动"}
+            description={status.fuse_hint ?? undefined}
+          />
+        )}
+
+        <Space wrap align="center" size="middle" style={{ width: "100%" }}>
+          <Space.Compact style={{ minWidth: 320, maxWidth: 480, width: "100%" }}>
+            <Input
+              aria-label="本地挂载目录"
+              value={target}
+              disabled={isLocked}
+              placeholder={status?.default_target || "~/x-disk"}
+              onChange={(e) => {
+                setTarget(e.target.value);
+                setTargetTouched(true);
+              }}
+            />
+            <Button disabled={isLocked} onClick={resetToDefaultTarget}>
+              默认目录
+            </Button>
+          </Space.Compact>
+
+          <Select<LocalMountVia>
+            aria-label="本地挂载方式"
+            value={via}
+            disabled={isLocked}
+            style={{ minWidth: 280 }}
+            onChange={(nextVia) => {
+              setVia(nextVia);
+              if (
+                nextVia === "webdav" ||
+                nextVia === "smb" ||
+                nextVia === "nfs"
+              ) {
+                setAllowOther(false);
+              }
+            }}
+            options={availableVias.map((item) => ({
+              value: item,
+              label: VIA_LABELS[item] ?? item,
+            }))}
+          />
+
+          <Checkbox
+            checked={readOnly}
+            disabled={isLocked}
+            onChange={(e) => setReadOnly(e.target.checked)}
+          >
+            只读挂载
+          </Checkbox>
+
+          <Tooltip
+            title={
+              allowOtherBlocked
+                ? "仅 FUSE 挂载支持 allow_other"
+                : "允许宿主机其他用户访问此 FUSE 挂载点"
+            }
+          >
+            <Checkbox
+              checked={allowOtherBlocked ? false : allowOther}
+              disabled={isLocked || allowOtherBlocked}
+              onChange={(e) => setAllowOther(e.target.checked)}
+            >
+              allow_other
+            </Checkbox>
+          </Tooltip>
+
+          {isMounted || isMounting ? (
+            <Button
+              danger
+              type="primary"
+              icon={<DisconnectOutlined />}
+              loading={busy}
+              onClick={() => void handleUnmount()}
+            >
+              卸载本地目录
+            </Button>
+          ) : (
+            <Button
+              type="primary"
+              icon={<HddOutlined />}
+              loading={busy}
+              onClick={() => void handleMount()}
+            >
+              挂载到宿主机
+            </Button>
+          )}
+        </Space>
+      </Space>
+    </Card>
+  );
 }
 
 interface MountFormValues {
@@ -128,6 +454,8 @@ function SetupGuidePanel({ guide }: { guide: DriverSetupGuide }) {
 
 export function MountsPage({
   mounts,
+  localMount,
+  onRefreshLocalMount,
   onRefreshMounts,
   onAuthorizedAgain,
 }: MountsPageProps) {
@@ -321,6 +649,10 @@ export function MountsPage({
 
   return (
     <section aria-label="存储挂载管理">
+      <HostLocalMountCard
+        status={localMount}
+        onRefresh={onRefreshLocalMount}
+      />
       <Card
         title="挂载源路由表 (Mount Router)"
         style={{ marginBlockEnd: 20 }}

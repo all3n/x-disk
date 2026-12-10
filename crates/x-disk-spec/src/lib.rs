@@ -12,10 +12,10 @@ pub use api::{
     CredentialEvent, CredentialState, CredentialStatus, DriverSchemasResponse,
     ExchangeBaiduOAuthCodeRequest, ExchangeBaiduOAuthCodeResponse, ExchangeGoogleOAuthCodeRequest,
     ExchangeGoogleOAuthCodeResponse, HealthResponse, HostInfo, ListEntriesQuery,
-    ListEntriesResponse, MetricsSnapshot, MountConfigSnapshot, MountInfo,
-    ParseCredentialFileRequest, ParseCredentialFileResponse, ProcessInfo, PutSecretRequest,
-    PutSecretResponse, ResourceUsage, SecretListResponse, SecretMountUpdate, SecretSummary,
-    ServerStatus, UnmountQuery,
+    ListEntriesResponse, LocalMountState, LocalMountStatus, LocalMountVia, MetricsSnapshot,
+    MountConfigSnapshot, MountInfo, ParseCredentialFileRequest, ParseCredentialFileResponse,
+    ProcessInfo, PutSecretRequest, PutSecretResponse, ResourceUsage, SecretListResponse,
+    SecretMountUpdate, SecretSummary, ServerStatus, StartLocalMountRequest, UnmountQuery,
 };
 pub use driver::{
     build_baidu_oauth_authorize_url, builtin_driver_schema_descriptors, export_driver_schemas_json,

@@ -20,6 +20,7 @@ x-disk-cache.workspace = true
 x-disk-proto-fuse.workspace = true
 x-disk-proto-smb.workspace = true
 x-disk-proto-nfs.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 clap.workspace = true
 mime_guess.workspace = true

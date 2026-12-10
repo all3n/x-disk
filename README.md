@@ -19,6 +19,7 @@
 | 文档 | 内容说明 |
 | :--- | :--- |
 | [x-disk CLI 使用指南](./docs/zh/cli.md) | `x-disk` 二进制的完整用法：`serve` 启动服务端、`mount` 挂载本地目录、`secret` / `proxies` / `mounts` 远程管理与环境变量速查 |
+| [本地挂载注意事项与性能指南](./docs/zh/mount-caveats.md) | 必读：大目录删除 (`rm -rf`)、海量小文件、就地改大文件、Finder 缩略图与 `cp`/`mv` 等挂载慢/踩坑场景及最佳实践 |
 | [开发模式与管理脚本指南](./docs/zh/development.md) | 基于 `./manager` 与 `Makefile` 的开发期构建、软链、守护进程启停、前后端联调、契约同步与 `./manager check` 质量门禁 |
 | [架构、协议网关与存储驱动](./docs/zh/architecture.md) | 四层单向解耦架构、Workspace 模块职责、协议网关对比、写暂存与块缓存机制、内置驱动与凭据生命周期 |
 | [工程协作规范](./AGENTS.md) | 架构红线、契约先行约束与提交流程 |
@@ -89,13 +90,15 @@ x-disk mounts add-s3 \
 x-disk mounts list
 ```
 
-3. **挂载到本地目录**（优先 FUSE；无内核驱动时自动或手动切换协议挂载）：
+3. **挂载到本地目录**（支持在 Web 控制台「挂载管理」一键挂载到默认 `~/x-disk`，或使用 CLI）：
 
 ```bash
 mkdir -p /tmp/x-disk-mnt
 X_DISK_MASTER_KEY="change-me-in-prod" x-disk mount /tmp/x-disk-mnt --cache-dir ./x-disk-cache
 # 或在无内核驱动的 macOS 上直接指定协议：--via smb / --via webdav / --via nfs
 ```
+
+> **使用提示**：在本地挂载目录中执行 `rm -rf` 删大目录、海量小文件解压、`git`/`pnpm` 或原地修改大文件会显著变慢（例如删大目录建议在 Web 控制台或用 `DELETE /dav/...` 秒删）。使用前建议阅读 [本地挂载注意事项与性能指南](./docs/zh/mount-caveats.md)。
 
 ---
 
