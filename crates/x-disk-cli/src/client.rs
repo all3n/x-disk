@@ -8,8 +8,9 @@ use std::time::Duration;
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use x_disk_spec::{
-    ApiError, AuthStatusResponse, CredentialEvent, HealthResponse, LocalMountStatus,
-    MetricsSnapshot, MountInfo,
+    ApiError, AuthStatusResponse, CredentialEvent, DriverSchemaDescriptor, DriverSchemasResponse,
+    HealthResponse, LocalMountStatus, MetricsSnapshot, MountConfigSnapshot, MountInfo,
+    SecretListResponse, StartLocalMountRequest,
 };
 
 use crate::ClientOpts;
@@ -282,6 +283,76 @@ impl ApiClient {
             .call(Method::POST, "/api/v1/mounts", wait)
             .json(&mount.body());
         read_json(request, &[StatusCode::CREATED]).await
+    }
+
+    /// The drives the server can build, with what each of them asks for.
+    pub(crate) async fn driver_schemas(&self) -> Result<Vec<DriverSchemaDescriptor>, ClientError> {
+        let listed: DriverSchemasResponse = read_json(
+            self.call(Method::GET, "/api/v1/drivers/schemas", Wait::Ordinary),
+            &[StatusCode::OK],
+        )
+        .await?;
+        Ok(listed.drivers)
+    }
+
+    /// A mount's configuration as the server kept it, without the credentials it was given
+    /// in the clear (`vfs-semantics.md`, section 7).
+    pub(crate) async fn mount_config(
+        &self,
+        mount_path: &str,
+    ) -> Result<MountConfigSnapshot, ClientError> {
+        let request = self
+            .call(Method::GET, "/api/v1/mounts/config", Wait::Ordinary)
+            .query(&[("path", mount_path)]);
+        read_json(request, &[StatusCode::OK]).await
+    }
+
+    /// Changes a mount that is there; a secret field left empty keeps what the server has.
+    pub(crate) async fn update_mount(
+        &self,
+        mount: &MountSpec<'_>,
+        wait: Wait,
+    ) -> Result<MountInfo, ClientError> {
+        let request = self
+            .call(Method::PUT, "/api/v1/mounts", wait)
+            .json(&mount.body());
+        read_json(request, &[StatusCode::OK]).await
+    }
+
+    pub(crate) async fn delete_mount(&self, mount_path: &str) -> Result<(), ClientError> {
+        let request = self
+            .call(Method::DELETE, "/api/v1/mounts", Wait::Ordinary)
+            .query(&[("path", mount_path)]);
+        answer(request, &[StatusCode::NO_CONTENT]).await.map(|_| ())
+    }
+
+    /// The keys of the secrets the server keeps. Their values are never sent.
+    pub(crate) async fn secrets(&self) -> Result<SecretListResponse, ClientError> {
+        read_json(
+            self.call(Method::GET, "/api/v1/secrets", Wait::Ordinary),
+            &[StatusCode::OK],
+        )
+        .await
+    }
+
+    /// Mounts the server's namespace on a directory of its host. The host can take a while
+    /// to mount.
+    pub(crate) async fn start_local_mount(
+        &self,
+        request: &StartLocalMountRequest,
+    ) -> Result<LocalMountStatus, ClientError> {
+        let request = self
+            .call(Method::POST, "/api/v1/local-mount", Wait::Patient)
+            .json(request);
+        read_json(request, &[StatusCode::OK]).await
+    }
+
+    pub(crate) async fn stop_local_mount(&self) -> Result<LocalMountStatus, ClientError> {
+        read_json(
+            self.call(Method::DELETE, "/api/v1/local-mount", Wait::Patient),
+            &[StatusCode::OK],
+        )
+        .await
     }
 
     /// Opens the metrics stream of the server.
@@ -694,6 +765,129 @@ mod tests {
         assert!(matches!(error, ClientError::Connect(_)), "{error}");
         assert!(!error.is_unauthorized());
         assert!(!error.to_string().contains("SENTINEL"), "{error}");
+    }
+
+    /// Every call the page of the mounts makes reaches the server and reads what it answers:
+    /// what a mount was given in the clear does not come back, and a secret left empty is
+    /// kept when the mount is changed.
+    #[tokio::test]
+    async fn every_call_the_page_of_the_mounts_makes_reaches_the_server_and_reads_what_it_answers()
+    {
+        let served = server().await;
+        let client = ApiClient::new(&ClientOpts {
+            server: served.base.clone(),
+            token: Some(TOKEN.to_string()),
+        });
+
+        let schemas = client.driver_schemas().await.unwrap();
+        let kinds: Vec<_> = schemas.iter().map(|schema| schema.kind).collect();
+        assert!(kinds.contains(&x_disk_spec::DriverKind::S3));
+        assert!(schemas
+            .iter()
+            .all(|schema| schema.config_schema.is_object()));
+
+        client
+            .create_mount(
+                &MountSpec {
+                    mount_path: "/r2",
+                    driver_id: Some("my-r2"),
+                    proxy_id: None,
+                    config: serde_json::json!({
+                        "kind": "s3",
+                        "endpoint": "http://127.0.0.1:9",
+                        "bucket": "bucket",
+                        "region": "auto",
+                        "access_key_id": "key-id",
+                        "secret_access_key": "SENTINEL-DRIVE-SECRET",
+                    }),
+                },
+                Wait::Ordinary,
+            )
+            .await
+            .unwrap();
+        let kept = client.mount_config("/r2").await.unwrap();
+        assert_eq!(
+            (kept.driver_kind, kept.driver_id.as_str()),
+            (x_disk_spec::DriverKind::S3, "my-r2")
+        );
+        // What was given in the clear is not sent back.
+        assert_eq!(kept.redacted_secret_fields, ["secret_access_key"]);
+        assert_eq!(kept.config["secret_access_key"], "");
+        assert_eq!(kept.config["bucket"], "bucket");
+
+        // Changed with the secret left empty: the server keeps what it has.
+        let mut config = kept.config.as_object().cloned().unwrap();
+        config.insert("bucket".to_string(), "other".into());
+        client
+            .update_mount(
+                &MountSpec {
+                    mount_path: "/r2",
+                    driver_id: Some("my-r2"),
+                    proxy_id: None,
+                    config: serde_json::Value::Object(config),
+                },
+                Wait::Ordinary,
+            )
+            .await
+            .unwrap();
+        let mounts = served.store.list_mounts().await.unwrap();
+        let r2 = mounts
+            .iter()
+            .find(|mount| mount.mount_path == "/r2")
+            .unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&r2.config_json).unwrap();
+        assert_eq!(
+            (
+                config["bucket"].as_str(),
+                config["secret_access_key"].as_str()
+            ),
+            (Some("other"), Some("SENTINEL-DRIVE-SECRET"))
+        );
+
+        // A mount that is not there has no configuration to read.
+        let absent = client.mount_config("/nowhere").await.unwrap_err();
+        assert_eq!(
+            absent.to_string(),
+            "server returned HTTP 404 Not Found [VFS_NOT_FOUND]: entry not found: persisted mount config not found: /nowhere"
+        );
+
+        client.delete_mount("/r2").await.unwrap();
+        // The drive the server started with is still there.
+        let left: Vec<_> = client
+            .mounts()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|mount| mount.mount_path)
+            .collect();
+        assert_eq!(left, ["/demo"]);
+        let again = client.delete_mount("/r2").await.unwrap_err();
+        assert_eq!(
+            again.to_string(),
+            "server returned HTTP 404 Not Found [VFS_NOT_FOUND]: entry not found: /r2"
+        );
+
+        // The keys of the secrets, and never their values.
+        let secrets = client.secrets().await.unwrap();
+        assert_eq!(
+            (secrets.database_kind, secrets.secrets.len()),
+            (DatabaseKind::Sqlite, 0)
+        );
+
+        // This server was not asked to mount a directory of its host, and says so.
+        let refused = client
+            .start_local_mount(&StartLocalMountRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "server returned HTTP 501 Not Implemented [VFS_UNSUPPORTED]: unsupported operation: host local mount controller is not enabled on this server"
+        );
+        let refused = client.stop_local_mount().await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "server returned HTTP 501 Not Implemented [VFS_UNSUPPORTED]: unsupported operation: host local mount controller is not enabled on this server"
+        );
     }
 
     /// Every call the overview makes reaches the server and reads what it answers; a mount's

@@ -1,0 +1,418 @@
+//! What is drawn over the page: the form of a mount, the form that asks for the mount on the
+//! host, the confirmations, and the list of the secrets the server keeps.
+
+use ratatui::buffer::CellWidth;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::Frame;
+use x_disk_spec::{DriverSchemaDescriptor, LocalMountStatus, SecretListResponse};
+
+use super::super::app::{tag, App, HostForm, MountForm};
+use super::{dim, keen, opened};
+
+/// The form of a mount: what is wrong with the one that is there, when the drive refused its
+/// credentials; then the fields, what the one that has the keys is for, and what to press.
+pub(super) fn mount(
+    frame: &mut Frame,
+    area: Rect,
+    form: &MountForm,
+    schemas: &[DriverSchemaDescriptor],
+) {
+    let Some(kind) = form.kind else {
+        return drives(frame, area, form, schemas);
+    };
+    let (title, color) = match &form.existing {
+        Some(existing) if existing.refused.is_some() => {
+            (format!("重新授权 {}", existing.mount_path), Color::Yellow)
+        }
+        Some(existing) => (format!("编辑挂载 {}", existing.mount_path), Color::Cyan),
+        None => (
+            format!("新增挂载 · {}", schemas[kind].display_name),
+            Color::Cyan,
+        ),
+    };
+    let inner = opened(frame, area, 76, 20, &title, color);
+    let refused = form
+        .existing
+        .as_ref()
+        .and_then(|existing| existing.refused.as_ref())
+        .map(|why| format!("网盘拒绝了凭据：{why}"));
+    let rows = Layout::vertical([
+        Constraint::Length(u16::from(refused.is_some()) * 2),
+        Constraint::Min(1),
+        Constraint::Length(2),
+        Constraint::Length(u16::from(form.wrong.is_some()) * 2),
+        // Two rows, for all there is to press fits in one only on a wide screen.
+        Constraint::Length(2),
+    ])
+    .split(inner);
+    if let Some(why) = refused {
+        frame.render_widget(
+            Paragraph::new(why)
+                .style(Style::new().fg(Color::Yellow))
+                .wrap(Wrap { trim: false }),
+            rows[0],
+        );
+    }
+    fields(frame, rows[1], form);
+    // What the field that has the keys is for, as its schema says.
+    frame.render_widget(
+        Paragraph::new(
+            form.stops()
+                .iter()
+                .find(|stop| **stop == form.focus)
+                .and_then(|stop| form.said(*stop))
+                .unwrap_or_default(),
+        )
+        .style(dim())
+        .wrap(Wrap { trim: false }),
+        rows[2],
+    );
+    if let Some(wrong) = &form.wrong {
+        frame.render_widget(
+            Paragraph::new(wrong.as_str())
+                .style(Style::new().fg(Color::Red))
+                .wrap(Wrap { trim: false }),
+            rows[3],
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled("Tab 下一字段   Space 勾选或切换   Ctrl+Y 引用密钥", dim()),
+            Line::styled("Enter 保存   Esc 取消", dim()),
+        ]),
+        rows[4],
+    );
+}
+
+/// The fields of the form, with the one that has the keys in the middle of the room as far as
+/// the ends of the form allow.
+fn fields(frame: &mut Frame, area: Rect, form: &MountForm) {
+    let stops = form.stops();
+    // The names of the fields stand in a column as wide as the longest of them, as long as
+    // that leaves a field room to be written in.
+    let named = stops
+        .iter()
+        .map(|stop| form.label(*stop).cell_width())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let named = named.min(area.width.saturating_sub(LEAST_WRITTEN + SAID_OF));
+    let at = stops.iter().position(|stop| *stop == form.focus);
+    let room = area.height as usize;
+    let first = at
+        .unwrap_or(0)
+        .saturating_sub(room / 2)
+        .min(stops.len().saturating_sub(room));
+    for (index, stop) in stops.iter().enumerate().skip(first).take(room) {
+        let row = Rect::new(area.x, area.y + (index - first) as u16, area.width, 1);
+        let label = form.label(*stop);
+        // What is written takes the bracket; a flag or a choice shows as it stands.
+        let filled = match form.mark_shown(*stop) {
+            Some(shown) => Some(Filled::Shown(shown)),
+            None => form
+                .shown(*stop, 34)
+                .map(|(text, cursor)| Filled::Written(text, cursor)),
+        };
+        one(
+            frame,
+            row,
+            named,
+            &label,
+            filled,
+            form.mark(*stop),
+            *stop == form.focus,
+        );
+    }
+}
+
+/// What stands in a field: what is written into it, as it shows and the column the cursor is
+/// at in it, or what it shows as it stands, a flag or a choice.
+enum Filled {
+    Written(String, u16),
+    Shown(String),
+}
+
+/// The least room a field is left to be written in, past the name of the longest one.
+const LEAST_WRITTEN: u16 = 10;
+
+/// The room what is to be known of a field takes: "已保存，留空不变".
+const SAID_OF: u16 = 16;
+
+/// One field on a row: its name, what stands in it, and what is to be known of it.
+fn one(
+    frame: &mut Frame,
+    area: Rect,
+    name_width: u16,
+    label: &str,
+    filled: Option<Filled>,
+    known: &str,
+    focused: bool,
+) {
+    // What is written takes what the name leaves.
+    let [name, input, mark] = {
+        let columns = Layout::horizontal([
+            Constraint::Length(name_width),
+            Constraint::Min(LEAST_WRITTEN),
+            Constraint::Length(SAID_OF),
+        ])
+        .split(area);
+        [columns[0], columns[1], columns[2]]
+    };
+    frame.render_widget(
+        Paragraph::new(label).style(if focused { keen() } else { dim() }),
+        name,
+    );
+    let style = if focused { keen() } else { Style::new() };
+    match filled {
+        Some(Filled::Written(text, cursor)) => {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("[", style),
+                    Span::styled(text, style),
+                    Span::styled("]", style),
+                ])),
+                input,
+            );
+            if focused {
+                let at = Position::new(input.x + 1 + cursor, input.y);
+                if let Some(cell) = frame.buffer_mut().cell_mut(at) {
+                    cell.set_style(Style::new().add_modifier(Modifier::REVERSED));
+                }
+            }
+        }
+        Some(Filled::Shown(shown)) => {
+            frame.render_widget(Paragraph::new(shown).style(style), input);
+        }
+        None => {}
+    }
+    frame.render_widget(Paragraph::new(known).style(dim()), mark);
+}
+
+/// The drives the server can build, for one of them to be picked for a new mount.
+fn drives(frame: &mut Frame, area: Rect, form: &MountForm, schemas: &[DriverSchemaDescriptor]) {
+    let inner = opened(frame, area, 60, 14, "新增挂载", Color::Cyan);
+    if schemas.is_empty() {
+        frame.render_widget(
+            Paragraph::new("正在读取服务端的驱动列表…").style(dim()),
+            inner,
+        );
+        return;
+    }
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    frame.render_widget(
+        Paragraph::new("新增哪一种驱动的挂载？").style(dim()),
+        rows[0],
+    );
+    let names = schemas
+        .iter()
+        .map(|schema| schema.display_name.cell_width() as usize)
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let listed: Vec<Line> = schemas
+        .iter()
+        .enumerate()
+        .map(|(at, schema)| {
+            // The name takes as many cells as the widest one, so the tags stand in a column.
+            let name = laid(&schema.display_name, names);
+            let said = format!("{name}{}", tag(schema.kind));
+            let (mark, style) = if at == form.picked {
+                ("› ", keen())
+            } else {
+                ("  ", Style::new())
+            };
+            Line::styled(format!("{mark}{said}"), style)
+        })
+        .collect();
+    // The row that is picked stays in the room as the list is scrolled to its end.
+    let scrolled = listed
+        .len()
+        .saturating_sub(rows[1].height as usize)
+        .min(form.picked) as u16;
+    frame.render_widget(Paragraph::new(listed).scroll((scrolled, 0)), rows[1]);
+    frame.render_widget(
+        Paragraph::new("↑↓ 选择   Enter 下一步   Esc 取消").style(dim()),
+        rows[2],
+    );
+}
+
+/// A mount is about to be deleted: it takes Enter, after the `d` that opened this.
+pub(super) fn deleting(frame: &mut Frame, area: Rect, path: &str) {
+    let inner = opened(frame, area, 60, 7, "删除挂载", Color::Red);
+    let rows = Layout::vertical([Constraint::Length(3), Constraint::Length(1)]).split(inner);
+    frame.render_widget(
+        Paragraph::new(format!("确定删除挂载 {path}？正在它上面读写的会就此中断。"))
+            .style(Style::new().fg(Color::Yellow))
+            .wrap(Wrap { trim: false }),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new("Enter 确认删除   Esc 取消").style(dim()),
+        rows[1],
+    );
+}
+
+/// The server's namespace on a directory of the server's host, as it is being asked for.
+pub(super) fn host(
+    frame: &mut Frame,
+    area: Rect,
+    form: &HostForm,
+    local: Option<&LocalMountStatus>,
+) {
+    let inner = opened(frame, area, 68, 14, "挂载到本地目录", Color::Cyan);
+    // What is wrong takes two rows: the server says why in a sentence.
+    let rows = Layout::vertical([
+        Constraint::Length(form.stops().len() as u16),
+        Constraint::Length(1),
+        Constraint::Min(2),
+        Constraint::Length(u16::from(form.wrong.is_some()) * 2),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    for (index, stop) in form.stops().into_iter().enumerate() {
+        let row = Rect::new(rows[0].x, rows[0].y + index as u16, rows[0].width, 1);
+        // The target is the one field that is written into.
+        let (text, cursor) = form.target.shown(32);
+        let filled = match form.mark_shown(stop) {
+            Some(shown) => Filled::Shown(shown),
+            None => Filled::Written(text, cursor),
+        };
+        one(
+            frame,
+            row,
+            // The longest of their names: "允许其他用户".
+            14,
+            form.label(stop),
+            Some(filled),
+            "",
+            stop == form.focus,
+        );
+    }
+    // What the field that has the keys is for.
+    let said = form
+        .stops()
+        .iter()
+        .find(|stop| **stop == form.focus)
+        .and_then(|stop| form.said(*stop))
+        .unwrap_or_default();
+    frame.render_widget(Paragraph::new(said).style(dim()), rows[1]);
+    // What the server says of FUSE on its host: whether it is there, and if not, why.
+    let fuse = local
+        .map(|local| {
+            if local.fuse_ready {
+                local.fuse_summary.clone().unwrap_or_default()
+            } else {
+                local
+                    .fuse_hint
+                    .clone()
+                    .unwrap_or_else(|| "FUSE 不可用".to_string())
+            }
+        })
+        .unwrap_or_default();
+    frame.render_widget(
+        Paragraph::new(fuse).style(dim()).wrap(Wrap { trim: false }),
+        rows[2],
+    );
+    if let Some(wrong) = &form.wrong {
+        frame.render_widget(
+            Paragraph::new(wrong.as_str())
+                .style(Style::new().fg(Color::Red))
+                .wrap(Wrap { trim: false }),
+            rows[3],
+        );
+    }
+    frame.render_widget(
+        Paragraph::new("Tab 下一字段   Space 切换   Enter 挂载   Esc 取消").style(dim()),
+        rows[4],
+    );
+}
+
+/// The mount on the host is about to be stopped.
+pub(super) fn stopping_host(frame: &mut Frame, area: Rect, app: &App) {
+    let inner = opened(frame, area, 60, 7, "停止本地挂载", Color::Yellow);
+    let target = app
+        .local
+        .as_ref()
+        .and_then(|local| local.target.clone())
+        .unwrap_or_default();
+    let rows = Layout::vertical([Constraint::Length(3), Constraint::Length(1)]).split(inner);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "确定停止挂载在 {target} 的本地挂载？正在读它的程序会看到它断开。"
+        ))
+        .style(Style::new().fg(Color::Yellow))
+        .wrap(Wrap { trim: false }),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new("Enter 确认   Esc 取消").style(dim()),
+        rows[1],
+    );
+}
+
+/// The secrets the server keeps, for one of them to be referred to: their keys, never what
+/// they hold.
+pub(super) fn picker(
+    frame: &mut Frame,
+    area: Rect,
+    secrets: Option<&SecretListResponse>,
+    picked: usize,
+) {
+    let inner = opened(frame, area, 64, 12, "引用服务端的密钥", Color::Cyan);
+    let Some(secrets) = secrets else {
+        frame.render_widget(Paragraph::new("正在读取密钥列表…").style(dim()), inner);
+        return;
+    };
+    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    // The keys take as many cells as the longest one, so what they are for stands in a column.
+    let keys = secrets
+        .secrets
+        .iter()
+        .map(|secret| secret.key.cell_width() as usize)
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let listed: Vec<Line> = secrets
+        .secrets
+        .iter()
+        .enumerate()
+        .map(|(at, secret)| {
+            let key = laid(&secret.key, keys);
+            let said = format!(
+                "secret://{key}{}",
+                secret.description.clone().unwrap_or_default()
+            );
+            Line::styled(
+                format!("{}{said}", if at == picked { "› " } else { "  " }),
+                if at == picked { keen() } else { Style::new() },
+            )
+        })
+        .collect();
+    // The row that is picked stays in the room as the list is scrolled to its end.
+    let scrolled = listed
+        .len()
+        .saturating_sub(rows[0].height as usize)
+        .min(picked) as u16;
+    frame.render_widget(Paragraph::new(listed).scroll((scrolled, 0)), rows[0]);
+    frame.render_widget(
+        Paragraph::new("↑↓ 选择   Enter 填入引用   Esc 取消").style(dim()),
+        rows[1],
+    );
+}
+
+/// `text` followed by spaces until it is `cells` cells wide; as it is when it is wider.
+fn laid(text: &str, cells: usize) -> String {
+    let taken = text.cell_width() as usize;
+    if taken >= cells {
+        return text.to_string();
+    }
+    format!("{text}{}", " ".repeat(cells - taken))
+}

@@ -1,6 +1,8 @@
 //! What the console draws: the frame every page sits in, and the screens that take the place
 //! of a page.
 
+mod mounts;
+mod overlay;
 mod overview;
 
 use ratatui::buffer::CellWidth;
@@ -9,13 +11,19 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use x_disk_spec::{CredentialState, CredentialStatus};
 
-use super::app::{App, Note, Screen, Stream, Tab, LEAST_HEIGHT, LEAST_WIDTH};
+use super::app::{App, Note, Overlay, Screen, Tab, LEAST_HEIGHT, LEAST_WIDTH};
 use super::input::TextField;
 
 /// The color of what is only a remark.
 fn dim() -> Style {
     Style::new().fg(Color::DarkGray)
+}
+
+/// The color of what has the keys.
+fn keen() -> Style {
+    Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
 }
 
 fn centred(area: Rect, width: u16, height: u16) -> Rect {
@@ -25,6 +33,25 @@ fn centred(area: Rect, width: u16, height: u16) -> Rect {
         width.min(area.width),
         height.min(area.height),
     )
+}
+
+/// A box over whatever was drawn, cleared from what was under it, and the room inside it.
+pub(super) fn opened(
+    frame: &mut Frame,
+    area: Rect,
+    width: u16,
+    height: u16,
+    title: &str,
+    color: Color,
+) -> Rect {
+    let area = centred(area, width, height);
+    frame.render_widget(Clear, area);
+    let box_ = Block::bordered()
+        .title(format!(" {title} "))
+        .border_style(Style::new().fg(color));
+    let inner = box_.inner(area);
+    frame.render_widget(box_, area);
+    inner
 }
 
 pub(crate) fn draw(app: &App, frame: &mut Frame) {
@@ -56,12 +83,31 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) {
         Screen::Connect => connect(app, frame, centred(body, 64.min(body.width), 10)),
         Screen::Ready => match app.tab {
             Tab::Overview => overview::draw(app, frame, body),
+            Tab::Mounts => mounts::draw(app, frame, body),
             Tab::Logs => logs(app, frame, body),
         },
     }
     frame.render_widget(footer_line(app, area.width), footer);
+    // What is open over the page, and over that. The top row is left: how the stream stands
+    // is to be seen whatever else is open.
+    let over = Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    match &app.overlay {
+        Overlay::Nothing => {}
+        Overlay::Mount(form) => overlay::mount(frame, over, form, &app.schemas),
+        Overlay::Deleting(path) => overlay::deleting(frame, over, path),
+        Overlay::Host(form) => overlay::host(frame, over, form, app.local.as_ref()),
+        Overlay::StoppingHost => overlay::stopping_host(frame, over, app),
+    }
+    if let Some(picking) = &app.picking {
+        overlay::picker(frame, over, app.secrets.as_ref(), picking.picked);
+    }
     if app.help {
-        help(frame, area);
+        help(frame, area, app.tab);
     }
 }
 
@@ -84,7 +130,7 @@ fn header_line(app: &App, width: u16) -> Line<'static> {
         Screen::Ready => format!("已连接 · {}", app.stream_said()),
     };
     let mood = match (app.screen, app.stream) {
-        (Screen::Ready, Stream::Open) => Color::Green,
+        (Screen::Ready, super::app::Stream::Open) => Color::Green,
         (Screen::Ready, _) => Color::Yellow,
         _ => Color::Red,
     };
@@ -161,11 +207,43 @@ fn footer_line(app: &App, width: u16) -> Line<'static> {
                 Style::new().fg(color).add_modifier(Modifier::BOLD),
             )
         }
-        // Before the server is talked to, nothing is to be pressed that the screen does not say.
-        None if app.screen != Screen::Ready => return Line::from(""),
-        None => (format!("  {}", app.tab.hints().join("   ")), dim()),
+        // What the user asked for is on its way.
+        None if app.working.is_some() => (
+            format!(" {} ", app.working.as_ref().map_or("", |(_, said)| said)),
+            dim(),
+        ),
+        // While something is open over the page, it says what there is to press itself, and
+        // before the server is talked to nothing is to be pressed that the screen does not say.
+        None if app.screen != Screen::Ready
+            || app.overlay != Overlay::Nothing
+            || app.picking.is_some() =>
+        {
+            return Line::from("")
+        }
+        None => (format!("  {}", hints_of(app.tab, width)), dim()),
     };
     Line::from(Span::styled(said, style))
+}
+
+/// What the page takes, as many of them as fit in `width` cells: what does not fit is left
+/// out from the end, but for how to leave, which is the last.
+fn hints_of(tab: Tab, width: u16) -> String {
+    let hints = tab.hints();
+    let room = (width as usize).saturating_sub(2);
+    let said = |kept: &[&str]| kept.join("  ");
+    let mut kept: Vec<&str> = Vec::new();
+    for (at, hint) in hints.iter().enumerate() {
+        kept.push(hint.as_str());
+        while said(&kept).cell_width() as usize > room && kept.len() > 1 {
+            // What is not the last is left out; before the last, what came before it gives way.
+            if at + 1 < hints.len() {
+                kept.pop();
+            } else {
+                kept.remove(kept.len() - 2);
+            }
+        }
+    }
+    said(&kept)
 }
 
 /// What the note says in one row of `width` cells: all of it while it fits, and otherwise what
@@ -206,13 +284,33 @@ fn tail(text: &str, cells: usize) -> String {
     kept.into_iter().rev().collect()
 }
 
+/// What is said of a mount's credentials, and how (`vfs-semantics.md`, section 15).
+pub(super) fn credential(status: Option<&CredentialStatus>) -> (String, Style) {
+    let (said, color) = match status {
+        None => return ("—".to_string(), dim()),
+        Some(status) => match status.state {
+            CredentialState::Valid => ("正常".to_string(), Color::Green),
+            CredentialState::Expiring => ("即将过期".to_string(), Color::Yellow),
+            CredentialState::Expired => (
+                match &status.reason {
+                    Some(reason) => format!("已失效: {reason}"),
+                    None => "已失效".to_string(),
+                },
+                Color::Red,
+            ),
+            CredentialState::Unknown => ("未核对".to_string(), Color::DarkGray),
+        },
+    };
+    (said, Style::new().fg(color))
+}
+
 /// The address and the token, while the console cannot talk to the server.
 fn connect(app: &App, frame: &mut Frame, area: Rect) {
-    frame.render_widget(Clear, area);
     let box_ = Block::bordered()
         .title(" 连接到服务端 ")
         .border_style(Style::new().fg(Color::Yellow));
     let inner = box_.inner(area);
+    frame.render_widget(Clear, area);
     frame.render_widget(box_, area);
     // What is wrong takes two rows; then the address and the token, what to do about it, and
     // what to press.
@@ -365,14 +463,16 @@ fn ended(rows: &mut Vec<String>, row: &mut String) {
     rows.push(std::mem::take(row).trim_end().to_string());
 }
 
-fn help(frame: &mut Frame, area: Rect) {
-    let area = centred(area, 62.min(area.width), 12.min(area.height));
+/// The help says what there is to press, over whatever was drawn: everywhere, and on the page
+/// that is open.
+fn help(frame: &mut Frame, area: Rect, tab: Tab) {
+    let area = centred(area, 66.min(area.width), 16.min(area.height));
     frame.render_widget(Clear, area);
     let box_ = Block::bordered().title(" 帮助 ");
     let inner = box_.inner(area);
     frame.render_widget(box_, area);
     let pages = format!("{}, Tab, 左右键", Tab::page_keys());
-    let said = [
+    let mut rows: Vec<(&str, &str)> = vec![
         ("全局", ""),
         (pages.as_str(), "切换页签"),
         ("r", "刷新当前页"),
@@ -380,394 +480,40 @@ fn help(frame: &mut Frame, area: Rect) {
         ("?", "帮助"),
         ("Esc", "关闭浮层，清除提示"),
         ("q, Ctrl+C", "退出"),
-        ("连接画面", ""),
-        ("Tab", "在地址与令牌之间切换"),
-        ("Enter", "以画面上的地址与令牌连接"),
     ];
-    let lines: Vec<Line> = said
-        .iter()
+    match tab {
+        Tab::Overview => rows.extend([
+            ("总览", ""),
+            ("↑↓, j k", "选中一行：一个挂载，或宿主机本地挂载"),
+            ("Enter", "查看或编辑挂载；本地挂载则启动或停止"),
+        ]),
+        Tab::Mounts => rows.extend([
+            ("挂载页", ""),
+            ("↑↓, j k", "选中一个挂载"),
+            ("Enter", "查看或编辑；凭据失效的挂载由此重新授权"),
+            ("a", "新增挂载"),
+            ("d", "删除挂载，再按 Enter 确认"),
+        ]),
+        Tab::Logs => {}
+    }
+    let lines: Vec<Line> = rows
+        .into_iter()
         .map(|(keys, does)| {
             if does.is_empty() {
                 Line::from(Span::styled(
-                    *keys,
+                    keys,
                     Style::new().add_modifier(Modifier::BOLD),
                 ))
             } else {
                 Line::from(vec![
                     Span::raw(format!("{keys:<14}")),
-                    Span::styled(*does, dim()),
+                    Span::styled(does, dim()),
                 ])
             }
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 #[cfg(test)]
-mod tests {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-    use x_disk_spec::{
-        BlockCacheStats, LocalMountState, LocalMountStatus, MetricsSnapshot, ResourceUsage,
-    };
-
-    use super::*;
-
-    /// What the console draws on a terminal of the given size, a string a line.
-    fn drawn(app: &App, width: u16, height: u16) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| draw(app, frame)).unwrap();
-        let buffer = terminal.backend().buffer();
-        buffer
-            .content()
-            .chunks(width as usize)
-            .map(|row| {
-                let mut line = String::new();
-                // The cells a character two cells wide covers say nothing of their own.
-                let mut covered = 0u16;
-                for cell in row {
-                    if covered == 0 {
-                        line.push_str(cell.symbol());
-                    }
-                    covered = covered.max(cell.cell_width()).saturating_sub(1);
-                }
-                line.trim_end().to_string()
-            })
-            .collect()
-    }
-
-    fn joined(lines: &[String]) -> String {
-        lines.join("\n")
-    }
-
-    fn ready() -> App {
-        let mut app = App::new(
-            crate::ClientOpts {
-                server: "http://127.0.0.1:8080".to_string(),
-                token: None,
-            },
-            // What a build says of itself, which is more than its version.
-            "v0.1.0-5-g0b4d9a9-dirty".to_string(),
-            Default::default(),
-        );
-        app.screen = Screen::Ready;
-        app.stream = Stream::Open;
-        app.tab = Tab::Overview;
-        app.health = Some(x_disk_spec::HealthResponse {
-            status: "ok".to_string(),
-            version: "0.1.0".to_string(),
-            mount_count: 2,
-            database_kind: Some(x_disk_spec::DatabaseKind::Sqlite),
-        });
-        app.mounts = vec![
-            x_disk_spec::MountInfo {
-                mount_path: "/quark".to_string(),
-                driver_kind: x_disk_spec::DriverKind::Quark,
-                driver_id: "quark-quark".to_string(),
-                proxy_id: None,
-                capabilities: Default::default(),
-                credential: Some(x_disk_spec::CredentialStatus {
-                    state: x_disk_spec::CredentialState::Expired,
-                    reason: Some("Cookie 已失效".to_string()),
-                    expires_at_ms: None,
-                }),
-            },
-            x_disk_spec::MountInfo {
-                mount_path: "/r2".to_string(),
-                driver_kind: x_disk_spec::DriverKind::S3,
-                driver_id: "s3-r2".to_string(),
-                proxy_id: Some("corp".to_string()),
-                capabilities: Default::default(),
-                credential: None,
-            },
-        ];
-        app
-    }
-
-    /// Every screen draws on a small terminal and on an ordinary one, and says on it what it
-    /// is there to say.
-    #[test]
-    fn every_screen_draws_on_a_small_terminal_and_on_an_ordinary_one() {
-        let mut app = ready();
-        for (width, height) in [(80, 24), (60, 20)] {
-            for tab in [Tab::Overview, Tab::Logs] {
-                app.tab = tab;
-                let lines = drawn(&app, width, height);
-                assert_eq!(lines.len(), height as usize);
-                let said = joined(&lines);
-                assert!(said.contains("x-disk v0.1.0"), "{width}x{height}:\n{said}");
-                assert!(said.contains("指标流正常"), "{width}x{height}:\n{said}");
-                assert!(said.contains("日志"), "{width}x{height}:\n{said}");
-            }
-            app.tab = Tab::Overview;
-            let overview = joined(&drawn(&app, width, height));
-            assert!(overview.contains("/quark"), "{width}x{height}:\n{overview}");
-            assert!(overview.contains("/r2"), "{width}x{height}:\n{overview}");
-            assert!(overview.contains("已失效"), "{width}x{height}:\n{overview}");
-            // The one to see to first is said first.
-            assert!(
-                overview.find("/quark") < overview.find("/r2"),
-                "{width}x{height}:\n{overview}"
-            );
-        }
-    }
-
-    /// A terminal too small says so instead of drawing half a console.
-    #[test]
-    fn a_terminal_too_small_says_so() {
-        let app = ready();
-        let lines = drawn(&app, 40, 10);
-        assert_eq!(lines.len(), 10);
-        assert!(joined(&lines).contains("终端太小"), "{lines:?}");
-    }
-
-    /// The address and the token are asked for on a screen of their own, with what is wrong
-    /// and what to do about it, and the token is not shown as it was typed.
-    #[test]
-    fn the_address_and_the_token_are_asked_for_without_showing_the_token() {
-        let mut app = ready();
-        app.screen = Screen::Connect;
-        app.connect.why = "无法连接到服务端：连接被拒绝".to_string();
-        app.connect.hint = "确认服务端已经启动（x-disk serve），地址与端口写对了";
-        app.connect.token = TextField::new("SENTINEL-TOKEN", true);
-        for (width, height) in [(80, 24), (60, 20)] {
-            let lines = drawn(&app, width, height);
-            let said = joined(&lines);
-            assert!(
-                said.contains("无法连接到服务端"),
-                "{width}x{height}:\n{said}"
-            );
-            assert!(said.contains("地址"), "{width}x{height}:\n{said}");
-            assert!(said.contains("*******"), "{width}x{height}:\n{said}");
-            assert!(
-                said.contains("确认服务端已经启动"),
-                "{width}x{height}:\n{said}"
-            );
-            assert!(!said.contains("SENTINEL"), "{width}x{height}:\n{said}");
-            // The box is no taller than what it has to say: what to press is its last row.
-            let keys = lines
-                .iter()
-                .position(|line| line.contains("Ctrl+C 退出"))
-                .expect("the keys are said");
-            let bottom = lines
-                .iter()
-                .position(|line| line.trim_start().starts_with('└'))
-                .expect("the box is closed");
-            assert_eq!(keys + 1, bottom, "{width}x{height}:\n{lines:#?}");
-        }
-
-        app.screen = Screen::Connecting;
-        let said = joined(&drawn(&app, 80, 24));
-        assert!(said.contains("正在连接 http://127.0.0.1:8080"), "{said}");
-    }
-
-    /// The top row says how the stream stands whatever the version and the address have to
-    /// say: the version gives up the build first, then the address its scheme, then its start.
-    #[test]
-    fn the_top_row_keeps_saying_how_the_stream_stands() {
-        let mut app = ready();
-        app.opts.server = "http://x-disk.example.internal:18099".to_string();
-        let top = |app: &App, width: u16| drawn(app, width, 20).remove(0);
-        let status = " │ 已连接 · 指标流正常";
-        // An ordinary terminal has room for all of it.
-        assert_eq!(
-            top(&app, 100),
-            format!(
-                " x-disk v0.1.0-5-g0b4d9a9-dirty  http://x-disk.example.internal:18099{status}"
-            )
-        );
-        assert_eq!(
-            top(&app, 80),
-            format!(" x-disk v0.1.0  http://x-disk.example.internal:18099{status}")
-        );
-        assert_eq!(
-            top(&app, 72),
-            format!(" x-disk v0.1.0  x-disk.example.internal:18099{status}")
-        );
-        // The address keeps its end, behind an ellipsis that says it was cut: the port stays.
-        assert_eq!(
-            top(&app, 60),
-            format!(" x-disk v0.1.0  …xample.internal:18099{status}")
-        );
-    }
-
-    /// What failed is said at the bottom: all of it while it fits, and otherwise what failed
-    /// and the end of why, which is where the cause is.
-    #[test]
-    fn what_failed_is_said_at_the_bottom_with_its_cause() {
-        let mut app = ready();
-        app.note = Some(Note {
-            head: "读取挂载".to_string(),
-            text: "服务端离开了".to_string(),
-            until: None,
-            failed: true,
-        });
-        let lines = drawn(&app, 80, 24);
-        assert_eq!(lines[23], " 读取挂载：服务端离开了", "{lines:#?}");
-
-        app.note = Some(Note {
-            head: "读取挂载".to_string(),
-            text: "failed to connect to x-disk server: error sending request: client error (Connect): tcp connect error: Connection refused (os error 61)".to_string(),
-            until: None,
-            failed: true,
-        });
-        for width in [60, 80] {
-            let last = drawn(&app, width, 24).remove(23).trim().to_string();
-            assert!(last.starts_with("读取挂载：…"), "{width}: {last}");
-            assert!(
-                last.ends_with("connect error: Connection refused (os error 61)"),
-                "{width}: {last}"
-            );
-        }
-    }
-
-    /// The status of the mount on the host of a server that can mount, or one that cannot.
-    fn host(supported: bool) -> LocalMountStatus {
-        LocalMountStatus {
-            supported,
-            state: LocalMountState::Unmounted,
-            default_target: "/tmp/x-disk-tui-scratch/host".to_string(),
-            target: None,
-            configured_via: None,
-            effective_via: None,
-            read_only: false,
-            allow_other: false,
-            supported_vias: Vec::new(),
-            fuse_ready: false,
-            fuse_summary: None,
-            fuse_hint: Some(
-                "on Apple Silicon Macs the extension needs the startup security set to allow third-party kernel extensions (Recovery Mode > Startup Security Utility), followed by a restart"
-                    .to_string(),
-            ),
-            mounted_at_ms: None,
-            last_error: None,
-        }
-    }
-
-    /// Until the server has said whether its host can mount, the block says it is being asked,
-    /// where it will be once it is answered; a server that cannot mount has no block.
-    #[test]
-    fn the_mount_on_the_host_is_asked_about_where_it_will_be_shown() {
-        let mut app = ready();
-        // The row under the block's title is where whatever it has to say is written.
-        let said_under = |app: &App| {
-            let lines = drawn(app, 80, 24);
-            let at = lines
-                .iter()
-                .position(|line| line.contains("本地挂载"))
-                .expect("the block is there");
-            lines[at + 1].clone()
-        };
-        assert!(said_under(&app).contains("读取中…"), "{}", said_under(&app));
-        app.local = Some(host(true));
-        assert!(said_under(&app).contains("未挂载"), "{}", said_under(&app));
-        app.local = Some(host(false));
-        let said = joined(&drawn(&app, 80, 24));
-        assert!(!said.contains("本地挂载"), "{said}");
-    }
-
-    /// The blocks below the mounts, and the block of the mount on the host, each say what they
-    /// have to in the room the smallest terminal leaves them.
-    #[test]
-    fn everything_fits_the_smallest_terminal() {
-        let mut app = ready();
-        app.local = Some(host(true));
-        app.metrics.latest = Some(MetricsSnapshot {
-            timestamp_ms: 0,
-            active_mounts: 2,
-            cache_entry_count: 0,
-            block_cache: Some(BlockCacheStats {
-                enabled: true,
-                hits: 3,
-                misses: 1,
-                bytes_served: 512 << 20,
-                stored_bytes: 512 << 20,
-                capacity_bytes: 1 << 30,
-                ..Default::default()
-            }),
-            resources: ResourceUsage {
-                uptime_ms: 11_000,
-                memory_rss_bytes: 37_613_659,
-                cpu_percent: 0.9,
-                host_memory_used_bytes: 23 << 30,
-                host_memory_total_bytes: 46 << 30,
-                host_cpu_percent: 11.3,
-            },
-        });
-        let lines = drawn(&app, 60, 20);
-        let said = joined(&lines);
-        assert!(said.contains("命中率 75.0%"), "{said}");
-        assert!(said.contains("512 MiB / 1 GiB"), "{said}");
-        assert!(said.contains("进程 CPU 0.9%"), "{said}");
-        assert!(said.contains("内存 35.9 MiB"), "{said}");
-        assert!(said.contains("主机 CPU 11.3%"), "{said}");
-        assert!(said.contains("内存 23 / 46 GiB"), "{said}");
-        // The mount on the host gets what is left for what FUSE has to say of itself.
-        assert!(
-            said.contains("未挂载，默认挂到 /tmp/x-disk-tui-scratch/host"),
-            "{said}"
-        );
-        assert!(said.contains("Startup Security Utility"), "{said}");
-        // Every row inside a block ends with the block's edge: nothing ran past it.
-        for (at, line) in lines.iter().enumerate() {
-            if line.is_empty() || at < 2 || at == 19 {
-                continue;
-            }
-            assert!(
-                line.ends_with('│') || line.ends_with('┘') || line.ends_with('┐'),
-                "row {at} runs past its block: {lines:#?}"
-            );
-        }
-    }
-
-    /// A line is broken at a space where there is one to break at, and wherever the room runs
-    /// out otherwise; a character two cells wide takes two.
-    #[test]
-    fn a_line_is_broken_where_a_space_is_and_where_the_room_runs_out() {
-        assert_eq!(wrapped("", 10), [""]);
-        assert_eq!(wrapped("one two three", 9), ["one two", "three"]);
-        // The space at the end of a row is not carried to the next one.
-        assert_eq!(wrapped("one two three", 7), ["one two", "three"]);
-        assert_eq!(wrapped("abcdefghij", 4), ["abcd", "efgh", "ij"]);
-        assert_eq!(wrapped("a bcd efgh", 4), ["a", "bcd", "efgh"]);
-        assert_eq!(wrapped("中文日志", 6), ["中文日", "志"]);
-        assert_eq!(wrapped("x 中文 y", 5), ["x", "中文", "y"]);
-        assert_eq!(wrapped(" a ", 4), [" a"]);
-        assert_eq!(wrapped("  ", 4), [""]);
-    }
-
-    /// However long the lines of the log are, its end is what is shown.
-    #[test]
-    fn the_end_of_the_log_is_shown_however_long_its_lines_are() {
-        let mut app = ready();
-        app.tab = Tab::Logs;
-        let long = "much too long to fit on a row of the log, and so it goes on and on. ".repeat(3);
-        for at in 0..200 {
-            app.logs.note(format!("{at} {long}"));
-        }
-        app.logs.note("the last of it");
-        let lines = drawn(&app, 60, 20);
-        let said = joined(&lines);
-        assert!(said.contains("日志 (201)"), "{said}");
-        // The block of the log ends one row above the row of the keys.
-        assert!(lines[17].contains("the last of it"), "{lines:#?}");
-        assert!(lines[17].trim_end().ends_with('│'), "{lines:#?}");
-        // The line before it, broken over four rows, each as wide as the room.
-        assert!(lines[13].contains("199 much too long"), "{lines:#?}");
-        assert!(lines[14].starts_with("│goes on and on."), "{lines:#?}");
-        assert!(lines[18].starts_with('└'), "{lines:#?}");
-    }
-
-    /// The help says what there is to press, over whatever was drawn.
-    #[test]
-    fn the_help_says_what_there_is_to_press() {
-        let mut app = ready();
-        app.help = true;
-        let said = joined(&drawn(&app, 80, 24));
-        assert!(said.contains("帮助"), "{said}");
-        assert!(said.contains("Ctrl+R"), "{said}");
-        assert!(said.contains("退出"), "{said}");
-        // Only the pages there are said, not the keys of those still to come.
-        assert!(said.contains("1/6, Tab, 左右键"), "{said}");
-    }
-}
+mod tests;

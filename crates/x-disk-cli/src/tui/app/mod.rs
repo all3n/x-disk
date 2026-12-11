@@ -6,13 +6,18 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use x_disk_spec::{
-    CredentialEvent, CredentialState, HealthResponse, LocalMountStatus, MetricsSnapshot, MountInfo,
+    CredentialEvent, CredentialState, DriverSchemaDescriptor, HealthResponse, LocalMountState,
+    LocalMountStatus, LocalMountVia, MetricsSnapshot, MountConfigSnapshot, MountInfo,
+    SecretListResponse, StartLocalMountRequest,
 };
 
+use super::form::{Form, Written};
 use super::format;
 use super::input::TextField;
 use super::log_buffer::LogBuffer;
-use super::message::{again_after, Effects, Lane, Message, Outcome, StreamCommand, Task};
+use super::message::{
+    again_after, Effects, Lane, Message, MountToSend, Outcome, StreamCommand, Task,
+};
 use crate::client::ClientError;
 use crate::ClientOpts;
 
@@ -29,21 +34,39 @@ const SNAPSHOTS: usize = 60;
 /// What the server says when it takes no token of the console's: it wants another one.
 const NO_TOKEN_TAKEN: &str = "服务端要求令牌，它没有接受现在这个";
 
+/// The most mounts the overview lists before the rest are only counted.
+pub(crate) const LISTED: usize = 6;
+
+/// How long a drive is given to say whether it takes the credentials it was just given
+/// (`vfs-semantics.md`, section 15).
+const ANSWER_WITHIN: Duration = Duration::from_secs(20);
+
+/// How often the mount on the host is looked at while it is mounting.
+const HOST_LOOK: Duration = Duration::from_secs(1);
+
+/// Where the keys can go in the form of a mount.
+const PATH: usize = 0;
+const DRIVER_ID: usize = 1;
+const PROXY: usize = 2;
+const FIRST_CONFIG: usize = 3;
+
 /// The pages of the console, each behind its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tab {
     Overview,
+    Mounts,
     Logs,
 }
 
 impl Tab {
     /// The pages, in the order of their keys.
-    pub(super) const ALL: [Self; 2] = [Self::Overview, Self::Logs];
+    pub(super) const ALL: [Self; 3] = [Self::Overview, Self::Mounts, Self::Logs];
 
     /// The key that opens the page.
     pub(crate) fn key(self) -> char {
         match self {
             Self::Overview => '1',
+            Self::Mounts => '2',
             Self::Logs => '6',
         }
     }
@@ -56,6 +79,7 @@ impl Tab {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Overview => "总览",
+            Self::Mounts => "挂载",
             Self::Logs => "日志",
         }
     }
@@ -91,8 +115,16 @@ impl Tab {
     /// What the page takes, for the line at the bottom of the screen.
     pub(crate) fn hints(self) -> Vec<String> {
         let mut hints = Vec::new();
-        if self == Self::Overview {
-            hints.push("r 刷新".to_string());
+        match self {
+            Self::Overview => {
+                hints.extend(["↑↓ 选择", "Enter 查看", "r 刷新"].map(String::from));
+            }
+            Self::Mounts => {
+                hints.extend(
+                    ["↑↓ 选择", "Enter 查看/编辑", "a 新增", "d 删除", "r 刷新"].map(String::from),
+                );
+            }
+            Self::Logs => {}
         }
         hints.push(format!("{} 页签", Self::page_keys()));
         hints.extend(["? 帮助", "q 退出"].map(String::from));
@@ -108,7 +140,23 @@ impl Lane {
             Self::Health => "读取健康状态",
             Self::Mounts => "读取挂载",
             Self::LocalMount => "读取本地挂载状态",
+            Self::Schemas => "读取驱动列表",
+            Self::Config => "读取挂载配置",
+            Self::Secrets => "读取密钥列表",
+            Self::Save => "保存挂载",
+            Self::Delete => "删除挂载",
+            Self::HostStart => "挂载到本地目录",
+            Self::HostStop => "停止本地挂载",
         }
+    }
+
+    /// Whether the user set the request in motion from a form or a confirmation. When it
+    /// fails, that stays said until it is seen to; a reading is asked for again with `r`.
+    fn is_work(self) -> bool {
+        matches!(
+            self,
+            Self::Save | Self::Delete | Self::HostStart | Self::HostStop
+        )
     }
 }
 
@@ -193,6 +241,296 @@ pub(crate) enum Stream {
     Retry { at: Instant },
 }
 
+/// What is open over the page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) enum Overlay {
+    #[default]
+    Nothing,
+    /// A mount is being written: a new one, or one that is there to be changed.
+    Mount(MountForm),
+    /// The mount at the path is about to be deleted.
+    Deleting(String),
+    /// The server's namespace is being asked for on a directory of the host.
+    Host(HostForm),
+    /// The mount on the host is about to be stopped.
+    StoppingHost,
+}
+
+/// A mount as it is being written on the screen.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MountForm {
+    /// The drive, as one of the server's schemas, once it is picked: before that the drives
+    /// are listed to be picked from.
+    pub(crate) kind: Option<usize>,
+    /// The row of that list that is picked.
+    pub(crate) picked: usize,
+    pub(crate) path: TextField,
+    /// What the server is to call the drive, when it is not to make up a name.
+    pub(crate) driver_id: TextField,
+    /// The proxy the mount goes through, for a drive that can go through one.
+    pub(crate) proxy: Option<TextField>,
+    pub(crate) config: Form,
+    /// The mount as it is, when it is one that is there already.
+    pub(crate) existing: Option<Existing>,
+    /// Which field the keys go to.
+    pub(crate) focus: usize,
+    /// What is wrong with what was written, here or by the server.
+    pub(crate) wrong: Option<String>,
+}
+
+/// A mount that is there already, as the form is to change it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Existing {
+    pub(crate) mount_path: String,
+    /// The drive refused the credentials it was given: what is written is a new authorization.
+    pub(crate) refused: Option<String>,
+}
+
+impl MountForm {
+    /// The fields the keys can go to, in the order Tab goes through them. A mount that is
+    /// there already keeps its path.
+    pub(crate) fn stops(&self) -> Vec<usize> {
+        let mut stops = Vec::new();
+        if self.existing.is_none() {
+            stops.push(PATH);
+        }
+        stops.push(DRIVER_ID);
+        if self.proxy.is_some() {
+            stops.push(PROXY);
+        }
+        stops.extend(FIRST_CONFIG..FIRST_CONFIG + self.config.len());
+        stops
+    }
+
+    fn stop_moved(&self, stop: usize, way: isize) -> usize {
+        let stops = self.stops();
+        let at = stops.iter().position(|said| *said == stop).unwrap_or(0) as isize;
+        stops[(at + way).rem_euclid(stops.len().max(1) as isize) as usize]
+    }
+
+    /// Gives a key to the field that has the keys; `false` when the key is not the field's to
+    /// take.
+    pub(crate) fn take(&mut self, key: KeyEvent) -> bool {
+        match self.focus {
+            PATH => self.path.take(key),
+            DRIVER_ID => self.driver_id.take(key),
+            PROXY => self.proxy.as_mut().is_some_and(|proxy| proxy.take(key)),
+            at => self.config.take(at - FIRST_CONFIG, key),
+        }
+    }
+
+    /// What the field at `stop` is called on the screen.
+    pub(crate) fn label(&self, stop: usize) -> String {
+        match stop {
+            PATH => "挂载路径".to_string(),
+            DRIVER_ID => "驱动标识".to_string(),
+            PROXY => "代理".to_string(),
+            at => self.config.field(at - FIRST_CONFIG).name.clone(),
+        }
+    }
+
+    /// What is written in the field at `stop`, for a field that is written into: the text as
+    /// it shows in `width` cells, and the column the cursor is at in it.
+    pub(crate) fn shown(&self, stop: usize, width: u16) -> Option<(String, u16)> {
+        self.text_at(stop).map(|text| text.shown(width))
+    }
+
+    fn text_at(&self, stop: usize) -> Option<&TextField> {
+        match stop {
+            PATH => Some(&self.path),
+            DRIVER_ID => Some(&self.driver_id),
+            PROXY => self.proxy.as_ref(),
+            at => self.config.written(at - FIRST_CONFIG).text(),
+        }
+    }
+
+    /// What the field at `stop` shows, for a field that is not written into.
+    pub(crate) fn mark_shown(&self, stop: usize) -> Option<String> {
+        (stop >= FIRST_CONFIG)
+            .then(|| self.config.shown(stop - FIRST_CONFIG))
+            .flatten()
+    }
+
+    /// What is to be known of the field at `stop`: that it has to be filled, or that the
+    /// server keeps what it has while it is left empty.
+    pub(crate) fn mark(&self, stop: usize) -> &'static str {
+        match stop {
+            PATH => "必填",
+            DRIVER_ID | PROXY => "可留空",
+            at => {
+                let field = self.config.field(at - FIRST_CONFIG);
+                if field.kept {
+                    "已保存，留空不变"
+                } else if field.required {
+                    "必填"
+                } else {
+                    "可留空"
+                }
+            }
+        }
+    }
+
+    /// What the schema says the field at `stop` is for, when it says anything.
+    pub(crate) fn said(&self, stop: usize) -> Option<String> {
+        if stop < FIRST_CONFIG {
+            return match stop {
+                PATH => Some("以 / 开头的挂载路径，例如 /docs"),
+                DRIVER_ID => Some("留空则由服务端起名"),
+                _ => Some("留空则不经过代理"),
+            }
+            .map(str::to_string);
+        }
+        let at = stop - FIRST_CONFIG;
+        let field = self.config.field(at);
+        // What the server keeps of a field is not said again; that leaving it empty keeps it
+        // is.
+        let kept = if field.kept {
+            "；已加密保存，留空保持不变"
+        } else {
+            ""
+        };
+        // A field shows a credential as stars, a reference to a secret of the server's among
+        // them: the reference is no secret, and says here which one it is.
+        let refers = match self.config.written(at) {
+            Written::Text(text) if field.kind.is_secret() => text
+                .value()
+                .trim()
+                .starts_with("secret://")
+                .then(|| format!("；现在是 {}", text.value().trim())),
+            _ => None,
+        };
+        let mut said = field.description.clone().or_else(|| {
+            field.kind.is_secret().then(|| {
+                "填凭据的值，或填 secret://<key> 引用服务端保存的密钥；Ctrl+Y 从列表里选"
+                    .to_string()
+            })
+        });
+        if let Some(refers) = refers {
+            said = Some(match said {
+                Some(said) => format!("{said}{refers}"),
+                None => refers.trim_start_matches('；').to_string(),
+            });
+        }
+        said.map(|said| format!("{said}{kept}"))
+    }
+}
+
+/// The server's namespace on a directory of the host, as it is being asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HostForm {
+    pub(crate) target: TextField,
+    /// The ways the mount can go, as the server says, and which of them is chosen.
+    pub(crate) vias: Vec<LocalMountVia>,
+    pub(crate) via: usize,
+    pub(crate) read_only: bool,
+    pub(crate) allow_other: bool,
+    /// Whether the host has FUSE, as the server last said.
+    pub(crate) fuse_ready: bool,
+    pub(crate) focus: usize,
+    pub(crate) wrong: Option<String>,
+}
+
+const HOST_TARGET: usize = 0;
+const HOST_VIA: usize = 1;
+const HOST_READ_ONLY: usize = 2;
+const HOST_ALLOW_OTHER: usize = 3;
+
+impl HostForm {
+    /// Whether letting other users in can be asked for: only a mount through FUSE takes it
+    /// (`vfs-semantics.md`, section 17).
+    fn takes_allow_other(&self) -> bool {
+        match self.vias.get(self.via) {
+            Some(LocalMountVia::Fuse) => true,
+            Some(LocalMountVia::Auto) => self.fuse_ready,
+            _ => false,
+        }
+    }
+
+    /// The fields the keys can go to, in the order Tab goes through them.
+    pub(crate) fn stops(&self) -> Vec<usize> {
+        let mut stops = vec![HOST_TARGET, HOST_VIA, HOST_READ_ONLY];
+        if self.takes_allow_other() {
+            stops.push(HOST_ALLOW_OTHER);
+        }
+        stops
+    }
+
+    fn stop_moved(&self, way: isize) -> usize {
+        let stops = self.stops();
+        let at = stops
+            .iter()
+            .position(|said| *said == self.focus)
+            .unwrap_or(0) as isize;
+        stops[(at + way).rem_euclid(stops.len() as isize) as usize]
+    }
+
+    /// Gives a key to the field that has the keys.
+    pub(crate) fn take(&mut self, key: KeyEvent) {
+        let count = self.vias.len().max(1);
+        match (self.focus, key.code) {
+            (HOST_TARGET, _) => {
+                self.target.take(key);
+            }
+            (HOST_VIA, KeyCode::Char(' ') | KeyCode::Right | KeyCode::Down) => {
+                self.via = (self.via + 1).rem_euclid(count);
+            }
+            (HOST_VIA, KeyCode::Left | KeyCode::Up) => {
+                self.via = (self.via as isize - 1).rem_euclid(count as isize) as usize;
+            }
+            (HOST_READ_ONLY, KeyCode::Char(' ')) => self.read_only = !self.read_only,
+            (HOST_ALLOW_OTHER, KeyCode::Char(' ')) => self.allow_other = !self.allow_other,
+            _ => {}
+        }
+    }
+
+    /// What the field at `stop` is called on the screen.
+    pub(crate) fn label(&self, stop: usize) -> &'static str {
+        match stop {
+            HOST_TARGET => "目标目录",
+            HOST_VIA => "路线",
+            HOST_READ_ONLY => "只读",
+            _ => "允许其他用户",
+        }
+    }
+
+    /// What the field at `stop` shows, for a field that is not written into.
+    pub(crate) fn mark_shown(&self, stop: usize) -> Option<String> {
+        match stop {
+            HOST_VIA => Some(format!(
+                "<{}>",
+                self.vias
+                    .get(self.via)
+                    .map_or_else(String::new, |via| format!("{via:?}").to_lowercase())
+            )),
+            HOST_READ_ONLY => Some(checked(self.read_only)),
+            HOST_ALLOW_OTHER => Some(checked(self.allow_other)),
+            _ => None,
+        }
+    }
+
+    /// What the field at `stop` is for.
+    pub(crate) fn said(&self, stop: usize) -> Option<&str> {
+        match stop {
+            HOST_TARGET => Some("留空则用服务端的默认目录；不存在会创建，存在则须为空"),
+            HOST_VIA => Some("auto 由服务端挑一条可用的路线"),
+            HOST_ALLOW_OTHER => Some("只对 FUSE 路线有效"),
+            _ => None,
+        }
+    }
+}
+
+fn checked(on: bool) -> String {
+    if on { "[x]" } else { "[ ]" }.to_string()
+}
+
+/// A secret of the server's is being picked, to fill the field at `stop` of the form that is
+/// open with a reference to it; `picked` is the row of the list that is picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Picking {
+    pub(crate) stop: usize,
+    pub(crate) picked: usize,
+}
+
 /// A message at the bottom of the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Note {
@@ -203,6 +541,24 @@ pub(crate) struct Note {
     /// When it goes away on its own; `None` to stay until Esc.
     pub(crate) until: Option<Instant>,
     pub(crate) failed: bool,
+}
+
+/// A mount was given new credentials, and its drive has not said yet whether it takes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Authorizing {
+    mount_path: String,
+    until: Instant,
+}
+
+/// What a mount was sent as: it is said so when the server has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Sent {
+    /// A mount that was not there.
+    New,
+    /// A change to one that is there.
+    Changed,
+    /// New credentials for one whose drive refused them: the drive is waited for after.
+    Authorized,
 }
 
 /// The console: all of its state, and nothing of the terminal or the server.
@@ -230,6 +586,27 @@ pub(crate) struct App {
     pub(crate) local: Option<LocalMountStatus>,
     pub(crate) metrics: Metrics,
     pub(crate) logs: LogBuffer,
+    /// The row that is picked on the page.
+    pub(crate) picked: usize,
+    /// What is open over the page.
+    pub(crate) overlay: Overlay,
+    /// The drives the server can build, with what each asks for.
+    pub(crate) schemas: Vec<DriverSchemaDescriptor>,
+    schemas_read: bool,
+    /// The keys of the secrets the server keeps, once they are read.
+    pub(crate) secrets: Option<SecretListResponse>,
+    /// A secret of the server's is being picked, to fill the field of the form that has the
+    /// keys with a reference to it.
+    pub(crate) picking: Option<Picking>,
+    authorizing: Option<Authorizing>,
+    /// What the user asked for and the server has not answered yet, and what it is.
+    pub(crate) working: Option<(Lane, String)>,
+    /// A mount is on its way to the server, and as what.
+    sent: Option<Sent>,
+    /// When the mount on the host is looked at again, while it is mounting.
+    next_host_look: Option<Instant>,
+    /// A mount's configuration came back before the schemas the form is made from did.
+    pending_config: Option<MountConfigSnapshot>,
     now: Instant,
     next_id: u64,
     /// What each request still out was for.
@@ -265,6 +642,17 @@ impl App {
             local: None,
             metrics: Metrics::default(),
             logs,
+            picked: 0,
+            overlay: Overlay::Nothing,
+            schemas: Vec::new(),
+            schemas_read: false,
+            secrets: None,
+            picking: None,
+            authorizing: None,
+            working: None,
+            sent: None,
+            next_host_look: None,
+            pending_config: None,
             now: Instant::now(),
             next_id: 0,
             pending: HashMap::new(),
@@ -331,13 +719,10 @@ impl App {
             }
             Message::StreamEnded { generation, why } => self.stream_ended(generation, why),
         }
+        // A row that is not there any more is not picked.
+        let rows = self.pickable();
+        self.picked = self.picked.min(rows.saturating_sub(1));
         std::mem::take(&mut self.effects)
-    }
-
-    /// Whether the console is out for the stream: opening it, or on it. What a stream it has
-    /// dropped still had to say is not news.
-    fn following(&self) -> bool {
-        matches!(self.stream, Stream::Opening | Stream::Open)
     }
 
     /// The mounts as the console lists them: the ones to see to first come first.
@@ -359,6 +744,41 @@ impl App {
         mounts
     }
 
+    /// The mount that is picked on the page of the mounts.
+    pub(crate) fn picked_mount(&self) -> Option<MountInfo> {
+        if self.tab != Tab::Mounts {
+            return None;
+        }
+        self.mounts_to_see_to()
+            .get(self.picked)
+            .map(|mount| (*mount).clone())
+    }
+
+    /// Whether the mount on the host is there to be asked for: the server was asked, and it
+    /// says its host can mount.
+    pub(crate) fn host_can_be_asked(&self) -> bool {
+        self.local.as_ref().is_some_and(|local| local.supported)
+    }
+
+    /// Whether the mount on the host is the row that is picked on the overview: it comes after
+    /// the mounts that are listed.
+    pub(crate) fn host_is_picked(&self) -> bool {
+        self.tab == Tab::Overview
+            && self.picked == self.mounts_to_see_to().len().min(LISTED)
+            && self.host_can_be_asked()
+    }
+
+    /// How many rows there are to pick on the page.
+    pub(crate) fn pickable(&self) -> usize {
+        match self.tab {
+            Tab::Overview => {
+                self.mounts_to_see_to().len().min(LISTED) + usize::from(self.host_can_be_asked())
+            }
+            Tab::Mounts => self.mounts.len(),
+            Tab::Logs => 0,
+        }
+    }
+
     /// Asks the server whether it is there. Nothing asked before is waited for any more.
     fn probe(&mut self) {
         self.screen = Screen::Connecting;
@@ -375,6 +795,21 @@ impl App {
         self.effects.tasks.push((id, task));
     }
 
+    /// Has the server do `task`, and says what is on its way until it is answered. What
+    /// failed of the same thing before is not said over the new attempt.
+    fn work(&mut self, task: Task, said: &str) {
+        let lane = task.lane();
+        if self
+            .note
+            .as_ref()
+            .is_some_and(|note| note.failed && note.head == lane.asking())
+        {
+            self.note = None;
+        }
+        self.working = Some((lane, said.to_string()));
+        self.ask(task);
+    }
+
     /// Reads what the page shows again.
     fn refresh(&mut self) {
         match self.tab {
@@ -383,8 +818,21 @@ impl App {
                 self.ask(Task::Mounts);
                 self.ask(Task::LocalMount);
             }
+            Tab::Mounts => {
+                self.ask(Task::Mounts);
+                // The forms are made from these: read them the once.
+                if !self.schemas_read {
+                    self.ask(Task::Schemas);
+                }
+            }
             Tab::Logs => {}
         }
+    }
+
+    /// Whether the console is out for the stream: opening it, or on it. What a stream it has
+    /// dropped still had to say is not news.
+    fn following(&self) -> bool {
+        matches!(self.stream, Stream::Opening | Stream::Open)
     }
 
     fn key(&mut self, key: KeyEvent) {
@@ -410,15 +858,62 @@ impl App {
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
-            if key.code == KeyCode::Char('r') {
-                self.open_stream();
+            if key.code == KeyCode::Char('y') {
+                self.pick_secret();
+                return;
+            }
+            // With Ctrl held, the stream is opened again where nothing is written; where
+            // something is, the keys are the field's, as `Ctrl+U` is.
+            if self.overlay == Overlay::Nothing {
+                if key.code == KeyCode::Char('r') {
+                    self.open_stream();
+                }
+                return;
+            }
+        }
+        if self.picking.is_some() {
+            self.picker_key(key);
+            return;
+        }
+        if let Overlay::Mount(_) = self.overlay {
+            self.mount_key(key);
+            return;
+        }
+        if let Overlay::Host(_) = self.overlay {
+            self.host_key(key);
+            return;
+        }
+        if matches!(self.overlay, Overlay::Deleting(_)) {
+            match key.code {
+                // Only Enter takes the mount away: `d` was pressed once already.
+                KeyCode::Enter => self.delete_mount(),
+                KeyCode::Esc => self.overlay = Overlay::Nothing,
+                _ => {}
             }
             return;
         }
+        if matches!(self.overlay, Overlay::StoppingHost) {
+            match key.code {
+                KeyCode::Enter => self.stop_host(),
+                KeyCode::Esc => self.overlay = Overlay::Nothing,
+                _ => {}
+            }
+            return;
+        }
+        self.page_key(key);
+    }
+
+    fn page_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') => self.effects.quit = true,
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('r') => self.refresh(),
+            // On the page of the mounts a mount is added, and one is taken away.
+            KeyCode::Char('a') if self.tab == Tab::Mounts => self.new_mount(),
+            KeyCode::Char('d') if self.tab == Tab::Mounts => self.ask_delete(),
+            KeyCode::Up | KeyCode::Char('k') => self.pick_moved(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.pick_moved(1),
+            KeyCode::Enter => self.open_picked(),
             KeyCode::Char(typed) => {
                 if let Some(tab) = Tab::behind(typed) {
                     self.tab = tab;
@@ -438,6 +933,470 @@ impl App {
                 self.refresh();
             }
             KeyCode::Esc => self.note = None,
+            _ => {}
+        }
+    }
+
+    fn pick_moved(&mut self, way: i64) {
+        let rows = self.pickable() as i64;
+        self.picked = (self.picked as i64 + way).rem_euclid(rows.max(1)) as usize;
+    }
+
+    /// What Enter does to the row that is picked: a mount is opened to be seen to, and the
+    /// mount on the host is asked for, or stopped.
+    fn open_picked(&mut self) {
+        let listed = match self.tab {
+            Tab::Overview => LISTED,
+            _ => usize::MAX,
+        };
+        if self.picked < listed {
+            if let Some(path) = self
+                .mounts_to_see_to()
+                .get(self.picked)
+                .map(|mount| mount.mount_path.clone())
+            {
+                self.edit_mount(path);
+                return;
+            }
+        }
+        if self.tab == Tab::Overview && self.host_can_be_asked() {
+            self.open_host();
+        }
+    }
+
+    /// Opens a new mount to be written, starting with which drive it is.
+    fn new_mount(&mut self) {
+        if !self.schemas_read {
+            self.ask(Task::Schemas);
+        }
+        self.overlay = Overlay::Mount(MountForm {
+            kind: None,
+            picked: 0,
+            // The path grows after the slash.
+            path: TextField::new("/", false),
+            driver_id: TextField::default(),
+            proxy: None,
+            config: Form::default(),
+            existing: None,
+            focus: PATH,
+            wrong: None,
+        });
+    }
+
+    fn ask_delete(&mut self) {
+        let picked = self.picked_mount().map(|mount| mount.mount_path.clone());
+        if let Some(path) = picked {
+            self.overlay = Overlay::Deleting(path);
+        }
+    }
+
+    fn delete_mount(&mut self) {
+        if self.busy_with(Lane::Delete) {
+            return;
+        }
+        if let Overlay::Deleting(path) = std::mem::take(&mut self.overlay) {
+            self.work(Task::DeleteMount(path.clone()), "删除挂载…");
+            self.picked = self.picked.min(self.mounts.len().saturating_sub(1));
+        }
+    }
+
+    /// Opens the mount at `path` to be changed: what the server kept of it is read first.
+    fn edit_mount(&mut self, path: String) {
+        if !self.schemas_read {
+            self.ask(Task::Schemas);
+        }
+        self.work(Task::Config(path.clone()), "读取挂载配置…");
+    }
+
+    /// The form of a mount that is there already, from what the server kept of it.
+    fn edit_form(&mut self, kept: MountConfigSnapshot) {
+        let Some(kind) = self
+            .schemas
+            .iter()
+            .position(|schema| schema.kind == kept.driver_kind)
+        else {
+            return self.stayed(format!(
+                "{} 的驱动（{}）不在服务端的列表里，改不了",
+                kept.mount_path,
+                tag(kept.driver_kind)
+            ));
+        };
+        let mut config = Form::of(&self.schemas[kind].config_schema);
+        config.fill(&kept.config);
+        config.kept(&kept.redacted_secret_fields);
+        // The drive refused the credentials: what is written is a new authorization.
+        let refused = self
+            .mounts
+            .iter()
+            .find(|mount| mount.mount_path == kept.mount_path)
+            .and_then(|mount| mount.credential.as_ref())
+            .filter(|credential| credential.state == CredentialState::Expired)
+            .and_then(|credential| credential.reason.clone());
+        let first_credential = config
+            .fields
+            .iter()
+            .position(|field| field.kept && field.kind.is_secret())
+            .map_or(DRIVER_ID, |at| FIRST_CONFIG + at);
+        let focused = if refused.is_some() {
+            first_credential
+        } else {
+            DRIVER_ID
+        };
+        self.overlay = Overlay::Mount(MountForm {
+            kind: Some(kind),
+            picked: 0,
+            path: TextField::new(kept.mount_path.clone(), false),
+            driver_id: TextField::new(kept.driver_id.clone(), false),
+            proxy: self.schemas[kind]
+                .supports_proxy
+                .then(|| TextField::new(kept.proxy_id.clone().unwrap_or_default(), false)),
+            config,
+            existing: Some(Existing {
+                mount_path: kept.mount_path.clone(),
+                refused,
+            }),
+            // A mount that is there keeps its path: the name of its drive is where it starts,
+            // unless the drive refused its credentials: then the first of them is.
+            focus: focused,
+            wrong: None,
+        });
+    }
+
+    fn mount_key(&mut self, key: KeyEvent) {
+        enum Act {
+            Leave,
+            Move(i64),
+            Choose,
+            Next,
+            Before,
+            Save,
+            Write(KeyEvent),
+        }
+        let listed = self.schemas.len() as i64;
+        let picking = matches!(&self.overlay, Overlay::Mount(form) if form.kind.is_none());
+        let act = match key.code {
+            KeyCode::Esc => Act::Leave,
+            _ if picking => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => Act::Move(-1),
+                KeyCode::Down | KeyCode::Char('j') => Act::Move(1),
+                KeyCode::Enter => Act::Choose,
+                _ => return,
+            },
+            KeyCode::Tab => Act::Next,
+            KeyCode::BackTab => Act::Before,
+            KeyCode::Enter => Act::Save,
+            _ => Act::Write(key),
+        };
+        match act {
+            Act::Leave => self.overlay = Overlay::Nothing,
+            Act::Move(way) => {
+                if let Overlay::Mount(form) = &mut self.overlay {
+                    form.picked = (form.picked as i64 + way).rem_euclid(listed.max(1)) as usize;
+                }
+            }
+            Act::Choose => {
+                let schema = match &self.overlay {
+                    Overlay::Mount(form) => self.schemas.get(form.picked).cloned(),
+                    _ => None,
+                };
+                if let (Overlay::Mount(form), Some(schema)) = (&mut self.overlay, schema) {
+                    form.kind = Some(form.picked);
+                    form.config = Form::of(&schema.config_schema);
+                    form.proxy = schema.supports_proxy.then(|| TextField::new("", false));
+                    form.focus = PATH;
+                }
+            }
+            Act::Next => {
+                if let Overlay::Mount(form) = &mut self.overlay {
+                    form.focus = form.stop_moved(form.focus, 1);
+                }
+            }
+            Act::Before => {
+                if let Overlay::Mount(form) = &mut self.overlay {
+                    form.focus = form.stop_moved(form.focus, -1);
+                }
+            }
+            Act::Save => self.save_mount(),
+            Act::Write(key) => {
+                if let Overlay::Mount(form) = &mut self.overlay {
+                    form.wrong = None;
+                    form.take(key);
+                }
+            }
+        }
+    }
+
+    /// Whether what the user set in motion on the lane is on its way: it is not set in
+    /// motion again until the server has answered.
+    fn busy_with(&self, lane: Lane) -> bool {
+        self.working.as_ref().is_some_and(|(busy, _)| *busy == lane)
+    }
+
+    /// Sends the mount as it was written, once what was written will do.
+    fn save_mount(&mut self) {
+        if self.busy_with(Lane::Save) {
+            return;
+        }
+        let Overlay::Mount(form) = &self.overlay else {
+            return;
+        };
+        let Some(kind) = form.kind else {
+            return;
+        };
+        let written = form.path.value().trim().to_string();
+        let existing = form.existing.clone();
+        let wrong = if existing.is_none() && !path_will_do(&written) {
+            Some("挂载路径要以 / 开头，不以 / 结尾，中间不含 //、. 或 ..".to_string())
+        } else {
+            form.config.wrong()
+        };
+        let Overlay::Mount(form) = &mut self.overlay else {
+            return;
+        };
+        let Some(wrong) = wrong else {
+            form.wrong = None;
+            let mut config = form.config.config();
+            config.insert("kind".to_string(), tag(self.schemas[kind].kind).into());
+            let said = |text: &TextField| {
+                let said = text.value().trim();
+                (!said.is_empty()).then(|| said.to_string())
+            };
+            let mount = MountToSend {
+                mount_path: existing
+                    .as_ref()
+                    .map_or_else(|| written.clone(), |existing| existing.mount_path.clone()),
+                driver_id: said(&form.driver_id),
+                proxy_id: form.proxy.as_ref().and_then(said),
+                config,
+                exists: existing.is_some(),
+            };
+            self.sent = Some(match &existing {
+                Some(existing) if existing.refused.is_some() => Sent::Authorized,
+                Some(_) => Sent::Changed,
+                None => Sent::New,
+            });
+            self.work(Task::Save(mount), "保存挂载…");
+            return;
+        };
+        form.wrong = Some(wrong);
+    }
+
+    /// The mount that was sent is there, as the server says of it. The form it was sent from
+    /// closes, if it is still open: the console does not wait for the server with it, and
+    /// another may have been opened since.
+    fn saved(&mut self, mount: &MountInfo) {
+        let path = mount.mount_path.as_str();
+        let its_form = match &self.overlay {
+            Overlay::Mount(form) => form.existing.as_ref().map_or_else(
+                || form.path.value().trim() == path,
+                |existing| existing.mount_path == path,
+            ),
+            _ => false,
+        };
+        if its_form {
+            self.overlay = Overlay::Nothing;
+        }
+        match self.sent.take() {
+            Some(Sent::Authorized) => {
+                self.authorizing = Some(Authorizing {
+                    mount_path: path.to_string(),
+                    until: self.now + ANSWER_WITHIN,
+                });
+                self.remark(format!("已保存 {path} 的新凭据，等网盘的答复"));
+            }
+            Some(Sent::Changed) => self.remark(format!("已更新挂载 {path}")),
+            Some(Sent::New) => self.remark(format!("已挂载 {path}")),
+            _ => {}
+        }
+        self.refresh();
+    }
+
+    /// Offers the secrets the server keeps, to fill the field that has the keys with a
+    /// reference to one of them.
+    fn pick_secret(&mut self) {
+        let Overlay::Mount(form) = &self.overlay else {
+            return;
+        };
+        // The secrets are offered already.
+        if self.picking.is_some() {
+            return;
+        }
+        let stop = form.focus;
+        if stop < FIRST_CONFIG || !form.config.takes_secret(stop - FIRST_CONFIG) {
+            return;
+        }
+        // Without a database the server keeps no secrets (`vfs-semantics.md`, section 7).
+        if self
+            .health
+            .as_ref()
+            .and_then(|health| health.database_kind)
+            .is_none()
+        {
+            self.remark("服务端没有配置数据库，没有密钥可引用");
+            return;
+        }
+        // The keys are read, and there is none: an empty list has nothing to offer.
+        if self
+            .secrets
+            .as_ref()
+            .is_some_and(|secrets| secrets.secrets.is_empty())
+        {
+            self.remark("服务端还没有保存密钥");
+            return;
+        }
+        self.picking = Some(Picking { stop, picked: 0 });
+        if self.secrets.is_none() {
+            self.work(Task::Secrets, "读取密钥列表…");
+        }
+    }
+
+    fn picker_key(&mut self, key: KeyEvent) {
+        let Some(picking) = self.picking.as_mut() else {
+            return;
+        };
+        let secrets = self
+            .secrets
+            .as_ref()
+            .map_or(0, |secrets| secrets.secrets.len());
+        match key.code {
+            KeyCode::Esc => self.picking = None,
+            // Nothing is there to be picked until the keys are read.
+            _ if self.secrets.is_none() => {}
+            KeyCode::Up | KeyCode::Char('k') => picking.picked = picking.picked.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                picking.picked = (picking.picked + 1).min(secrets.saturating_sub(1))
+            }
+            KeyCode::Enter => {
+                let key = self
+                    .secrets
+                    .as_ref()
+                    .and_then(|secrets| secrets.secrets.get(picking.picked))
+                    .map(|secret| secret.key.clone());
+                // The row the keys are on is the one that is filled in, when there is one.
+                if let Some(key) = key {
+                    let stop = picking.stop;
+                    self.picking = None;
+                    if let Overlay::Mount(form) = &mut self.overlay {
+                        form.config.refer_to(stop - FIRST_CONFIG, &key);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn took_secrets(&mut self, secrets: SecretListResponse) {
+        // The keys are in, and there is none: what was opened to pick from is closed.
+        let none = secrets.secrets.is_empty();
+        self.secrets = Some(secrets);
+        if none && self.picking.take().is_some() {
+            self.remark("服务端还没有保存密钥");
+        }
+    }
+
+    /// Asks for the server's namespace on a directory of its host, or to stop the one there is.
+    fn open_host(&mut self) {
+        let Some(local) = self.local.clone() else {
+            return;
+        };
+        match local.state {
+            LocalMountState::Mounted => self.overlay = Overlay::StoppingHost,
+            LocalMountState::Mounting => {}
+            LocalMountState::Unmounted | LocalMountState::Error => {
+                let vias = if local.supported_vias.is_empty() {
+                    vec![LocalMountVia::Auto]
+                } else {
+                    local.supported_vias.clone()
+                };
+                let via = vias
+                    .iter()
+                    .position(|via| *via == LocalMountVia::Auto)
+                    .unwrap_or(0);
+                self.overlay = Overlay::Host(HostForm {
+                    target: TextField::new(local.default_target, false),
+                    vias,
+                    via,
+                    read_only: local.read_only,
+                    allow_other: false,
+                    fuse_ready: local.fuse_ready,
+                    focus: HOST_TARGET,
+                    wrong: None,
+                });
+            }
+        }
+    }
+
+    fn host_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.overlay = Overlay::Nothing,
+            KeyCode::Tab | KeyCode::Down => {
+                if let Overlay::Host(form) = &mut self.overlay {
+                    form.focus = form.stop_moved(1);
+                }
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                if let Overlay::Host(form) = &mut self.overlay {
+                    form.focus = form.stop_moved(-1);
+                }
+            }
+            KeyCode::Enter => self.start_host(),
+            _ => {
+                if let Overlay::Host(form) = &mut self.overlay {
+                    form.take(key);
+                    // A way that does not take other users in does not ask for them.
+                    if form.focus == HOST_ALLOW_OTHER && !form.takes_allow_other() {
+                        form.allow_other = false;
+                        form.focus = HOST_READ_ONLY;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Asks the server for the mount on its host. The form stays until the server says the
+    /// mount is there: when it says no, what is wrong with the form is said in it.
+    fn start_host(&mut self) {
+        if self.busy_with(Lane::HostStart) {
+            return;
+        }
+        let Overlay::Host(form) = &self.overlay else {
+            return;
+        };
+        let target = form.target.value().trim().to_string();
+        let request = StartLocalMountRequest {
+            target: (!target.is_empty()).then_some(target),
+            via: form.vias.get(form.via).copied(),
+            read_only: form.read_only,
+            allow_other: form.allow_other && form.takes_allow_other(),
+        };
+        self.work(Task::StartHost(request), "挂载到本地目录…");
+    }
+
+    fn stop_host(&mut self) {
+        if self.busy_with(Lane::HostStop) {
+            return;
+        }
+        self.overlay = Overlay::Nothing;
+        self.work(Task::StopHost, "停止本地挂载…");
+    }
+
+    /// The mount on the host is as the server now says; while it is mounting it is looked at
+    /// again, and when it is mounted or fails, that is said.
+    fn host_changed(&mut self, local: LocalMountStatus) {
+        let was = self.local.as_ref().map(|local| local.state);
+        self.local = Some(local);
+        let local = self.local.as_ref().expect("it was just put there");
+        self.next_host_look =
+            (local.state == LocalMountState::Mounting).then(|| self.now + HOST_LOOK);
+        let target = local.target.clone().unwrap_or_default();
+        match local.state {
+            LocalMountState::Mounted if was != Some(LocalMountState::Mounted) => {
+                self.remark(format!("已挂载到 {target}"));
+            }
+            LocalMountState::Error if was != Some(LocalMountState::Error) => {
+                let why = local.last_error.clone().unwrap_or_default();
+                self.stayed(format!("本地挂载出错：{why}"));
+            }
             _ => {}
         }
     }
@@ -483,6 +1442,13 @@ impl App {
         if lane != Lane::Auth && self.latest.get(&lane) != Some(&id) {
             return;
         }
+        if self
+            .working
+            .as_ref()
+            .is_some_and(|(working, _)| *working == lane)
+        {
+            self.working = None;
+        }
         // The gateway turning the console away is about the token, whatever was asked of it.
         if lane != Lane::Auth
             && result
@@ -511,8 +1477,35 @@ impl App {
         match outcome {
             Outcome::Health(health) => self.health = Some(health),
             Outcome::Mounts(mounts) => self.mounts = mounts,
-            Outcome::LocalMount(local) => self.local = Some(local),
+            Outcome::LocalMount(local) => self.host_changed(local),
             Outcome::AuthStatus(_) => {}
+            Outcome::Schemas(schemas) => {
+                self.schemas = schemas;
+                self.schemas_read = true;
+                // A mount's configuration that came first was waiting for these.
+                if let Some(kept) = self.pending_config.take() {
+                    self.edit_form(kept);
+                }
+            }
+            Outcome::Config(kept) => {
+                // The form is made from the schemas: they are had before it is.
+                if self.schemas_read {
+                    self.edit_form(kept);
+                } else {
+                    self.pending_config = Some(kept);
+                }
+            }
+            Outcome::Secrets(secrets) => self.took_secrets(secrets),
+            Outcome::Saved(mount) => self.saved(&mount),
+            Outcome::Deleted(path) => {
+                self.remark(format!("已删除挂载 {path}"));
+                self.refresh();
+            }
+            Outcome::HostStarted(local) => {
+                self.overlay = Overlay::Nothing;
+                self.host_changed(local);
+            }
+            Outcome::HostStopped(local) => self.host_changed(local),
         }
     }
 
@@ -523,9 +1516,39 @@ impl App {
             .find(|mount| mount.mount_path == event.mount_path)
         {
             // Told at once, without waiting for the next reading of the mounts.
-            Some(mount) => mount.credential = event.credential,
+            Some(mount) => mount.credential = event.credential.clone(),
             // A mount the console has not heard of, or one that is gone: read the mounts again.
             None => self.ask(Task::Mounts),
+        }
+        // The drive was given new credentials, and this is it saying whether it takes them.
+        if self
+            .authorizing
+            .as_ref()
+            .is_some_and(|waiting| waiting.mount_path == event.mount_path)
+        {
+            let said = match event.credential.as_ref().map(|credential| credential.state) {
+                // Nothing was asked of the drive yet.
+                Some(CredentialState::Unknown) | None => return,
+                Some(CredentialState::Valid) => {
+                    Some(format!("网盘接受了 {} 的新凭据", event.mount_path))
+                }
+                Some(CredentialState::Expiring) => Some(format!(
+                    "网盘接受了 {} 的新凭据，但它快到期了，没能续期",
+                    event.mount_path
+                )),
+                Some(CredentialState::Expired) => {
+                    let why = event
+                        .credential
+                        .as_ref()
+                        .and_then(|credential| credential.reason.clone())
+                        .unwrap_or_default();
+                    Some(format!("网盘仍然拒绝 {} 的凭据：{why}", event.mount_path))
+                }
+            };
+            self.authorizing = None;
+            if let Some(said) = said {
+                self.remark(said);
+            }
         }
     }
 
@@ -546,6 +1569,14 @@ impl App {
         self.note = None;
         self.stream = Stream::Idle;
         self.ended_in_a_row = 0;
+        // Nothing that was being written is worth keeping: it was for a server that is gone.
+        self.overlay = Overlay::Nothing;
+        self.picking = None;
+        self.authorizing = None;
+        self.working = None;
+        self.sent = None;
+        self.next_host_look = None;
+        self.pending_config = None;
         self.pending.clear();
         self.latest.clear();
         self.effects.stream = Some(StreamCommand::Drop);
@@ -589,6 +1620,26 @@ impl App {
                 self.open_stream();
             }
         }
+        // The mount on the host is mounting: it is looked at until it is not.
+        let mounting = self
+            .local
+            .as_ref()
+            .is_some_and(|local| local.state == LocalMountState::Mounting);
+        if mounting && self.next_host_look.is_some_and(|at| self.now >= at) {
+            self.next_host_look = Some(self.now + HOST_LOOK);
+            self.ask(Task::LocalMount);
+        }
+        // The drive has had its time to say whether it takes the new credentials.
+        if self
+            .authorizing
+            .as_ref()
+            .is_some_and(|waiting| self.now >= waiting.until)
+        {
+            let path = self.authorizing.take().map(|waiting| waiting.mount_path);
+            if let Some(path) = path {
+                self.remark(format!("还没得到网盘的答复，{path} 的状态见挂载列表"));
+            }
+        }
         if self
             .note
             .as_ref()
@@ -599,32 +1650,88 @@ impl App {
     }
 
     /// Says something that goes away on its own.
-    fn remark(&mut self, text: &str) {
+    fn remark(&mut self, text: impl Into<String>) {
+        let text = text.into();
         self.note = Some(Note {
             head: String::new(),
-            text: text.to_string(),
             until: Some(self.now + FLASH),
             failed: false,
+            text,
         });
     }
 
     /// Says that asking `lane` failed, and writes it down. A reading is asked for again with
-    /// `r`: what failed of it is said for a while, and the log keeps it.
+    /// `r`: what failed of it is said for a while, and the log keeps it. What the user set in
+    /// motion stays said until Esc.
     fn failed(&mut self, lane: Lane, err: ClientError) {
-        let said = match err {
-            // A server that answers in a shape this console does not read is usually one of
-            // another version.
-            ClientError::Decode(_) => unreadable(&err),
+        let said = match (&err, lane) {
+            (ClientError::Decode(_), _) => unreadable(&err),
+            // A mount the server kept nothing of is not one it can change: it came from the
+            // server's own arguments.
+            (ClientError::Refused(refused), Lane::Config)
+                if refused.code.as_deref() == Some("VFS_NOT_FOUND") =>
+            {
+                "这个挂载不在服务端的配置里（它多半来自启动参数），在这里改不了".to_string()
+            }
+            (ClientError::Refused(refused), Lane::Config) if refused.status.as_u16() == 501 => {
+                "服务端没有配置数据库，挂载不在这里管理".to_string()
+            }
             _ => err.to_string(),
         };
         self.logs.note(format!("失败：{}：{said}", lane.asking()));
+        // What was not taken was not sent.
+        if lane == Lane::Save {
+            self.sent = None;
+        }
+        let stays = lane.is_work() || lane == Lane::Config;
         self.note = Some(Note {
             head: lane.asking().to_string(),
-            text: said,
-            until: Some(self.now + FLASH),
+            until: (!stays).then(|| self.now + FLASH),
             failed: true,
+            text: said.clone(),
+        });
+        // What went wrong of what was sent from a form is said in the form too, which stays
+        // open to be put right.
+        let said = Some(said);
+        if let Overlay::Mount(form) = &mut self.overlay {
+            form.wrong = said.clone();
+        }
+        if let Overlay::Host(form) = &mut self.overlay {
+            form.wrong = said;
+        }
+    }
+
+    /// Says that something the user set in motion failed, until Esc, and writes it down.
+    fn stayed(&mut self, text: String) {
+        self.logs.note(format!("失败：{text}"));
+        self.note = Some(Note {
+            head: String::new(),
+            until: None,
+            failed: true,
+            text,
         });
     }
+}
+
+/// The key a drive is under in a configuration, as the server reads it: spelled the way the
+/// server itself spells the kind of a drive, which is not always the way its name is written
+/// here (`g_drive`, not `gdrive`).
+pub(crate) fn tag(kind: x_disk_spec::DriverKind) -> String {
+    match serde_json::to_value(kind) {
+        Ok(serde_json::Value::String(said)) => said,
+        _ => unreachable!("the kind of a drive is a word"),
+    }
+}
+
+/// Whether a mount path is one the server can take (`vfs-semantics.md`, section 1).
+fn path_will_do(path: &str) -> bool {
+    path == "/"
+        || (path.starts_with('/')
+            && !path.ends_with('/')
+            && path
+                .trim_matches('/')
+                .split('/')
+                .all(|segment| !segment.is_empty() && segment != "." && segment != ".."))
 }
 
 /// The server is there, and takes no token of the console's: it wants another one.
@@ -722,936 +1829,4 @@ impl Metrics {
 }
 
 #[cfg(test)]
-mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use reqwest::StatusCode;
-    use x_disk_spec::{
-        AuthStatusResponse, BlockCacheStats, CredentialEvent, CredentialState, CredentialStatus,
-        DriverKind, MetricsSnapshot, MountInfo, ResourceUsage,
-    };
-
-    use super::*;
-    use crate::client::Refused;
-
-    const TOKEN: &str = "SENTINEL-TOKEN";
-
-    const SECOND: Duration = Duration::from_secs(1);
-
-    fn plain(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    fn control(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::CONTROL)
-    }
-
-    /// The console as it starts: not yet talking to any server.
-    fn console() -> App {
-        App::new(
-            ClientOpts {
-                server: "http://127.0.0.1:8080".to_string(),
-                token: Some(TOKEN.to_string()),
-            },
-            "0.1.0".to_string(),
-            Default::default(),
-        )
-    }
-
-    /// What the server says of a token it takes.
-    fn taken() -> Outcome {
-        Outcome::AuthStatus(AuthStatusResponse {
-            auth_required: true,
-            authenticated: true,
-            auth_method: Some("bearer".to_string()),
-        })
-    }
-
-    /// What the gateway answers a request that carries a token it does not take.
-    fn refused_token() -> ClientError {
-        Refused {
-            status: StatusCode::UNAUTHORIZED,
-            code: Some("VFS_AUTH_EXPIRED".to_string()),
-            message: "authentication expired: missing or invalid bearer token".to_string(),
-        }
-        .into()
-    }
-
-    fn mount(path: &str, state: Option<CredentialState>) -> MountInfo {
-        MountInfo {
-            mount_path: path.to_string(),
-            driver_kind: DriverKind::Memory,
-            driver_id: path.trim_start_matches('/').to_string(),
-            proxy_id: None,
-            capabilities: Default::default(),
-            credential: state.map(|state| CredentialStatus {
-                state,
-                reason: None,
-                expires_at_ms: None,
-            }),
-        }
-    }
-
-    fn snapshot(at_ms: u64, served: Option<u64>) -> Message {
-        Message::Metrics(MetricsSnapshot {
-            timestamp_ms: at_ms,
-            active_mounts: 1,
-            cache_entry_count: 0,
-            block_cache: served.map(|bytes_served| BlockCacheStats {
-                enabled: true,
-                hits: 3,
-                misses: 1,
-                bytes_served,
-                capacity_bytes: 1 << 30,
-                ..Default::default()
-            }),
-            resources: ResourceUsage {
-                uptime_ms: at_ms,
-                memory_rss_bytes: 1,
-                cpu_percent: 0.0,
-                host_memory_used_bytes: 1,
-                host_memory_total_bytes: 2,
-                host_cpu_percent: 0.0,
-            },
-        })
-    }
-
-    /// What was asked for, in the order it was asked in.
-    fn asked(effects: &Effects) -> Vec<Task> {
-        effects.tasks.iter().map(|(_, task)| *task).collect()
-    }
-
-    /// The numbers of what was asked for, which are `N`.
-    fn numbers<const N: usize>(effects: Effects) -> [u64; N] {
-        assert_eq!(effects.tasks.len(), N, "{effects:?}");
-        let mut numbers = [0; N];
-        for (at, (id, _)) in effects.tasks.iter().enumerate() {
-            numbers[at] = *id;
-        }
-        numbers
-    }
-
-    fn paths(app: &App) -> Vec<&str> {
-        app.mounts
-            .iter()
-            .map(|mount| mount.mount_path.as_str())
-            .collect()
-    }
-
-    /// The console as it is once the server took the token, on its overview page, with the
-    /// stream open.
-    fn ready() -> App {
-        let mut app = console();
-        let now = Instant::now();
-        let [probe] = numbers(app.start());
-        app.update(
-            Message::Done {
-                id: probe,
-                result: Ok(taken()),
-            },
-            now,
-        );
-        let generation = app.stream_generation();
-        app.update(Message::StreamOpened { generation }, now);
-        app
-    }
-
-    /// Asks the server at the address on the connect screen again, with the token on it, and
-    /// has it answer that it takes the token.
-    fn connects_again(app: &mut App, now: Instant) -> Effects {
-        let effects = app.update(Message::Key(plain(KeyCode::Enter)), now);
-        let [probe] = numbers(effects);
-        app.update(
-            Message::Done {
-                id: probe,
-                result: Ok(taken()),
-            },
-            now,
-        )
-    }
-
-    /// Nothing answers the first question: the address and the token are seen to, with another
-    /// token in place of the first, and the server takes that one.
-    #[test]
-    fn a_server_that_is_not_there_is_asked_for_again_with_another_token() {
-        let mut app = console();
-        let now = Instant::now();
-
-        // First the console asks whether the server is there, and for nothing else.
-        let effects = app.start();
-        assert_eq!(app.screen, Screen::Connecting);
-        assert_eq!(asked(&effects), [Task::AuthStatus]);
-        assert!(effects.stream.is_none() && !effects.quit && !effects.another_client);
-
-        let [probe] = numbers(effects);
-        let effects = app.update(
-            Message::Done {
-                id: probe,
-                result: Err(ClientError::Connect("connection refused".to_string())),
-            },
-            now,
-        );
-        assert_eq!(app.screen, Screen::Connect);
-        assert_eq!(app.connect.why, "无法连接到服务端：connection refused");
-        // Both are there to be corrected, the token among them, though it is not shown.
-        assert_eq!(app.connect.server.value(), "http://127.0.0.1:8080");
-        assert_eq!(app.connect.token.value(), TOKEN);
-        assert_eq!(
-            (effects.tasks.is_empty(), effects.stream),
-            (true, Some(StreamCommand::Drop))
-        );
-
-        // On this screen every character is meant for the address or the token, `q` among them.
-        let effects = app.update(Message::Key(plain(KeyCode::Char('q'))), now);
-        assert!(!effects.quit);
-        assert!(app.connect.server.value().ends_with('q'));
-        assert_eq!(app.connect.token.value(), TOKEN);
-
-        // The token is replaced, and Enter asks again, through another client.
-        app.update(Message::Key(plain(KeyCode::Tab)), now);
-        app.update(Message::Key(control(KeyCode::Char('u'))), now);
-        for typed in "SENTINEL-OTHER".chars() {
-            app.update(Message::Key(plain(KeyCode::Char(typed))), now);
-        }
-        let effects = app.update(Message::Key(plain(KeyCode::Enter)), now);
-        assert!(effects.another_client);
-        assert_eq!(app.opts.token.as_deref(), Some("SENTINEL-OTHER"));
-        assert_eq!(app.screen, Screen::Connecting);
-        assert_eq!(asked(&effects), [Task::AuthStatus]);
-        assert!(!app.connect.why.is_empty());
-
-        // The server takes it: the page is read, the stream is opened, and that is written down.
-        let [probe] = numbers(effects);
-        let effects = app.update(
-            Message::Done {
-                id: probe,
-                result: Ok(taken()),
-            },
-            now,
-        );
-        assert_eq!(app.screen, Screen::Ready);
-        assert_eq!(
-            asked(&effects),
-            [Task::Health, Task::Mounts, Task::LocalMount]
-        );
-        assert_eq!(effects.stream, Some(StreamCommand::Open));
-        assert_eq!(app.stream, Stream::Opening);
-        assert!(app.connect.why.is_empty());
-        assert!(app.logs.read().contains(&"已连上服务端".to_string()));
-    }
-
-    /// A token the server does not take is asked about as often as the server says so: by the
-    /// first question, by any request, and by the stream ending. Nothing says the token.
-    #[test]
-    fn a_token_the_server_does_not_take_is_asked_about_whenever_the_server_says_so() {
-        let mut app = console();
-        let now = Instant::now();
-        let [probe] = numbers(app.start());
-        let effects = app.update(
-            Message::Done {
-                id: probe,
-                result: Ok(Outcome::AuthStatus(AuthStatusResponse {
-                    auth_required: true,
-                    authenticated: false,
-                    auth_method: None,
-                })),
-            },
-            now,
-        );
-        assert_eq!(app.screen, Screen::Connect);
-        assert_eq!(app.connect.why, NO_TOKEN_TAKEN);
-        assert_eq!(
-            (effects.stream, effects.quit),
-            (Some(StreamCommand::Drop), false)
-        );
-
-        let effects = connects_again(&mut app, now);
-        assert_eq!(app.screen, Screen::Ready);
-        assert_eq!(effects.stream, Some(StreamCommand::Open));
-        let generation = app.stream_generation();
-        app.update(Message::StreamOpened { generation }, now);
-        assert_eq!(app.stream, Stream::Open);
-
-        // Then the gateway turns a reading of the page away.
-        let [_, mounts, _] = numbers(app.update(Message::Key(plain(KeyCode::Char('r'))), now));
-        let effects = app.update(
-            Message::Done {
-                id: mounts,
-                result: Err(refused_token()),
-            },
-            now,
-        );
-        assert_eq!(app.screen, Screen::Connect);
-        assert_eq!(app.connect.why, NO_TOKEN_TAKEN);
-        assert_eq!(
-            app.connect.hint,
-            "令牌要与服务端启动时设定的（--api-token）一致"
-        );
-        assert_eq!(app.stream, Stream::Idle);
-        assert_eq!(effects.stream, Some(StreamCommand::Drop));
-        assert!(app.note.is_none() && !effects.quit);
-
-        // What the dropped stream still had to say is not news.
-        let effects = app.update(snapshot(1, Some(0)), now);
-        assert_eq!(app.stream, Stream::Idle);
-        assert!(app.metrics.latest.is_none() && effects.tasks.is_empty());
-        let effects = app.update(
-            Message::StreamEnded {
-                generation,
-                why: None,
-            },
-            now,
-        );
-        assert_eq!(app.stream, Stream::Idle);
-        assert!(effects.stream.is_none() && app.note.is_none());
-
-        // In again with another token, until the stream itself ends that way.
-        let effects = connects_again(&mut app, now);
-        assert_eq!(effects.stream, Some(StreamCommand::Open));
-        let generation = app.stream_generation();
-        assert_ne!(generation, 1);
-        app.update(Message::StreamOpened { generation }, now);
-        assert_eq!(app.stream, Stream::Open);
-        let effects = app.update(
-            Message::StreamEnded {
-                generation,
-                why: Some(refused_token()),
-            },
-            now,
-        );
-        assert_eq!(app.screen, Screen::Connect);
-        assert_eq!(app.connect.why, NO_TOKEN_TAKEN);
-        assert_eq!(
-            app.connect.hint,
-            "令牌要与服务端启动时设定的（--api-token）一致"
-        );
-        assert_eq!(app.stream, Stream::Idle);
-        assert_eq!(effects.stream, Some(StreamCommand::Drop));
-        // The console is left the ordinary way still.
-        assert!(
-            app.update(Message::Key(control(KeyCode::Char('c'))), now)
-                .quit
-        );
-
-        let said = format!("{:?}{}", app.connect.why, app.logs.read().join("\n"));
-        assert!(!said.contains("SENTINEL"), "{said}");
-    }
-
-    /// A reading that was asked for again before the first one came back is dropped, well or
-    /// badly, and what was taken once is not taken twice.
-    #[test]
-    fn an_answer_to_what_was_asked_before_is_dropped() {
-        let mut app = ready();
-        let now = Instant::now();
-        let [health, mounts, local] =
-            numbers(app.update(Message::Key(plain(KeyCode::Char('r'))), now));
-        let [again_health, again_mounts, _] =
-            numbers(app.update(Message::Key(plain(KeyCode::Char('r'))), now));
-
-        let effects = app.update(
-            Message::Done {
-                id: mounts,
-                result: Ok(Outcome::Mounts(vec![mount("/old", None)])),
-            },
-            now,
-        );
-        assert!(app.mounts.is_empty() && app.note.is_none());
-        assert!(effects.tasks.is_empty() && effects.stream.is_none());
-        let effects = app.update(
-            Message::Done {
-                id: health,
-                result: Err(ClientError::Connect("connection reset".to_string())),
-            },
-            now,
-        );
-        assert!(app.health.is_none() && app.note.is_none());
-        assert!(effects.tasks.is_empty() && effects.stream.is_none());
-        // However badly it went: the newer request tells whether the token still passes.
-        let effects = app.update(
-            Message::Done {
-                id: local,
-                result: Err(refused_token()),
-            },
-            now,
-        );
-        assert_eq!(app.screen, Screen::Ready);
-        assert_eq!((effects.stream.is_none(), app.note.is_none()), (true, true));
-
-        let effects = app.update(
-            Message::Done {
-                id: again_mounts,
-                result: Ok(Outcome::Mounts(vec![mount("/new", None)])),
-            },
-            now,
-        );
-        assert_eq!(paths(&app), ["/new"]);
-        assert!(effects.tasks.is_empty());
-        app.update(
-            Message::Done {
-                id: again_mounts,
-                result: Ok(Outcome::Mounts(vec![mount("/twice", None)])),
-            },
-            now,
-        );
-        assert_eq!(paths(&app), ["/new"]);
-        app.update(
-            Message::Done {
-                id: again_health,
-                result: Ok(Outcome::Health(HealthResponse {
-                    status: "ok".to_string(),
-                    version: "0.1.0".to_string(),
-                    mount_count: 1,
-                    database_kind: None,
-                })),
-            },
-            now,
-        );
-        assert_eq!(
-            app.health.as_ref().map(|health| health.mount_count),
-            Some(1)
-        );
-    }
-
-    /// What the server says of itself when it is well.
-    fn health() -> Outcome {
-        Outcome::Health(HealthResponse {
-            status: "ok".to_string(),
-            version: "0.1.0".to_string(),
-            mount_count: 1,
-            database_kind: None,
-        })
-    }
-
-    /// What failed of a reading is said for a while and then goes away, and the log keeps it;
-    /// an answer that cannot be read says what to make of it; a remark goes away on its own.
-    #[test]
-    fn what_failed_of_a_reading_is_said_for_a_while_and_the_log_keeps_it() {
-        let mut app = ready();
-        let now = Instant::now();
-        let [first, _, _] = numbers(app.update(Message::Key(plain(KeyCode::Char('r'))), now));
-        app.update(
-            Message::Done {
-                id: first,
-                result: Err(ClientError::Connect("connection reset".to_string())),
-            },
-            now,
-        );
-        let said = "读取健康状态：failed to connect to x-disk server: connection reset";
-        assert_eq!(
-            app.note,
-            Some(Note {
-                head: "读取健康状态".to_string(),
-                text: "failed to connect to x-disk server: connection reset".to_string(),
-                until: Some(now + FLASH),
-                failed: true,
-            })
-        );
-        assert!(app.logs.read().contains(&format!("失败：{said}")));
-
-        // A reading that comes back well afterwards does not blot it out; time does.
-        let [second, _, _] = numbers(app.update(Message::Key(plain(KeyCode::Char('r'))), now));
-        app.update(
-            Message::Done {
-                id: second,
-                result: Ok(health()),
-            },
-            now,
-        );
-        app.update(Message::Tick, now + FLASH - Duration::from_millis(1));
-        assert!(app.note.is_some());
-        app.update(Message::Tick, now + FLASH);
-        assert!(app.note.is_none());
-        assert!(app.logs.read().contains(&format!("失败：{said}")));
-
-        // Esc sends it away sooner.
-        let [third, _, _] = numbers(app.update(Message::Key(plain(KeyCode::Char('r'))), now));
-        app.update(
-            Message::Done {
-                id: third,
-                result: Err(ClientError::Connect("connection reset".to_string())),
-            },
-            now,
-        );
-        assert!(app.note.is_some());
-        app.update(Message::Key(plain(KeyCode::Esc)), now);
-        assert!(app.note.is_none());
-
-        // An answer of a shape this console does not read says what to make of that.
-        let [_, mounts, _] = numbers(app.update(Message::Key(plain(KeyCode::Char('r'))), now));
-        app.update(
-            Message::Done {
-                id: mounts,
-                result: Err(ClientError::Decode(
-                    "invalid type: string \"x\"".to_string(),
-                )),
-            },
-            now,
-        );
-        assert_eq!(
-            app.note.as_ref().map(|note| (note.head.as_str(), note.text.as_str())),
-            Some((
-                "读取挂载",
-                "无法解析服务端的响应，版本是否匹配：invalid JSON from server: invalid type: string \"x\""
-            ))
-        );
-
-        // The stream went and came back, which is said for a while.
-        let generation = app.stream_generation();
-        app.update(
-            Message::StreamEnded {
-                generation,
-                why: None,
-            },
-            now,
-        );
-        let back = now + SECOND;
-        app.update(Message::Tick, back);
-        app.update(
-            Message::StreamOpened {
-                generation: generation + 1,
-            },
-            back,
-        );
-        let remark = app.note.clone().expect("the stream coming back is said");
-        assert!(!remark.failed && remark.text == "指标流重新连上了");
-        assert_eq!(remark.until, Some(back + FLASH));
-        app.update(Message::Tick, back + FLASH - Duration::from_millis(1));
-        assert!(app.note.is_some());
-        let effects = app.update(Message::Tick, back + FLASH);
-        assert!(app.note.is_none() && effects.stream.is_none() && !effects.quit);
-    }
-
-    /// A stream that ends is opened again, after a wait that grows as long as it keeps ending;
-    /// what an opening that was dropped has to say is not news; and Ctrl+R does not wait.
-    #[test]
-    fn a_stream_that_ends_is_opened_again_after_a_wait_that_grows() {
-        let mut app = ready();
-        let now = Instant::now();
-        let generation = app.stream_generation();
-        app.update(
-            Message::StreamEnded {
-                generation,
-                why: None,
-            },
-            now,
-        );
-        assert_eq!(app.stream, Stream::Retry { at: now + SECOND });
-        assert_eq!(app.stream_said(), "指标流 1 秒后重连");
-        assert!(app
-            .logs
-            .read()
-            .contains(&"服务端关闭了指标流；1 秒后重连".to_string()));
-
-        // Not before the wait is over.
-        let effects = app.update(Message::Tick, now + SECOND - Duration::from_millis(1));
-        assert!(effects.stream.is_none() && app.note.is_none());
-        assert_eq!(app.stream_said(), "指标流 1 秒后重连");
-        let effects = app.update(Message::Tick, now + SECOND);
-        assert_eq!(effects.stream, Some(StreamCommand::Open));
-        assert_eq!(app.stream, Stream::Opening);
-        assert_eq!(app.stream_said(), "正在打开指标流");
-        assert!(app.note.is_none());
-
-        // It opens: that it is back is said, for a while.
-        let again = now + SECOND;
-        app.update(
-            Message::StreamOpened {
-                generation: generation + 1,
-            },
-            again,
-        );
-        assert_eq!(app.stream, Stream::Open);
-        assert_eq!(
-            app.note.as_ref().map(|note| note.text.as_str()),
-            Some("指标流重新连上了")
-        );
-
-        // It ends again at once, before a snapshot came through: that is the same going on, and
-        // the wait doubles, with what the server said of it.
-        app.update(
-            Message::StreamEnded {
-                generation: generation + 1,
-                why: Some(ClientError::Read("connection closed".to_string())),
-            },
-            again,
-        );
-        assert_eq!(
-            app.stream,
-            Stream::Retry {
-                at: again + 2 * SECOND
-            }
-        );
-        assert_eq!(app.stream_said(), "指标流 2 秒后重连");
-        assert!(app.logs.read().contains(
-            &"指标流断开：failed to read server response: connection closed；2 秒后重连"
-                .to_string()
-        ));
-        // The ending of an opening that was dropped says nothing.
-        let effects = app.update(
-            Message::StreamEnded {
-                generation,
-                why: None,
-            },
-            again,
-        );
-        assert!(effects.stream.is_none());
-        assert_eq!(
-            app.stream,
-            Stream::Retry {
-                at: again + 2 * SECOND
-            }
-        );
-
-        // The user does not wait for it.
-        let effects = app.update(Message::Key(control(KeyCode::Char('r'))), again + SECOND);
-        assert_eq!(effects.stream, Some(StreamCommand::Open));
-        assert_eq!(app.stream, Stream::Opening);
-        assert_eq!(app.stream_generation(), generation + 2);
-        app.update(
-            Message::StreamOpened {
-                generation: generation + 2,
-            },
-            again + SECOND,
-        );
-        assert_eq!(app.stream, Stream::Open);
-        assert_eq!(
-            app.note.as_ref().map(|note| note.text.as_str()),
-            Some("指标流重新连上了")
-        );
-
-        // A snapshot comes through, and the stream ends a long while after: the count starts
-        // over.
-        app.update(snapshot(1, None), again + SECOND);
-        let much_later = again + Duration::from_secs(3_600);
-        app.update(
-            Message::StreamEnded {
-                generation: generation + 2,
-                why: None,
-            },
-            much_later,
-        );
-        assert_eq!(
-            app.stream,
-            Stream::Retry {
-                at: much_later + SECOND
-            }
-        );
-        app.update(Message::Tick, much_later + SECOND);
-        app.update(
-            Message::StreamOpened {
-                generation: generation + 3,
-            },
-            much_later + SECOND,
-        );
-        assert_eq!(app.stream, Stream::Open);
-
-        // Opened again while it is open: nothing is said, for it never went away. What was said
-        // before is left as it was, until it goes on its own.
-        let before = app.note.clone();
-        assert!(before.is_some());
-        app.update(
-            Message::Key(control(KeyCode::Char('r'))),
-            much_later + SECOND,
-        );
-        app.update(
-            Message::StreamOpened {
-                generation: generation + 4,
-            },
-            much_later + SECOND,
-        );
-        assert_eq!((app.stream, app.note.clone()), (Stream::Open, before));
-        app.update(Message::Tick, much_later + SECOND + FLASH);
-        assert!(app.note.is_none());
-        app.update(
-            Message::Key(control(KeyCode::Char('r'))),
-            much_later + SECOND + FLASH,
-        );
-        app.update(
-            Message::StreamOpened {
-                generation: generation + 5,
-            },
-            much_later + SECOND + FLASH,
-        );
-        assert_eq!((app.stream, app.note.clone()), (Stream::Open, None));
-    }
-
-    /// The rate is taken between two snapshots, from what the block cache served; a server
-    /// that started again says nothing of the interval; and only five minutes of it are kept.
-    #[test]
-    fn a_rate_is_taken_between_two_snapshots_and_never_from_a_server_that_started_again() {
-        let mut metrics = Metrics::default();
-        assert_eq!(metrics.rate(), None);
-        assert_eq!(metrics.spark(10), " ".repeat(10));
-        assert_eq!(metrics.hit_share(), None);
-
-        // One snapshot says no rate.
-        metrics.take(snapshot(0, Some(0)).into_metrics());
-        assert_eq!(metrics.rate(), None);
-        assert_eq!(metrics.hit_share(), Some(0.75));
-
-        // Five seconds, five MiB: a MiB a second, whatever the snapshots weigh.
-        metrics.take(snapshot(5_000, Some(5 << 20)).into_metrics());
-        assert_eq!(metrics.rate(), Some(f64::from(1 << 20)));
-        metrics.take(snapshot(6_000, Some(6 << 20)).into_metrics());
-        assert_eq!(metrics.rate(), Some(f64::from(1 << 20)));
-
-        // The server started again and counts from zero: that interval says nothing.
-        metrics.take(snapshot(11_000, Some(1 << 20)).into_metrics());
-        assert_eq!(metrics.rate(), Some(f64::from(1 << 20)));
-        // Nor do two snapshots at one time.
-        metrics.take(snapshot(11_000, Some(2 << 20)).into_metrics());
-        assert_eq!(metrics.rate(), Some(f64::from(1 << 20)));
-
-        // Without the block cache nothing is counted that a rate could be taken of.
-        metrics.take(snapshot(16_000, None).into_metrics());
-        assert_eq!((metrics.rate(), metrics.hit_share()), (None, None));
-        metrics.take(snapshot(21_000, Some(0)).into_metrics());
-        assert_eq!(metrics.rate(), None);
-
-        // Five minutes of it are kept, and no more. A block of 8 KiB is served in every other
-        // interval, and nothing in the rest: the line says so, in the room it is given.
-        let mut served = 0;
-        for step in 0..(SNAPSHOTS * 2) as u64 {
-            served += (step % 2) * 8192;
-            metrics.take(snapshot(26_000 + step * 5_000, Some(served)).into_metrics());
-        }
-        assert_eq!(
-            (metrics.served.len(), metrics.rates.len()),
-            (SNAPSHOTS, SNAPSHOTS)
-        );
-        assert_eq!(metrics.spark(8), " @ @ @ @");
-        assert_eq!(metrics.spark(200).len(), 200);
-    }
-
-    /// What became of a mount's credentials is taken at once; of a mount the console has not
-    /// heard of, or that is gone, it has the mounts read.
-    #[test]
-    fn what_became_of_a_mount_s_credentials_is_taken_at_once() {
-        let mut app = ready();
-        let now = Instant::now();
-        let [_, mounts, _] = numbers(app.update(Message::Key(plain(KeyCode::Char('r'))), now));
-        app.update(
-            Message::Done {
-                id: mounts,
-                result: Ok(Outcome::Mounts(vec![
-                    mount("/fine", Some(CredentialState::Valid)),
-                    mount("/bare", None),
-                ])),
-            },
-            now,
-        );
-        assert_eq!(paths(&app), ["/fine", "/bare"]);
-
-        let expired = CredentialStatus {
-            state: CredentialState::Expired,
-            reason: Some("Cookie 已失效".to_string()),
-            expires_at_ms: None,
-        };
-        let effects = app.update(
-            Message::Credential(CredentialEvent {
-                mount_path: "/fine".to_string(),
-                credential: Some(expired.clone()),
-            }),
-            now,
-        );
-        assert!(effects.tasks.is_empty());
-        assert_eq!(
-            app.mounts[0].credential,
-            Some(CredentialStatus {
-                state: CredentialState::Expired,
-                ..expired
-            })
-        );
-        // The one to see to first comes first from now on.
-        assert_eq!(paths(&app), ["/fine", "/bare"]);
-
-        for told_of in ["/new", "/gone"] {
-            let effects = app.update(
-                Message::Credential(CredentialEvent {
-                    mount_path: told_of.to_string(),
-                    credential: None,
-                }),
-                now,
-            );
-            assert_eq!(asked(&effects), [Task::Mounts]);
-        }
-
-        // With no stream to hear it from, the same says nothing.
-        let generation = app.stream_generation();
-        app.update(
-            Message::StreamEnded {
-                generation,
-                why: None,
-            },
-            now,
-        );
-        let effects = app.update(
-            Message::Credential(CredentialEvent {
-                mount_path: "/new".to_string(),
-                credential: None,
-            }),
-            now,
-        );
-        assert!(effects.tasks.is_empty());
-    }
-
-    /// The keys do what the bottom of the screen and the help say they do.
-    #[test]
-    fn the_keys_do_what_the_screen_says_they_do() {
-        let mut app = ready();
-        let now = Instant::now();
-        assert!(app
-            .update(Message::Key(plain(KeyCode::Char('6'))), now)
-            .tasks
-            .is_empty());
-        assert_eq!(app.tab, Tab::Logs);
-        // The logs are read from memory: nothing is asked of the server.
-        assert!(app
-            .update(Message::Key(plain(KeyCode::Char('r'))), now)
-            .tasks
-            .is_empty());
-        assert_eq!(
-            app.update(Message::Key(plain(KeyCode::Tab)), now)
-                .tasks
-                .len(),
-            3
-        );
-        assert_eq!(app.tab, Tab::Overview);
-        app.update(Message::Key(plain(KeyCode::BackTab)), now);
-        assert_eq!(app.tab, Tab::Logs);
-        // The arrows go the same way as Tab and Shift+Tab.
-        app.update(Message::Key(plain(KeyCode::Right)), now);
-        assert_eq!(app.tab, Tab::Overview);
-        app.update(Message::Key(plain(KeyCode::Left)), now);
-        assert_eq!(app.tab, Tab::Logs);
-        // A key of a page that is not there yet does nothing.
-        app.update(Message::Key(plain(KeyCode::Char('3'))), now);
-        assert_eq!(app.tab, Tab::Logs);
-
-        // The help is opened over any page, and takes every key while it is open.
-        app.update(Message::Key(plain(KeyCode::Char('?'))), now);
-        assert!(app.help);
-        let effects = app.update(Message::Key(plain(KeyCode::Char('q'))), now);
-        assert!(!effects.quit && effects.tasks.is_empty());
-        assert_eq!((app.tab, app.help), (Tab::Logs, true));
-        app.update(Message::Key(plain(KeyCode::Esc)), now);
-        assert!(!app.help);
-        app.update(Message::Key(plain(KeyCode::Char('?'))), now);
-        app.update(Message::Key(plain(KeyCode::Char('?'))), now);
-        assert!(!app.help);
-
-        // Leaving: `q`, Ctrl+C, or the process being asked to stop.
-        assert!(
-            app.update(Message::Key(plain(KeyCode::Char('q'))), now)
-                .quit
-        );
-        assert!(
-            app.update(Message::Key(control(KeyCode::Char('c'))), now)
-                .quit
-        );
-        assert!(app.update(Message::Quit, now).quit);
-
-        // While the first question is on its way, `q` and Esc leave as well; nothing is asked
-        // for over it.
-        let mut waiting = console();
-        let effects = waiting.start();
-        assert_eq!(
-            (waiting.screen, waiting.tab),
-            (Screen::Connecting, Tab::Overview)
-        );
-        assert_eq!(asked(&effects), [Task::AuthStatus]);
-        assert!(
-            !waiting
-                .update(Message::Key(plain(KeyCode::Char('r'))), now)
-                .quit
-        );
-        assert!(
-            waiting
-                .update(Message::Key(plain(KeyCode::Char('q'))), now)
-                .quit
-        );
-        assert!(waiting.update(Message::Key(plain(KeyCode::Esc)), now).quit);
-    }
-
-    /// The connect screen says what to do about it by what went wrong: nothing answers, the
-    /// token is not taken, or something else answers.
-    #[test]
-    fn the_connect_screen_says_what_to_do_about_whatever_went_wrong() {
-        let asked = |err: ClientError| {
-            let mut app = console();
-            let now = Instant::now();
-            let [probe] = numbers(app.start());
-            app.update(
-                Message::Done {
-                    id: probe,
-                    result: Err(err),
-                },
-                now,
-            );
-            (app.connect.why.clone(), app.connect.hint)
-        };
-        const REACH: &str = "确认服务端已经启动（x-disk serve），地址与端口写对了";
-        assert_eq!(
-            asked(ClientError::Connect("connection refused".to_string())),
-            ("无法连接到服务端：connection refused".to_string(), REACH)
-        );
-        assert_eq!(
-            asked(ClientError::Read("unexpected EOF".to_string())),
-            ("服务端的应答没有读完：unexpected EOF".to_string(), REACH)
-        );
-        assert_eq!(
-            asked(ClientError::Decode("invalid type: string".to_string())),
-            (
-                "无法解析服务端的响应，版本是否匹配：invalid JSON from server: invalid type: string".to_string(),
-                "确认地址指向的是 x-disk 的控制面，版本与本程序相配"
-            )
-        );
-        // What some other page answered is kept to its first line.
-        let page = Refused {
-            status: StatusCode::NOT_FOUND,
-            code: None,
-            message: "<!doctype html>\n<html>404</html>".to_string(),
-        };
-        assert_eq!(
-            asked(page.into()),
-            (
-                "服务端没有照请求应答：server returned HTTP 404 Not Found: <!doctype html>"
-                    .to_string(),
-                "确认地址指向的是 x-disk 的控制面，版本与本程序相配"
-            )
-        );
-    }
-
-    /// The keys of the pages are said as they are: a range once they follow each other, each of
-    /// them while some are missing in between.
-    #[test]
-    fn the_keys_of_the_pages_are_said_as_they_are() {
-        assert_eq!(Tab::page_keys(), "1/6");
-        assert_eq!(Tab::behind('1'), Some(Tab::Overview));
-        assert_eq!(Tab::behind('6'), Some(Tab::Logs));
-        assert_eq!(Tab::behind('3'), None);
-        assert_eq!(
-            Tab::Overview.hints(),
-            ["r 刷新", "1/6 页签", "? 帮助", "q 退出"]
-        );
-        assert_eq!(Tab::Logs.hints(), ["1/6 页签", "? 帮助", "q 退出"]);
-        // Around the ends, with two pages: each way leads to the other.
-        assert_eq!(
-            (Tab::Overview.next(), Tab::Overview.previous()),
-            (Tab::Logs, Tab::Logs)
-        );
-        assert_eq!(
-            (Tab::Logs.next(), Tab::Logs.previous()),
-            (Tab::Overview, Tab::Overview)
-        );
-    }
-
-    impl Message {
-        /// The snapshot this message carries.
-        fn into_metrics(self) -> MetricsSnapshot {
-            let Self::Metrics(snapshot) = self else {
-                unreachable!()
-            };
-            snapshot
-        }
-    }
-}
+mod tests;

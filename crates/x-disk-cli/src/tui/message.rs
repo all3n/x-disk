@@ -2,20 +2,32 @@
 
 use crossterm::event::KeyEvent;
 use x_disk_spec::{
-    AuthStatusResponse, CredentialEvent, HealthResponse, LocalMountStatus, MetricsSnapshot,
-    MountInfo,
+    AuthStatusResponse, CredentialEvent, DriverSchemaDescriptor, HealthResponse, LocalMountStatus,
+    MetricsSnapshot, MountConfigSnapshot, MountInfo, SecretListResponse, StartLocalMountRequest,
 };
 
 use crate::client::ClientError;
 
 /// What the console asks the server for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Task {
     /// Whether a server is at the address, and whether it takes the token.
     AuthStatus,
     Health,
     Mounts,
     LocalMount,
+    /// The drives the server can build, with what each of them asks for.
+    Schemas,
+    /// What the server kept of a mount's configuration, for the mount to be changed.
+    Config(String),
+    /// The keys of the secrets the server keeps.
+    Secrets,
+    /// A mount to be created, or one that is there to be changed.
+    Save(MountToSend),
+    DeleteMount(String),
+    /// The server's namespace, mounted on a directory of the server's host.
+    StartHost(StartLocalMountRequest),
+    StopHost,
 }
 
 /// The data a task brings back. Answers of one lane overtake each other: when a newer request
@@ -26,16 +38,56 @@ pub(crate) enum Lane {
     Health,
     Mounts,
     LocalMount,
+    Schemas,
+    Config,
+    Secrets,
+    Save,
+    Delete,
+    HostStart,
+    HostStop,
 }
 
 impl Task {
-    pub(crate) fn lane(self) -> Lane {
+    pub(crate) fn lane(&self) -> Lane {
         match self {
             Self::AuthStatus => Lane::Auth,
             Self::Health => Lane::Health,
             Self::Mounts => Lane::Mounts,
             Self::LocalMount => Lane::LocalMount,
+            Self::Schemas => Lane::Schemas,
+            Self::Config(_) => Lane::Config,
+            Self::Secrets => Lane::Secrets,
+            Self::Save(_) => Lane::Save,
+            Self::DeleteMount(_) => Lane::Delete,
+            Self::StartHost(_) => Lane::HostStart,
+            Self::StopHost => Lane::HostStop,
         }
+    }
+}
+
+/// A mount as it is sent to the server, to be created or to be changed: where it goes, and
+/// the drive's configuration with its credentials in the clear or as references to secrets the
+/// server keeps.
+#[derive(Clone, PartialEq)]
+pub(crate) struct MountToSend {
+    pub(crate) mount_path: String,
+    pub(crate) driver_id: Option<String>,
+    pub(crate) proxy_id: Option<String>,
+    pub(crate) config: serde_json::Map<String, serde_json::Value>,
+    /// The mount is there already and is to be changed; else it is to be created.
+    pub(crate) exists: bool,
+}
+
+// Said without the configuration: what is in it is not for whoever looks at the task.
+impl std::fmt::Debug for MountToSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountToSend")
+            .field("mount_path", &self.mount_path)
+            .field("driver_id", &self.driver_id)
+            .field("proxy_id", &self.proxy_id)
+            .field("config", &"[REDACTED]")
+            .field("exists", &self.exists)
+            .finish()
     }
 }
 
@@ -46,6 +98,14 @@ pub(crate) enum Outcome {
     Health(HealthResponse),
     Mounts(Vec<MountInfo>),
     LocalMount(LocalMountStatus),
+    Schemas(Vec<DriverSchemaDescriptor>),
+    Config(MountConfigSnapshot),
+    Secrets(SecretListResponse),
+    Saved(MountInfo),
+    /// The mount at the path is gone.
+    Deleted(String),
+    HostStarted(LocalMountStatus),
+    HostStopped(LocalMountStatus),
 }
 
 /// What the console is told of.

@@ -6,14 +6,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
-use x_disk_spec::{CredentialState, CredentialStatus, LocalMountState, LocalMountStatus};
+use x_disk_spec::{LocalMountState, LocalMountStatus};
 
-use super::{dim, wrapped};
-use crate::tui::app::App;
+use super::{credential, dim, keen, wrapped};
+use crate::tui::app::{tag, App, LISTED};
 use crate::tui::format;
-
-/// The most mounts listed before the rest are only counted.
-const LISTED: u16 = 6;
 
 pub(super) fn draw(app: &App, frame: &mut Frame, body: Rect) {
     let inner = body.inner(Margin::new(1, 0));
@@ -28,15 +25,13 @@ pub(super) fn draw(app: &App, frame: &mut Frame, body: Rect) {
     // lines, and the mount on the host with two. What is left goes to the rows of the mounts,
     // up to `LISTED`, and then to what the mount on the host has to say.
     let least = 3 + 6 + if host.is_some() { 4 } else { 0 };
-    let spare = inner.height.saturating_sub(least);
-    let listed = (app.mounts.len().max(1) as u16).min(LISTED).min(1 + spare);
+    let spare = inner.height.saturating_sub(least) as usize;
+    let listed = app.mounts.len().clamp(1, LISTED).min(1 + spare);
     let host_height = host.as_ref().map_or(0, |lines| {
-        (lines.len() as u16 + 2)
-            .max(4)
-            .min(4 + spare - (listed - 1))
-    });
+        (lines.len() + 2).max(4).min(4 + spare - (listed - 1))
+    }) as u16;
     let areas = Layout::vertical([
-        Constraint::Length(3 + listed),
+        Constraint::Length(3 + listed as u16),
         Constraint::Min(6),
         Constraint::Length(host_height),
     ])
@@ -47,15 +42,20 @@ pub(super) fn draw(app: &App, frame: &mut Frame, body: Rect) {
     resources(app, frame, lower[1]);
     rate(app, frame, lower[2]);
     if let Some(lines) = host {
-        let box_ = Block::bordered().title(" 本地挂载 ");
+        // The block is a row that can be picked, after the mounts: when it is, it says so.
+        let box_ = if app.host_is_picked() {
+            Block::bordered().title(" 本地挂载 › ").border_style(keen())
+        } else {
+            Block::bordered().title(" 本地挂载 ")
+        };
         frame.render_widget(Paragraph::new(lines), box_.inner(areas[2]));
         frame.render_widget(box_, areas[2]);
     }
 }
 
-fn mounts(app: &App, frame: &mut Frame, area: Rect, listed: u16) {
+fn mounts(app: &App, frame: &mut Frame, area: Rect, listed: usize) {
     let order = app.mounts_to_see_to();
-    let unlisted = order.len().saturating_sub(listed as usize);
+    let unlisted = order.len().saturating_sub(listed);
     let server = app
         .health
         .as_ref()
@@ -67,18 +67,22 @@ fn mounts(app: &App, frame: &mut Frame, area: Rect, listed: u16) {
         String::new()
     };
     let title = format!(" 挂载 ({}){server}{rest} ", app.mounts.len());
-    let header = Row::new(["路径", "驱动", "读写", "代理", "凭据"]).style(dim());
+    let header = Row::new(["", "路径", "驱动", "读写", "代理", "凭据"]).style(dim());
     let rows: Vec<Row> = if order.is_empty() {
         vec![Row::new(["没有挂载"])]
     } else {
         order
             .iter()
-            .take(listed as usize)
-            .map(|mount| {
+            .take(listed)
+            .enumerate()
+            .map(|(at, mount)| {
                 let (said, style) = credential(mount.credential.as_ref());
+                // The row that is picked stands out, as it is the one Enter is for.
+                let picked = at == app.picked;
                 Row::new(vec![
+                    Cell::from(if picked { "›" } else { " " }),
                     Cell::from(mount.mount_path.clone()),
-                    Cell::from(format!("{:?}", mount.driver_kind).to_lowercase()),
+                    Cell::from(tag(mount.driver_kind)),
                     Cell::from(if mount.capabilities.supports_write {
                         "读写"
                     } else {
@@ -87,10 +91,16 @@ fn mounts(app: &App, frame: &mut Frame, area: Rect, listed: u16) {
                     Cell::from(mount.proxy_id.clone().unwrap_or_else(|| "-".to_string())),
                     Cell::from(said).style(style),
                 ])
+                .style(if picked {
+                    Style::new().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new()
+                })
             })
             .collect()
     };
     let widths = [
+        Constraint::Length(2),
         Constraint::Length(16),
         Constraint::Length(8),
         Constraint::Length(6),
@@ -101,26 +111,6 @@ fn mounts(app: &App, frame: &mut Frame, area: Rect, listed: u16) {
         .header(header)
         .block(Block::bordered().title(title));
     frame.render_widget(table, area);
-}
-
-/// What is said of a mount's credentials, and how (`vfs-semantics.md`, section 15).
-fn credential(status: Option<&CredentialStatus>) -> (String, Style) {
-    let (said, color) = match status {
-        None => return ("—".to_string(), dim()),
-        Some(status) => match status.state {
-            CredentialState::Valid => ("正常".to_string(), Color::Green),
-            CredentialState::Expiring => ("即将过期".to_string(), Color::Yellow),
-            CredentialState::Expired => (
-                match &status.reason {
-                    Some(reason) => format!("已失效: {reason}"),
-                    None => "已失效".to_string(),
-                },
-                Color::Red,
-            ),
-            CredentialState::Unknown => ("未核对".to_string(), Color::DarkGray),
-        },
-    };
-    (said, Style::new().fg(color))
 }
 
 fn cache(app: &App, frame: &mut Frame, area: Rect) {

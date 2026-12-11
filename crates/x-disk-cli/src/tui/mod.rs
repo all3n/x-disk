@@ -1,6 +1,7 @@
 //! The terminal console, `x-disk tui`: a running picture of a server, and a way to see to it.
 
 mod app;
+mod form;
 mod format;
 mod input;
 mod log_buffer;
@@ -15,7 +16,7 @@ use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 
-use crate::client::{ApiClient, StreamEvent};
+use crate::client::{ApiClient, MountSpec, StreamEvent, Wait};
 use crate::ClientOpts;
 use message::{Effects, Message, Outcome, StreamCommand, Task};
 
@@ -124,6 +125,34 @@ async fn ask(api: Arc<ApiClient>, id: u64, task: Task, tell: mpsc::Sender<Messag
         Task::Health => api.health().await.map(Outcome::Health),
         Task::Mounts => api.mounts().await.map(Outcome::Mounts),
         Task::LocalMount => api.local_mount().await.map(Outcome::LocalMount),
+        Task::Schemas => api.driver_schemas().await.map(Outcome::Schemas),
+        Task::Config(path) => api.mount_config(&path).await.map(Outcome::Config),
+        Task::Secrets => api.secrets().await.map(Outcome::Secrets),
+        Task::Save(mount) => {
+            let spec = MountSpec {
+                mount_path: &mount.mount_path,
+                driver_id: mount.driver_id.as_deref(),
+                proxy_id: mount.proxy_id.as_deref(),
+                config: serde_json::Value::Object(mount.config.clone()),
+            };
+            // Building a drive can mean asking it something, and the host of the server can
+            // be slow to answer: neither is hurried.
+            let saved = if mount.exists {
+                api.update_mount(&spec, Wait::Patient).await
+            } else {
+                api.create_mount(&spec, Wait::Patient).await
+            };
+            saved.map(Outcome::Saved)
+        }
+        Task::DeleteMount(path) => api
+            .delete_mount(&path)
+            .await
+            .map(|()| Outcome::Deleted(path)),
+        Task::StartHost(request) => api
+            .start_local_mount(&request)
+            .await
+            .map(Outcome::HostStarted),
+        Task::StopHost => api.stop_local_mount().await.map(Outcome::HostStopped),
     };
     let _ = tell.send(Message::Done { id, result }).await;
 }
