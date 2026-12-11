@@ -62,6 +62,23 @@ impl Written {
             _ => None,
         }
     }
+
+    /// What a field starts as: a flag as its default has it, or off; a choice with none made;
+    /// text with the default in it, or empty.
+    fn blank(kind: &Kind, default: Option<&Value>) -> Self {
+        match kind {
+            Kind::Flag => Self::Flag(default.and_then(Value::as_bool).unwrap_or(false)),
+            Kind::Choice(_) => Self::Choice(None),
+            kind => {
+                let said = match default {
+                    Some(Value::String(said)) => said.clone(),
+                    Some(Value::Number(said)) => said.to_string(),
+                    _ => String::new(),
+                };
+                Self::Text(TextField::new(said, kind.is_secret()))
+            }
+        }
+    }
 }
 
 /// A drive's configuration as a form: a field for each of the schema's properties, in the order
@@ -92,27 +109,21 @@ impl Form {
                     .is_some_and(|required| required.iter().any(|said| said == name)),
                 kept: false,
             };
-            let written = match &field.kind {
-                Kind::Flag => Written::Flag(
-                    property
-                        .get("default")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                ),
-                Kind::Choice(_) => Written::Choice(None),
-                kind => {
-                    let said = match property.get("default") {
-                        Some(Value::String(said)) => said.clone(),
-                        Some(Value::Number(said)) => said.to_string(),
-                        _ => String::new(),
-                    };
-                    Written::Text(TextField::new(said, kind.is_secret()))
-                }
-            };
+            let written = Written::blank(&field.kind, property.get("default"));
             form.fields.push(field);
             form.written.push(written);
         }
         form
+    }
+
+    /// A form of these fields, in this order, with nothing written in them: for what the
+    /// server takes as it is, a secret or a proxy, whose fields are not a drive's to say.
+    pub(crate) fn the(fields: Vec<Field>) -> Self {
+        let written = fields
+            .iter()
+            .map(|field| Written::blank(&field.kind, None))
+            .collect();
+        Self { fields, written }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -182,6 +193,13 @@ impl Form {
         }
     }
 
+    /// Chooses `picked` of the choices of the field at `at`, as what a new one starts as.
+    pub(crate) fn choose(&mut self, at: usize, picked: Option<usize>) {
+        if let Some(Written::Choice(chosen)) = self.written.get_mut(at) {
+            *chosen = picked;
+        }
+    }
+
     /// Gives a key to the field at `at`; `false` when the key is not the field's to take, which
     /// leaves it to whatever is around the form.
     pub(crate) fn take(&mut self, at: usize, key: KeyEvent) -> bool {
@@ -233,20 +251,26 @@ impl Form {
     /// What is wrong with what was written, when something is: a field that cannot be left
     /// empty, or a number that is not one.
     pub(crate) fn wrong(&self) -> Option<String> {
+        self.wrong_as(|field| field.name.clone())
+    }
+
+    /// What is wrong with what was written, naming each field as `called` says it on the
+    /// screen.
+    pub(crate) fn wrong_as(&self, called: impl Fn(&Field) -> String) -> Option<String> {
         for (field, written) in self.rows() {
             match written {
                 Written::Text(text) => {
                     let said = text.value().trim();
                     if said.is_empty() {
                         if field.required && !field.kept {
-                            return Some(format!("{} 还没有填", field.name));
+                            return Some(format!("{} 还没有填", called(field)));
                         }
                     } else if field.kind == Kind::Number && number(said).is_none() {
-                        return Some(format!("{} 不是一个数字：{said}", field.name));
+                        return Some(format!("{} 不是一个数字：{said}", called(field)));
                     }
                 }
                 Written::Choice(None) if field.required => {
-                    return Some(format!("{} 还没有选", field.name));
+                    return Some(format!("{} 还没有选", called(field)));
                 }
                 _ => {}
             }

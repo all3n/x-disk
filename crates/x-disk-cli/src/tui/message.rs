@@ -3,7 +3,8 @@
 use crossterm::event::KeyEvent;
 use x_disk_spec::{
     AuthStatusResponse, CredentialEvent, DriverSchemaDescriptor, HealthResponse, LocalMountStatus,
-    MetricsSnapshot, MountConfigSnapshot, MountInfo, SecretListResponse, StartLocalMountRequest,
+    MetricsSnapshot, MountConfigSnapshot, MountInfo, ProxyListResponse, ProxyProtocol,
+    ProxySummary, PutSecretResponse, SecretListResponse, StartLocalMountRequest,
 };
 
 use crate::client::ClientError;
@@ -28,6 +29,14 @@ pub(crate) enum Task {
     /// The server's namespace, mounted on a directory of the server's host.
     StartHost(StartLocalMountRequest),
     StopHost,
+    /// A secret to be saved, with its value in the clear, the way the server keeps it encrypted.
+    SaveSecret(SecretToSend),
+    DeleteSecret(String),
+    /// The proxies the server keeps, without their passwords.
+    Proxies,
+    /// A proxy to be saved.
+    SaveProxy(ProxyToSend),
+    DeleteProxy(String),
 }
 
 /// The data a task brings back. Answers of one lane overtake each other: when a newer request
@@ -45,6 +54,11 @@ pub(crate) enum Lane {
     Delete,
     HostStart,
     HostStop,
+    SecretSave,
+    SecretDelete,
+    Proxies,
+    ProxySave,
+    ProxyDelete,
 }
 
 impl Task {
@@ -61,7 +75,66 @@ impl Task {
             Self::DeleteMount(_) => Lane::Delete,
             Self::StartHost(_) => Lane::HostStart,
             Self::StopHost => Lane::HostStop,
+            Self::SaveSecret(_) => Lane::SecretSave,
+            Self::DeleteSecret(_) => Lane::SecretDelete,
+            Self::SaveProxy(_) => Lane::ProxySave,
+            Self::DeleteProxy(_) => Lane::ProxyDelete,
+            Self::Proxies => Lane::Proxies,
         }
+    }
+}
+
+/// A secret as it is sent to the server: under which key, with which value, and what the key
+/// is for.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SecretToSend {
+    pub(crate) key: String,
+    pub(crate) value: String,
+    pub(crate) description: Option<String>,
+}
+
+// Said without the value.
+impl std::fmt::Debug for SecretToSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretToSend")
+            .field("key", &self.key)
+            .field("value", &"[REDACTED]")
+            .field("description", &self.description)
+            .finish()
+    }
+}
+
+/// A proxy as it is sent to the server. A password given takes the place of the one the
+/// server has; without one, it keeps it where `keep_password` says so.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ProxyToSend {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) protocol: ProxyProtocol,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) username: Option<String>,
+    pub(crate) password: Option<String>,
+    pub(crate) keep_password: bool,
+    pub(crate) no_proxy: Option<String>,
+    pub(crate) description: Option<String>,
+}
+
+// Said without the password.
+impl std::fmt::Debug for ProxyToSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyToSend")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("keep_password", &self.keep_password)
+            .field("no_proxy", &self.no_proxy)
+            .field("description", &self.description)
+            .finish()
     }
 }
 
@@ -106,6 +179,15 @@ pub(crate) enum Outcome {
     Deleted(String),
     HostStarted(LocalMountStatus),
     HostStopped(LocalMountStatus),
+    /// The secret as the server keeps it, and what became of each mount that takes a
+    /// credential from it.
+    SecretSaved(PutSecretResponse),
+    /// The secret under the key is gone.
+    SecretDeleted(String),
+    Proxies(ProxyListResponse),
+    ProxySaved(ProxySummary),
+    /// The proxy under the id is gone.
+    ProxyDeleted(String),
 }
 
 /// What the console is told of.

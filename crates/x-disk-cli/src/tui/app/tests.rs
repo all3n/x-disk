@@ -5,8 +5,9 @@ use x_disk_drivers::builtin_driver_schema_descriptors;
 use x_disk_spec::{
     AuthStatusResponse, BlockCacheStats, CreateMountRequest, CredentialEvent, CredentialState,
     CredentialStatus, DatabaseKind, DriverKind, HealthResponse, LocalMountState, LocalMountStatus,
-    LocalMountVia, MetricsSnapshot, MountConfigSnapshot, MountInfo, ResourceUsage,
-    SecretListResponse, SecretSummary, StartLocalMountRequest,
+    LocalMountVia, MetricsSnapshot, MountConfigSnapshot, MountInfo, ProxyListResponse,
+    ProxyProtocol, ProxySummary, PutSecretResponse, ResourceUsage, SecretListResponse,
+    SecretMountUpdate, SecretSummary, StartLocalMountRequest,
 };
 
 use super::*;
@@ -899,13 +900,17 @@ fn the_connect_screen_says_what_to_do_about_whatever_went_wrong() {
     );
 }
 
-/// The keys of the pages are said as they are: a range once they follow each other, each of
-/// them while some are missing in between.
+/// The keys of the pages are said as they are: a range once they follow each other; while
+/// some are missing in between, only that they are digits, for the row of the pages says
+/// which opens what.
 #[test]
 fn the_keys_of_the_pages_are_said_as_they_are() {
-    assert_eq!(Tab::page_keys(), "1/2/6");
+    // The page of the files (3) is still to come.
+    assert_eq!(Tab::page_keys(), "数字");
     assert_eq!(Tab::behind('1'), Some(Tab::Overview));
     assert_eq!(Tab::behind('2'), Some(Tab::Mounts));
+    assert_eq!(Tab::behind('4'), Some(Tab::Secrets));
+    assert_eq!(Tab::behind('5'), Some(Tab::Proxies));
     assert_eq!(Tab::behind('6'), Some(Tab::Logs));
     assert_eq!(Tab::behind('3'), None);
     assert_eq!(
@@ -914,25 +919,25 @@ fn the_keys_of_the_pages_are_said_as_they_are() {
             "↑↓ 选择",
             "Enter 查看",
             "r 刷新",
-            "1/2/6 页签",
+            "数字 页签",
             "? 帮助",
             "q 退出"
         ]
     );
-    assert_eq!(
-        Tab::Mounts.hints(),
-        [
-            "↑↓ 选择",
-            "Enter 查看/编辑",
-            "a 新增",
-            "d 删除",
-            "r 刷新",
-            "1/2/6 页签",
-            "? 帮助",
-            "q 退出"
-        ]
-    );
-    assert_eq!(Tab::Logs.hints(), ["1/2/6 页签", "? 帮助", "q 退出"]);
+    let written = [
+        "↑↓ 选择",
+        "Enter 查看/编辑",
+        "a 新增",
+        "d 删除",
+        "r 刷新",
+        "数字 页签",
+        "? 帮助",
+        "q 退出",
+    ];
+    assert_eq!(Tab::Mounts.hints(), written);
+    assert_eq!(Tab::Secrets.hints(), written);
+    assert_eq!(Tab::Proxies.hints(), written);
+    assert_eq!(Tab::Logs.hints(), ["数字 页签", "? 帮助", "q 退出"]);
     // Around the ends: the first page comes after the last.
     assert_eq!(
         (Tab::Overview.previous(), Tab::Logs.next()),
@@ -1707,7 +1712,10 @@ fn a_mount_is_taken_away_only_once_enter_is_pressed_after_d() {
     app.mounts = vec![mount("/a", None), mount("/b", None)];
     // `d` asks; nothing is asked of the server until Enter.
     assert!(pressed(&mut app, now, KeyCode::Char('d')).tasks.is_empty());
-    assert_eq!(app.overlay, Overlay::Deleting("/a".to_string()));
+    assert_eq!(
+        app.overlay,
+        Overlay::Deleting(Deleting::Mount("/a".to_string()))
+    );
     for code in [
         KeyCode::Char('d'),
         KeyCode::Char('x'),
@@ -1715,7 +1723,10 @@ fn a_mount_is_taken_away_only_once_enter_is_pressed_after_d() {
         KeyCode::Tab,
     ] {
         pressed(&mut app, now, code);
-        assert_eq!(app.overlay, Overlay::Deleting("/a".to_string()));
+        assert_eq!(
+            app.overlay,
+            Overlay::Deleting(Deleting::Mount("/a".to_string()))
+        );
     }
     pressed(&mut app, now, KeyCode::Esc);
     assert_eq!(app.overlay, Overlay::Nothing);
@@ -1723,7 +1734,10 @@ fn a_mount_is_taken_away_only_once_enter_is_pressed_after_d() {
     // Another mount picked: that is the one asked about, and Enter takes it away.
     pressed(&mut app, now, KeyCode::Down);
     pressed(&mut app, now, KeyCode::Char('d'));
-    assert_eq!(app.overlay, Overlay::Deleting("/b".to_string()));
+    assert_eq!(
+        app.overlay,
+        Overlay::Deleting(Deleting::Mount("/b".to_string()))
+    );
     let effects = pressed(&mut app, now, KeyCode::Enter);
     assert_eq!(asked(&effects), [Task::DeleteMount("/b".to_string())]);
     assert_eq!(app.overlay, Overlay::Nothing);
@@ -2267,4 +2281,907 @@ fn the_pick_moves_over_the_mounts_and_opens_what_it_is_on() {
     app.mounts = vec![mount("/a", None)];
     app.update(Message::Redraw, now);
     assert_eq!(app.picked, 0);
+}
+
+// What the pages of the secrets and the proxies do from here on: a secret is written and
+// sent, and what became of each mount that takes a credential from it is told; a proxy is
+// written and sent, keeping the password it has; one of either is taken away.
+
+/// A secret as the server lists it, changed at the epoch of these tests.
+fn secret(key: &str, description: Option<&str>) -> SecretSummary {
+    SecretSummary {
+        key: key.to_string(),
+        description: description.map(str::to_string),
+        updated_at_ms: 1_700_000_000_000,
+    }
+}
+
+/// A proxy as the server lists it.
+fn proxy(id: &str, has_password: bool) -> ProxySummary {
+    proxy_named(id, &format!("{id} 出口"), has_password)
+}
+
+/// A proxy as the server lists it, by the name it goes by.
+fn proxy_named(id: &str, name: &str, has_password: bool) -> ProxySummary {
+    ProxySummary {
+        id: id.to_string(),
+        name: name.to_string(),
+        protocol: ProxyProtocol::Socks5,
+        host: "127.0.0.1".to_string(),
+        port: 1080,
+        username: Some("sentinel-user".to_string()),
+        has_password,
+        no_proxy: Some("localhost,127.0.0.1".to_string()),
+        description: Some("公司出口".to_string()),
+        endpoint: "socks5://127.0.0.1:1080".to_string(),
+        updated_at_ms: 1_700_000_000_000,
+    }
+}
+
+/// What the secrets the server keeps are listed as.
+fn secrets(secrets: Vec<SecretSummary>) -> Outcome {
+    Outcome::Secrets(SecretListResponse {
+        database_kind: DatabaseKind::Sqlite,
+        secrets,
+    })
+}
+
+/// What the proxies the server keeps are listed as.
+fn proxies(proxies: Vec<ProxySummary>) -> Outcome {
+    Outcome::Proxies(ProxyListResponse {
+        database_kind: DatabaseKind::Sqlite,
+        proxies,
+    })
+}
+
+/// What the server says of itself, with the database it keeps secrets and proxies in, or
+/// with none.
+fn said_of(kind: Option<DatabaseKind>) -> Outcome {
+    Outcome::Health(HealthResponse {
+        status: "ok".to_string(),
+        version: "0.1.0".to_string(),
+        mount_count: 0,
+        database_kind: kind,
+    })
+}
+
+/// The console on its page of the secrets, with the server's secrets read and the server
+/// known to keep them.
+fn on_secrets(listed: Vec<SecretSummary>) -> App {
+    let mut app = ready();
+    app.tab = Tab::Secrets;
+    app.health = Some(HealthResponse {
+        status: "ok".to_string(),
+        version: "0.1.0".to_string(),
+        mount_count: 0,
+        database_kind: Some(DatabaseKind::Sqlite),
+    });
+    app.secrets = Some(SecretListResponse {
+        database_kind: DatabaseKind::Sqlite,
+        secrets: listed,
+    });
+    app
+}
+
+/// The console on its page of the proxies, with the server's proxies read.
+fn on_proxies(listed: Vec<ProxySummary>) -> App {
+    let mut app = on_secrets(Vec::new());
+    app.tab = Tab::Proxies;
+    app.proxies = Some(ProxyListResponse {
+        database_kind: DatabaseKind::Sqlite,
+        proxies: listed,
+    });
+    app
+}
+
+/// The form of the secret or the proxy that is open.
+fn kept(app: &App) -> &KeptForm {
+    match &app.overlay {
+        Overlay::Kept(form) => form,
+        _ => panic!("a secret or a proxy is being written: {:?}", app.overlay),
+    }
+}
+
+/// Moves the keys to the field called `label` of the form that is open, with Tab.
+fn kept_on(app: &mut App, now: Instant, label: &str) {
+    for _ in 0..64 {
+        if kept(app).label(kept(app).focus) == label {
+            return;
+        }
+        pressed(app, now, KeyCode::Tab);
+    }
+    panic!("{label} is a field of the form");
+}
+
+/// The secret or the proxy that was asked to be sent.
+fn kept_saving(effects: &Effects) -> Task {
+    match asked(effects).as_slice() {
+        [task] => task.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A new secret is written with its value masked, and sent whole. The form stays while it
+/// is on its way, and nothing is sent twice. What became of each mount that takes a
+/// credential from it is told, a line for each, and written down.
+#[test]
+fn a_new_secret_is_sent_whole_and_what_became_of_the_mounts_is_told() {
+    let mut app = on_secrets(vec![secret("r2-key", Some("R2 的密钥"))]);
+    let now = Instant::now();
+    // A new one starts at its key.
+    assert!(pressed(&mut app, now, KeyCode::Char('a')).tasks.is_empty());
+    assert_eq!(kept(&app).focus, 0);
+    write(&mut app, now, "quark-cookie");
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, " SENTINEL-SECRET-VALUE ");
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, "夸克的 Cookie");
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    let Task::SaveSecret(sent) = kept_saving(&effects) else {
+        panic!("{:?}", asked(&effects));
+    };
+    assert_eq!(sent.key, "quark-cookie");
+    // The value is what was written, spaces at its ends and all.
+    assert_eq!(sent.value, " SENTINEL-SECRET-VALUE ");
+    assert_eq!(sent.description.as_deref(), Some("夸克的 Cookie"));
+
+    // On its way: the form stays, and Enter sends nothing twice.
+    assert!(kept(&app).is_of(Kept::Secret, "quark-cookie"));
+    assert_eq!(
+        app.working.as_ref().map(|(_, said)| said.as_str()),
+        Some("保存密钥…")
+    );
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    // The value is nowhere to be read: not in what is said, nor in the log, nor in what is
+    // asked of the server as it is written down.
+    let said = format!(
+        "{}{:?}{:?}",
+        app.logs.read().join("\n"),
+        effects,
+        asked(&effects)
+    );
+    assert!(!said.contains("SENTINEL-SECRET-VALUE"), "{said}");
+
+    // Saved: what became of each mount is told, a line for each, and written down.
+    let [save] = numbers(effects);
+    let effects = app.update(
+        Message::Done {
+            id: save,
+            result: Ok(Outcome::SecretSaved(PutSecretResponse {
+                secret: secret("quark-cookie", Some("夸克的 Cookie")),
+                mounts: vec![
+                    SecretMountUpdate {
+                        mount_path: "/quark".to_string(),
+                        rebuilt: true,
+                        reason: None,
+                    },
+                    SecretMountUpdate {
+                        mount_path: "/quark-b".to_string(),
+                        rebuilt: false,
+                        reason: Some("drive is busy".to_string()),
+                    },
+                    SecretMountUpdate {
+                        mount_path: "/quark-c".to_string(),
+                        rebuilt: true,
+                        reason: Some("could not check".to_string()),
+                    },
+                ],
+            })),
+        },
+        now,
+    );
+    let lines = [
+        "/quark 已以新值重建",
+        "/quark-b 保留原值：drive is busy",
+        "/quark-c 已以新值重建，但新值没能核对：could not check",
+    ];
+    assert_eq!(
+        app.overlay,
+        Overlay::Told {
+            title: "已保存密钥 quark-cookie".to_string(),
+            lines: lines.iter().map(|line| line.to_string()).collect(),
+        }
+    );
+    let log = app.logs.read().join("\n");
+    for line in lines {
+        assert!(log.contains(&format!("密钥 quark-cookie：{line}")), "{log}");
+    }
+    assert!(!log.contains("SENTINEL-SECRET-VALUE"), "{log}");
+    assert_eq!(
+        noted(&app),
+        Some((String::new(), "已保存密钥 quark-cookie".to_string(), false))
+    );
+    // The list is read again, and when it was read is kept.
+    assert_eq!(asked(&effects), [Task::Secrets]);
+    let [reading] = numbers(effects);
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Ok(secrets(vec![secret("quark-cookie", None)])),
+        },
+        now,
+    );
+    assert!(app.secrets_read_at_ms > 1_700_000_000_000);
+    // Read, and closed: Enter or Esc.
+    pressed(&mut app, now, KeyCode::Char('x'));
+    assert!(matches!(app.overlay, Overlay::Told { .. }));
+    pressed(&mut app, now, KeyCode::Enter);
+    assert_eq!(app.overlay, Overlay::Nothing);
+}
+
+/// A secret that is there is written again, for the server never says what its value is: its
+/// key is kept, its description is there to be changed, and the value is written anew.
+#[test]
+fn a_secret_that_is_there_is_written_again_with_its_value() {
+    let mut app = on_secrets(vec![secret("r2-key", Some("R2 的密钥"))]);
+    let now = Instant::now();
+    pressed(&mut app, now, KeyCode::Enter);
+    // One that is there keeps its key: the keys start at the value.
+    assert_eq!(kept(&app).stops(), [1, 2]);
+    assert_eq!(kept(&app).focus, 1);
+    // The value is empty, and Enter says so before anything is sent.
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    assert!(effects.tasks.is_empty());
+    assert_eq!(kept(&app).wrong.as_deref(), Some("值 还没有填"));
+
+    write(&mut app, now, "SENTINEL-REPLACED");
+    pressed(&mut app, now, KeyCode::Tab);
+    held(&mut app, now, KeyCode::Char('u'));
+    write(&mut app, now, "换过的");
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    let Task::SaveSecret(sent) = kept_saving(&effects) else {
+        panic!("{:?}", asked(&effects));
+    };
+    assert_eq!(
+        (
+            sent.key.as_str(),
+            sent.value.as_str(),
+            sent.description.as_deref()
+        ),
+        ("r2-key", "SENTINEL-REPLACED", Some("换过的"))
+    );
+
+    // Saved, with no mount taking a credential from it: the form closes, and that is all.
+    let [save] = numbers(effects);
+    let effects = app.update(
+        Message::Done {
+            id: save,
+            result: Ok(Outcome::SecretSaved(PutSecretResponse {
+                secret: secret("r2-key", Some("换过的")),
+                mounts: Vec::new(),
+            })),
+        },
+        now,
+    );
+    assert_eq!(app.overlay, Overlay::Nothing);
+    assert_eq!(
+        app.note.as_ref().map(|note| note.text.as_str()),
+        Some("已保存密钥 r2-key")
+    );
+    assert_eq!(asked(&effects), [Task::Secrets]);
+}
+
+/// What is written is checked before anything is sent: a key the server would not take, and
+/// a field that cannot be left empty, each named as it is on the screen.
+#[test]
+fn what_is_written_of_a_secret_wrong_is_said_before_anything_is_sent() {
+    let mut app = on_secrets(Vec::new());
+    let now = Instant::now();
+    pressed(&mut app, now, KeyCode::Char('a'));
+    // Nothing written: the key has to be, and the value after it.
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    assert_eq!(kept(&app).wrong.as_deref(), Some("键 还没有填"));
+    write(&mut app, now, "a/b");
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    assert_eq!(kept(&app).wrong.as_deref(), Some("键里不能有 / 或 \\"));
+    // Put right: what was said is gone, and the value is asked for.
+    held(&mut app, now, KeyCode::Char('u'));
+    assert!(kept(&app).wrong.is_none());
+    write(&mut app, now, "ab");
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    assert_eq!(kept(&app).wrong.as_deref(), Some("值 还没有填"));
+    // Nothing is on its way, and nothing failed.
+    assert!(app.working.is_none());
+    assert!(!app.logs.read().iter().any(|line| line.contains("失败")));
+}
+
+/// What came of a secret is told over the page unless something else was opened meanwhile:
+/// then the log has it, and the form opened is left as it is.
+#[test]
+fn what_became_of_a_secret_is_told_unless_something_else_is_open() {
+    let mut app = on_secrets(Vec::new());
+    let now = Instant::now();
+    pressed(&mut app, now, KeyCode::Char('a'));
+    write(&mut app, now, "k");
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, "SENTINEL-ONE");
+    let [save] = numbers(pressed(&mut app, now, KeyCode::Enter));
+
+    // Left with Esc, and another opened meanwhile.
+    pressed(&mut app, now, KeyCode::Esc);
+    pressed(&mut app, now, KeyCode::Char('a'));
+    write(&mut app, now, "other");
+    app.update(
+        Message::Done {
+            id: save,
+            result: Ok(Outcome::SecretSaved(PutSecretResponse {
+                secret: secret("k", None),
+                mounts: vec![SecretMountUpdate {
+                    mount_path: "/quark".to_string(),
+                    rebuilt: true,
+                    reason: None,
+                }],
+            })),
+        },
+        now,
+    );
+    // The other form is left as it is, with what was written in it.
+    assert!(kept(&app).is_of(Kept::Secret, "other"));
+    assert_eq!(kept(&app).written(0).as_deref(), Some("other"));
+    assert!(app
+        .logs
+        .read()
+        .contains(&"密钥 k：/quark 已以新值重建".to_string()));
+    assert_eq!(
+        app.note.as_ref().map(|note| note.text.as_str()),
+        Some("已保存密钥 k")
+    );
+}
+
+/// What the server refuses of a secret is said in the form it was sent from, which stays
+/// with what was written; a form of another, opened meanwhile, is left alone.
+#[test]
+fn what_the_server_refuses_of_a_secret_stays_in_the_form_that_sent_it() {
+    let mut app = on_secrets(Vec::new());
+    let now = Instant::now();
+    pressed(&mut app, now, KeyCode::Char('a'));
+    write(&mut app, now, "one");
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, "SENTINEL-ONE");
+    let [first] = numbers(pressed(&mut app, now, KeyCode::Enter));
+
+    // Left with Esc, and another opened before the answer comes.
+    pressed(&mut app, now, KeyCode::Esc);
+    pressed(&mut app, now, KeyCode::Char('a'));
+    write(&mut app, now, "two");
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, "SENTINEL-TWO");
+    let refused = || {
+        Err(ClientError::Refused(Refused {
+            status: StatusCode::BAD_REQUEST,
+            code: Some("VFS_INVALID_ARGUMENT".to_string()),
+            message: "secret value rejected".to_string(),
+        }))
+    };
+    app.update(
+        Message::Done {
+            id: first,
+            result: refused(),
+        },
+        now,
+    );
+    let said = "server returned HTTP 400 Bad Request [VFS_INVALID_ARGUMENT]: secret value rejected";
+    // Said under the page, and in no form: the one that is open is of another secret.
+    assert!(kept(&app).is_of(Kept::Secret, "two"));
+    assert!(kept(&app).wrong.is_none());
+    assert_eq!(
+        noted(&app),
+        Some(("保存密钥".to_string(), said.to_string(), true))
+    );
+
+    // The second is refused too: in its form, which stays with what was written.
+    let [second] = numbers(pressed(&mut app, now, KeyCode::Enter));
+    app.update(
+        Message::Done {
+            id: second,
+            result: refused(),
+        },
+        now,
+    );
+    assert_eq!(kept(&app).wrong.as_deref(), Some(said));
+    assert_eq!(kept(&app).written(1).as_deref(), Some("SENTINEL-TWO"));
+    // Put right, and sent again: what was said is gone from the form, and with it.
+    write(&mut app, now, "!");
+    assert!(kept(&app).wrong.is_none());
+    let Task::SaveSecret(sent) = kept_saving(&pressed(&mut app, now, KeyCode::Enter)) else {
+        panic!("it is sent again");
+    };
+    assert_eq!(sent.value, "SENTINEL-TWO!");
+    assert!(app.note.is_none());
+}
+
+/// The gateway turning a save away is about the token: nothing of what was written is kept.
+#[test]
+fn a_token_refused_while_a_secret_is_saved_leaves_nothing_of_it() {
+    let mut app = on_secrets(Vec::new());
+    let now = Instant::now();
+    pressed(&mut app, now, KeyCode::Char('a'));
+    write(&mut app, now, "k");
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, "SENTINEL-VALUE");
+    let [save] = numbers(pressed(&mut app, now, KeyCode::Enter));
+    app.update(
+        Message::Done {
+            id: save,
+            result: Err(refused_token()),
+        },
+        now,
+    );
+    assert_eq!(app.screen, Screen::Connect);
+    assert_eq!(app.overlay, Overlay::Nothing);
+    assert!(app.working.is_none());
+    let said = format!("{:?}{}", app.overlay, app.logs.read().join("\n"));
+    assert!(!said.contains("SENTINEL-VALUE"), "{said}");
+}
+
+/// A secret is taken away by `d` and then Enter. When it is gone the list is read again;
+/// when the server says there is none, that stays said until Esc.
+#[test]
+fn a_secret_is_taken_away_only_once_enter_is_pressed_after_d() {
+    let mut app = on_secrets(vec![secret("gone", None), secret("kept", None)]);
+    let now = Instant::now();
+    pressed(&mut app, now, KeyCode::Down);
+    assert!(pressed(&mut app, now, KeyCode::Char('d')).tasks.is_empty());
+    assert_eq!(
+        app.overlay,
+        Overlay::Deleting(Deleting::Secret("kept".to_string()))
+    );
+    pressed(&mut app, now, KeyCode::Esc);
+    assert_eq!(app.overlay, Overlay::Nothing);
+
+    pressed(&mut app, now, KeyCode::Char('d'));
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    assert_eq!(asked(&effects), [Task::DeleteSecret("kept".to_string())]);
+    assert_eq!(app.overlay, Overlay::Nothing);
+    assert_eq!(
+        app.working.as_ref().map(|(_, said)| said.as_str()),
+        Some("删除密钥…")
+    );
+    let [gone] = numbers(effects);
+    let effects = app.update(
+        Message::Done {
+            id: gone,
+            result: Ok(Outcome::SecretDeleted("kept".to_string())),
+        },
+        now,
+    );
+    assert_eq!(
+        app.note.as_ref().map(|note| note.text.as_str()),
+        Some("已删除密钥 kept")
+    );
+    assert_eq!(asked(&effects), [Task::Secrets]);
+    // The list is read again: one is left, and it is the one picked.
+    let [reading] = numbers(effects);
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Ok(secrets(vec![secret("gone", None)])),
+        },
+        now,
+    );
+    assert_eq!(app.picked, 0);
+    assert_eq!(
+        app.picked_secret().map(|secret| secret.key.as_str()),
+        Some("gone")
+    );
+
+    // The server says there is none: said, and it stays said until Esc.
+    pressed(&mut app, now, KeyCode::Char('d'));
+    let [gone] = numbers(pressed(&mut app, now, KeyCode::Enter));
+    app.update(
+        Message::Done {
+            id: gone,
+            result: Err(ClientError::Refused(Refused {
+                status: StatusCode::NOT_FOUND,
+                code: Some("VFS_NOT_FOUND".to_string()),
+                message: "entry not found: secret not found: gone".to_string(),
+            })),
+        },
+        now,
+    );
+    assert_eq!(
+        noted(&app),
+        Some((
+            "删除密钥".to_string(),
+            "server returned HTTP 404 Not Found [VFS_NOT_FOUND]: entry not found: secret not found: gone"
+                .to_string(),
+            true
+        ))
+    );
+    assert!(app.note.as_ref().is_some_and(|note| note.until.is_none()));
+    assert!(app.working.is_none());
+}
+
+/// A new proxy is written and sent as it was written, its password too; its protocol is one
+/// of the ways there are to speak to it, and its port has to be one.
+#[test]
+fn a_new_proxy_is_written_and_sent_as_it_was_written() {
+    let mut app = on_proxies(Vec::new());
+    let now = Instant::now();
+    pressed(&mut app, now, KeyCode::Char('a'));
+    // A new one is spoken to the common way until another is chosen.
+    assert_eq!(kept(&app).protocol(), ProxyProtocol::Http);
+    write(&mut app, now, "corp");
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, "公司出口");
+    pressed(&mut app, now, KeyCode::Tab);
+    // Round the ways there are.
+    for way in [
+        ProxyProtocol::Https,
+        ProxyProtocol::Socks5,
+        ProxyProtocol::Socks5h,
+        ProxyProtocol::Http,
+        ProxyProtocol::Https,
+    ] {
+        pressed(&mut app, now, KeyCode::Char(' '));
+        assert_eq!(kept(&app).protocol(), way);
+    }
+    pressed(&mut app, now, KeyCode::Char(' '));
+    assert_eq!(kept(&app).protocol(), ProxyProtocol::Socks5);
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, "proxy.corp.example");
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, "abc");
+    // A port that is not a number, and one that is not a port: said, and nothing sent.
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    assert_eq!(kept(&app).wrong.as_deref(), Some("端口 不是一个数字：abc"));
+    held(&mut app, now, KeyCode::Char('u'));
+    write(&mut app, now, "70000");
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    assert_eq!(
+        kept(&app).wrong.as_deref(),
+        Some("端口要在 1 到 65535 之间")
+    );
+    held(&mut app, now, KeyCode::Char('u'));
+    write(&mut app, now, "1080");
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, "sentinel-user");
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, "SENTINEL-PROXY-PASSWORD");
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, "localhost");
+    pressed(&mut app, now, KeyCode::Tab);
+    write(&mut app, now, "走公司出口");
+
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    let Task::SaveProxy(sent) = kept_saving(&effects) else {
+        panic!("{:?}", asked(&effects));
+    };
+    assert_eq!(
+        sent,
+        ProxyToSend {
+            id: "corp".to_string(),
+            name: "公司出口".to_string(),
+            protocol: ProxyProtocol::Socks5,
+            host: "proxy.corp.example".to_string(),
+            port: 1080,
+            username: Some("sentinel-user".to_string()),
+            password: Some("SENTINEL-PROXY-PASSWORD".to_string()),
+            keep_password: false,
+            no_proxy: Some("localhost".to_string()),
+            description: Some("走公司出口".to_string()),
+        }
+    );
+    // The form stays while it is on its way, and nothing is sent twice; the password is
+    // nowhere to be read.
+    assert!(kept(&app).is_of(Kept::Proxy, "corp"));
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    let said = format!(
+        "{}{:?}{:?}",
+        app.logs.read().join("\n"),
+        effects,
+        asked(&effects)
+    );
+    assert!(!said.contains("SENTINEL-PROXY-PASSWORD"), "{said}");
+
+    // Saved: the form closes, and the list is read again.
+    let [save] = numbers(effects);
+    let effects = app.update(
+        Message::Done {
+            id: save,
+            result: Ok(Outcome::ProxySaved(proxy("corp", true))),
+        },
+        now,
+    );
+    assert_eq!(app.overlay, Overlay::Nothing);
+    assert_eq!(
+        app.note.as_ref().map(|note| note.text.as_str()),
+        Some("已保存代理 corp")
+    );
+    assert_eq!(asked(&effects), [Task::Proxies]);
+}
+
+/// A proxy that is there is changed with the password the server keeps left as it is; one
+/// that is written takes its place. Its id stays.
+#[test]
+fn a_proxy_that_is_there_keeps_its_password_unless_one_is_written() {
+    let mut app = on_proxies(vec![proxy("corp", true)]);
+    let now = Instant::now();
+    pressed(&mut app, now, KeyCode::Enter);
+    // One that is there keeps its id: the keys start at the name.
+    assert_eq!(kept(&app).stops(), (1..9).collect::<Vec<_>>());
+    assert!(kept(&app).fields.field(PASSWORD).kept);
+
+    // Only the name is changed: the password the server has stays.
+    kept_on(&mut app, now, "名称");
+    held(&mut app, now, KeyCode::Char('u'));
+    write(&mut app, now, "别的名字");
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    let Task::SaveProxy(sent) = kept_saving(&effects) else {
+        panic!("{:?}", asked(&effects));
+    };
+    assert_eq!(
+        sent,
+        ProxyToSend {
+            id: "corp".to_string(),
+            name: "别的名字".to_string(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            username: Some("sentinel-user".to_string()),
+            password: None,
+            keep_password: true,
+            no_proxy: Some("localhost,127.0.0.1".to_string()),
+            description: Some("公司出口".to_string()),
+        }
+    );
+    let [save] = numbers(effects);
+    let changed = || proxy_named("corp", "别的名字", true);
+    let effects = app.update(
+        Message::Done {
+            id: save,
+            result: Ok(Outcome::ProxySaved(changed())),
+        },
+        now,
+    );
+    assert_eq!(app.overlay, Overlay::Nothing);
+    // The list is read again.
+    let [reading] = numbers(effects);
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Ok(proxies(vec![changed()])),
+        },
+        now,
+    );
+
+    // A password written takes the place of the one there is.
+    pressed(&mut app, now, KeyCode::Enter);
+    kept_on(&mut app, now, "密码");
+    write(&mut app, now, "SENTINEL-NEW-PASSWORD");
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    let Task::SaveProxy(sent) = kept_saving(&effects) else {
+        panic!("{:?}", asked(&effects));
+    };
+    assert_eq!(
+        (sent.password.as_deref(), sent.keep_password),
+        (Some("SENTINEL-NEW-PASSWORD"), false)
+    );
+    // Nothing else of it was touched.
+    assert_eq!(sent.name, "别的名字");
+    assert_eq!(sent.username.as_deref(), Some("sentinel-user"));
+}
+
+/// A proxy a mount goes through is not taken away from under it: which mount it is, the
+/// console says. Where it knows of no such mount, the server's words are said.
+#[test]
+fn a_proxy_a_mount_goes_through_is_not_taken_away() {
+    let mut app = on_proxies(vec![proxy("corp", true)]);
+    let now = Instant::now();
+    let mut quark = mount("/quark", None);
+    quark.proxy_id = Some("corp".to_string());
+    app.mounts = vec![quark];
+    pressed(&mut app, now, KeyCode::Char('d'));
+    assert_eq!(
+        app.overlay,
+        Overlay::Deleting(Deleting::Proxy("corp".to_string()))
+    );
+    let [gone] = numbers(pressed(&mut app, now, KeyCode::Enter));
+    assert_eq!(
+        asked(&app.update(Message::Redraw, now)).as_slice(),
+        [].as_slice()
+    );
+    app.update(
+        Message::Done {
+            id: gone,
+            result: Err(ClientError::Refused(Refused {
+                status: StatusCode::CONFLICT,
+                code: Some("VFS_ALREADY_EXISTS".to_string()),
+                message: "proxy 'corp' is currently in use by mount '/quark'".to_string(),
+            })),
+        },
+        now,
+    );
+    assert_eq!(
+        noted(&app),
+        Some((
+            "删除代理".to_string(),
+            "挂载 /quark 正在用这个代理，先把那个挂载的代理改掉".to_string(),
+            true
+        ))
+    );
+    assert!(app.note.as_ref().is_some_and(|note| note.until.is_none()));
+    assert!(app.overlay == Overlay::Nothing && app.working.is_none());
+
+    // A mount the console has not read of: the server's words are said.
+    app.mounts.clear();
+    pressed(&mut app, now, KeyCode::Esc);
+    pressed(&mut app, now, KeyCode::Char('d'));
+    let [gone] = numbers(pressed(&mut app, now, KeyCode::Enter));
+    app.update(
+        Message::Done {
+            id: gone,
+            result: Err(ClientError::Refused(Refused {
+                status: StatusCode::CONFLICT,
+                code: Some("VFS_ALREADY_EXISTS".to_string()),
+                message: "proxy 'corp' is currently in use by mount '/elsewhere'".to_string(),
+            })),
+        },
+        now,
+    );
+    assert_eq!(
+        noted(&app).map(|(head, text, failed)| (head, failed, text.contains(
+            "server returned HTTP 409 Conflict [VFS_ALREADY_EXISTS]: proxy 'corp' is currently in use by mount '/elsewhere'"
+        ))),
+        Some(("删除代理".to_string(), true, true))
+    );
+
+    // Gone from under no mount, it is taken away, and the list is read again.
+    pressed(&mut app, now, KeyCode::Esc);
+    pressed(&mut app, now, KeyCode::Char('d'));
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    assert_eq!(asked(&effects), [Task::DeleteProxy("corp".to_string())]);
+    let [gone] = numbers(effects);
+    let effects = app.update(
+        Message::Done {
+            id: gone,
+            result: Ok(Outcome::ProxyDeleted("corp".to_string())),
+        },
+        now,
+    );
+    assert_eq!(
+        app.note.as_ref().map(|note| note.text.as_str()),
+        Some("已删除代理 corp")
+    );
+    assert_eq!(asked(&effects), [Task::Proxies]);
+}
+
+/// Where the server keeps no secrets and no proxies, the pages ask for nothing and say why,
+/// and nothing is written on them. Before the server has said whether it keeps any, it is
+/// asked, and the reading follows that.
+#[test]
+fn where_the_server_keeps_no_secrets_or_proxies_nothing_is_asked_for() {
+    let now = Instant::now();
+    let mut app = ready();
+    // The server has not said yet: it is asked, and the list follows.
+    assert_eq!(app.keeps(), None);
+    let effects = pressed(&mut app, now, KeyCode::Char('4'));
+    assert_eq!(asked(&effects), [Task::Health]);
+    let [health] = numbers(effects);
+    let effects = app.update(
+        Message::Done {
+            id: health,
+            result: Ok(said_of(Some(DatabaseKind::Sqlite))),
+        },
+        now,
+    );
+    assert_eq!(app.keeps(), Some(true));
+    assert_eq!(asked(&effects), [Task::Secrets]);
+    let [reading] = numbers(effects);
+    let effects = app.update(
+        Message::Done {
+            id: reading,
+            result: Ok(secrets(vec![secret("k", None)])),
+        },
+        now,
+    );
+    assert!(effects.tasks.is_empty());
+    // Read once: opening the page again reads it again, as `r` does.
+    let effects = pressed(&mut app, now, KeyCode::Char('5'));
+    assert_eq!(asked(&effects), [Task::Proxies]);
+    let [reading] = numbers(effects);
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Ok(proxies(Vec::new())),
+        },
+        now,
+    );
+
+    // A server that keeps none: nothing is asked for, and nothing can be written.
+    let mut app = ready();
+    let effects = app.update(Message::Key(plain(KeyCode::Char('r'))), now);
+    let [health, _, _] = numbers(effects);
+    app.update(
+        Message::Done {
+            id: health,
+            result: Ok(said_of(None)),
+        },
+        now,
+    );
+    assert_eq!(app.keeps(), Some(false));
+    for page in ['4', '5', '4', '5'] {
+        assert!(pressed(&mut app, now, KeyCode::Char(page)).tasks.is_empty());
+        assert!(pressed(&mut app, now, KeyCode::Char('r')).tasks.is_empty());
+    }
+    assert!(
+        pressed(&mut app, now, KeyCode::Char('a')).tasks.is_empty()
+            && app.overlay == Overlay::Nothing
+    );
+    assert_eq!(
+        app.note.as_ref().map(|note| note.text.as_str()),
+        Some("服务端没有配置数据库，不保存密钥和代理")
+    );
+    // Nothing is there to take away, either.
+    pressed(&mut app, now, KeyCode::Char('d'));
+    assert!(app.overlay == Overlay::Nothing);
+}
+
+/// A reading of what the server keeps that fails is said for a while and written down, and
+/// `r` asks again; a server that keeps none says so in the words of the console.
+#[test]
+fn a_reading_of_what_the_server_keeps_that_fails_is_said_for_a_while() {
+    let mut app = on_secrets(Vec::new());
+    let now = Instant::now();
+    let [reading] = numbers(pressed(&mut app, now, KeyCode::Char('r')));
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Err(ClientError::Refused(Refused {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: Some("VFS_IO".to_string()),
+                message: "database is locked".to_string(),
+            })),
+        },
+        now,
+    );
+    assert_eq!(
+        noted(&app),
+        Some((
+            "读取密钥列表".to_string(),
+            "server returned HTTP 500 Internal Server Error [VFS_IO]: database is locked"
+                .to_string(),
+            true
+        ))
+    );
+    assert!(app.note.as_ref().is_some_and(|note| note.until.is_some()));
+    assert!(app
+        .logs
+        .read()
+        .contains(&"失败：读取密钥列表：server returned HTTP 500 Internal Server Error [VFS_IO]: database is locked".to_string()));
+
+    // Asked again, and answered: what was said goes with time, not with the answer.
+    let [reading] = numbers(pressed(&mut app, now, KeyCode::Char('r')));
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Ok(secrets(vec![secret("k", None)])),
+        },
+        now,
+    );
+    assert!(app.note.is_some());
+    app.update(Message::Tick, now + FLASH);
+    assert!(app.note.is_none());
+
+    // The server has stopped keeping any: said so, and for a while.
+    let [reading] = numbers(pressed(&mut app, now, KeyCode::Char('r')));
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Err(ClientError::Refused(Refused {
+                status: StatusCode::NOT_IMPLEMENTED,
+                code: Some("VFS_UNSUPPORTED".to_string()),
+                message: "secret store is not enabled on this server".to_string(),
+            })),
+        },
+        now,
+    );
+    assert_eq!(
+        noted(&app),
+        Some((
+            "读取密钥列表".to_string(),
+            "服务端没有配置数据库，不保存密钥和代理".to_string(),
+            true
+        ))
+    );
 }

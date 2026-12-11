@@ -8,15 +8,17 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use x_disk_spec::{
     CredentialEvent, CredentialState, DriverSchemaDescriptor, HealthResponse, LocalMountState,
     LocalMountStatus, LocalMountVia, MetricsSnapshot, MountConfigSnapshot, MountInfo,
-    SecretListResponse, StartLocalMountRequest,
+    ProxyListResponse, ProxyProtocol, ProxySummary, PutSecretResponse, SecretListResponse,
+    SecretSummary, StartLocalMountRequest,
 };
 
-use super::form::{Form, Written};
+use super::form::{Field, Form, Kind as FieldKind, Written};
 use super::format;
 use super::input::TextField;
 use super::log_buffer::LogBuffer;
 use super::message::{
-    again_after, Effects, Lane, Message, MountToSend, Outcome, StreamCommand, Task,
+    again_after, Effects, Lane, Message, MountToSend, Outcome, ProxyToSend, SecretToSend,
+    StreamCommand, Task,
 };
 use crate::client::ClientError;
 use crate::ClientOpts;
@@ -55,20 +57,35 @@ const FIRST_CONFIG: usize = 3;
 pub(crate) enum Tab {
     Overview,
     Mounts,
+    Secrets,
+    Proxies,
     Logs,
 }
 
 impl Tab {
     /// The pages, in the order of their keys.
-    pub(super) const ALL: [Self; 3] = [Self::Overview, Self::Mounts, Self::Logs];
+    pub(super) const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Mounts,
+        Self::Secrets,
+        Self::Proxies,
+        Self::Logs,
+    ];
 
     /// The key that opens the page.
     pub(crate) fn key(self) -> char {
         match self {
             Self::Overview => '1',
             Self::Mounts => '2',
+            Self::Secrets => '4',
+            Self::Proxies => '5',
             Self::Logs => '6',
         }
+    }
+
+    /// Whether things are written on the page: added, changed and taken away.
+    pub(crate) fn writes(self) -> bool {
+        matches!(self, Self::Mounts | Self::Secrets | Self::Proxies)
     }
 
     /// The page behind `key`.
@@ -80,6 +97,8 @@ impl Tab {
         match self {
             Self::Overview => "总览",
             Self::Mounts => "挂载",
+            Self::Secrets => "密钥",
+            Self::Proxies => "代理",
             Self::Logs => "日志",
         }
     }
@@ -97,19 +116,17 @@ impl Tab {
         self.moved(-1)
     }
 
-    /// The keys that open a page, as one says them: a range when they follow each other, each
-    /// of them while some are still missing in between.
+    /// The keys that open a page, as one says them: a range when they follow each other;
+    /// while some are still missing in between, only that they are digits, for the row of the
+    /// pages says which opens what.
     pub(crate) fn page_keys() -> String {
         let first = Self::ALL[0].key();
         let last = Self::ALL[Self::ALL.len() - 1].key();
         if (last as u8).saturating_sub(first as u8) as usize == Self::ALL.len() - 1 {
-            return format!("{first}-{last}");
+            format!("{first}-{last}")
+        } else {
+            "数字".to_string()
         }
-        Self::ALL
-            .iter()
-            .map(|tab| tab.key().to_string())
-            .collect::<Vec<_>>()
-            .join("/")
     }
 
     /// What the page takes, for the line at the bottom of the screen.
@@ -120,6 +137,11 @@ impl Tab {
                 hints.extend(["↑↓ 选择", "Enter 查看", "r 刷新"].map(String::from));
             }
             Self::Mounts => {
+                hints.extend(
+                    ["↑↓ 选择", "Enter 查看/编辑", "a 新增", "d 删除", "r 刷新"].map(String::from),
+                );
+            }
+            Self::Secrets | Self::Proxies => {
                 hints.extend(
                     ["↑↓ 选择", "Enter 查看/编辑", "a 新增", "d 删除", "r 刷新"].map(String::from),
                 );
@@ -147,7 +169,30 @@ impl Lane {
             Self::Delete => "删除挂载",
             Self::HostStart => "挂载到本地目录",
             Self::HostStop => "停止本地挂载",
+            Self::SecretSave => "保存密钥",
+            Self::SecretDelete => "删除密钥",
+            Self::Proxies => "读取代理",
+            Self::ProxySave => "保存代理",
+            Self::ProxyDelete => "删除代理",
         }
+    }
+
+    /// Whether the lane is of what the server keeps in its database.
+    fn keeps(self) -> bool {
+        matches!(
+            self,
+            Self::Secrets
+                | Self::SecretSave
+                | Self::SecretDelete
+                | Self::Proxies
+                | Self::ProxySave
+                | Self::ProxyDelete
+        )
+    }
+
+    /// Whether the lane is of something being taken away.
+    fn takes_away(self) -> bool {
+        matches!(self, Self::Delete | Self::SecretDelete | Self::ProxyDelete)
     }
 
     /// Whether the user set the request in motion from a form or a confirmation. When it
@@ -155,7 +200,14 @@ impl Lane {
     fn is_work(self) -> bool {
         matches!(
             self,
-            Self::Save | Self::Delete | Self::HostStart | Self::HostStop
+            Self::Save
+                | Self::Delete
+                | Self::HostStart
+                | Self::HostStop
+                | Self::SecretSave
+                | Self::SecretDelete
+                | Self::ProxySave
+                | Self::ProxyDelete
         )
     }
 }
@@ -248,12 +300,147 @@ pub(crate) enum Overlay {
     Nothing,
     /// A mount is being written: a new one, or one that is there to be changed.
     Mount(MountForm),
-    /// The mount at the path is about to be deleted.
-    Deleting(String),
+    /// A secret or a proxy of the server's is being written.
+    Kept(KeptForm),
+    /// Something is about to be taken away.
+    Deleting(Deleting),
     /// The server's namespace is being asked for on a directory of the host.
     Host(HostForm),
     /// The mount on the host is about to be stopped.
     StoppingHost,
+    /// Several things to say at once: what came of saving a secret, for each mount that
+    /// takes a credential from it.
+    Told { title: String, lines: Vec<String> },
+}
+
+/// Something that is about to be taken away, once Enter says so after the key that asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Deleting {
+    Mount(String),
+    Secret(String),
+    Proxy(String),
+}
+
+impl Deleting {
+    /// What it is, as one says "删除挂载".
+    pub(crate) fn called(&self) -> &'static str {
+        match self {
+            Self::Mount(_) => "挂载",
+            Self::Secret(_) => "密钥",
+            Self::Proxy(_) => "代理",
+        }
+    }
+
+    /// Its path, its key or its id.
+    pub(crate) fn named(&self) -> &str {
+        match self {
+            Self::Mount(named) | Self::Secret(named) | Self::Proxy(named) => named,
+        }
+    }
+
+    fn task(&self) -> Task {
+        match self {
+            Self::Mount(path) => Task::DeleteMount(path.clone()),
+            Self::Secret(key) => Task::DeleteSecret(key.clone()),
+            Self::Proxy(id) => Task::DeleteProxy(id.clone()),
+        }
+    }
+}
+
+/// Which of what the server keeps is being written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kept {
+    Secret,
+    Proxy,
+}
+
+/// A secret or a proxy of the server's, as it is being written on the screen.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct KeptForm {
+    pub(crate) kept: Kept,
+    /// The fields; the first is the key, or the id.
+    pub(crate) fields: Form,
+    /// The key, or the id, of one that is there: then it is not changed.
+    pub(crate) existing: Option<String>,
+    /// Which field the keys go to.
+    pub(crate) focus: usize,
+    pub(crate) wrong: Option<String>,
+}
+
+/// The ways a proxy can be spoken to, as the form offers them.
+const WAYS: [ProxyProtocol; 4] = [
+    ProxyProtocol::Http,
+    ProxyProtocol::Https,
+    ProxyProtocol::Socks5,
+    ProxyProtocol::Socks5h,
+];
+
+/// Where the fields of a proxy are.
+const ID: usize = 0;
+const NAME: usize = 1;
+const PROTOCOL: usize = 2;
+const HOST: usize = 3;
+const PORT: usize = 4;
+const USERNAME: usize = 5;
+const PASSWORD: usize = 6;
+const NO_PROXY: usize = 7;
+
+/// What is to be known of a field: that it has to be filled, or that the server keeps what it
+/// has while it is left empty.
+fn mark_of(field: &Field) -> &'static str {
+    if field.kept {
+        "已保存，留空不变"
+    } else if field.required {
+        "必填"
+    } else {
+        "可留空"
+    }
+}
+
+/// A field of a form that is not a drive's to say, with what it is for.
+fn field(name: &str, description: &str, kind: FieldKind, required: bool) -> Field {
+    Field {
+        name: name.to_string(),
+        description: Some(description.to_string()),
+        kind,
+        nullable: !required,
+        required,
+        kept: false,
+    }
+}
+
+/// What a form that is open has in common, whoever's fields they are: where the keys can go,
+/// and what each field is called, shows and is for. The one drawing of a form and the one way
+/// of giving it keys work on this.
+pub(crate) trait Sheet {
+    /// The fields the keys can go to, in the order Tab goes through them.
+    fn stops(&self) -> Vec<usize>;
+    /// The field that has the keys.
+    fn focused(&self) -> usize;
+    /// Gives a key to the field that has the keys; `false` when the key is not the field's to
+    /// take.
+    fn take(&mut self, key: KeyEvent) -> bool;
+    /// What the field at `stop` is called on the screen.
+    fn label(&self, stop: usize) -> String;
+    /// What is written in the field at `stop`, for a field that is written into: the text as
+    /// it shows in `width` cells, and the column the cursor is at in it.
+    fn shown(&self, stop: usize, width: u16) -> Option<(String, u16)>;
+    /// What the field at `stop` shows, for a field that is not written into.
+    fn mark_shown(&self, stop: usize) -> Option<String>;
+    /// What is to be known of the field at `stop`.
+    fn mark(&self, stop: usize) -> &'static str;
+    /// What the field at `stop` is for, when anything is said of it.
+    fn said(&self, stop: usize) -> Option<String>;
+    /// What the form says is wrong with it, as it stands: what was written that will not do,
+    /// or what the server refused. Nothing is said until Enter was pressed.
+    fn said_wrong(&self) -> Option<String>;
+
+    /// The field `way` places from `stop` in the order of Tab, round the ends.
+    fn moved(&self, stop: usize, way: isize) -> usize {
+        let stops = self.stops();
+        let at = stops.iter().position(|said| *said == stop).unwrap_or(0) as isize;
+        stops[(at + way).rem_euclid(stops.len().max(1) as isize) as usize]
+    }
 }
 
 /// A mount as it is being written on the screen.
@@ -287,9 +474,28 @@ pub(crate) struct Existing {
 }
 
 impl MountForm {
+    /// Whether the form is of the mount at `path`.
+    fn is_of(&self, path: &str) -> bool {
+        self.existing.as_ref().map_or_else(
+            || self.path.value().trim() == path,
+            |existing| existing.mount_path == path,
+        )
+    }
+
+    fn text_at(&self, stop: usize) -> Option<&TextField> {
+        match stop {
+            PATH => Some(&self.path),
+            DRIVER_ID => Some(&self.driver_id),
+            PROXY => self.proxy.as_ref(),
+            at => self.config.written(at - FIRST_CONFIG).text(),
+        }
+    }
+}
+
+impl Sheet for MountForm {
     /// The fields the keys can go to, in the order Tab goes through them. A mount that is
     /// there already keeps its path.
-    pub(crate) fn stops(&self) -> Vec<usize> {
+    fn stops(&self) -> Vec<usize> {
         let mut stops = Vec::new();
         if self.existing.is_none() {
             stops.push(PATH);
@@ -302,15 +508,11 @@ impl MountForm {
         stops
     }
 
-    fn stop_moved(&self, stop: usize, way: isize) -> usize {
-        let stops = self.stops();
-        let at = stops.iter().position(|said| *said == stop).unwrap_or(0) as isize;
-        stops[(at + way).rem_euclid(stops.len().max(1) as isize) as usize]
+    fn focused(&self) -> usize {
+        self.focus
     }
 
-    /// Gives a key to the field that has the keys; `false` when the key is not the field's to
-    /// take.
-    pub(crate) fn take(&mut self, key: KeyEvent) -> bool {
+    fn take(&mut self, key: KeyEvent) -> bool {
         match self.focus {
             PATH => self.path.take(key),
             DRIVER_ID => self.driver_id.take(key),
@@ -319,8 +521,7 @@ impl MountForm {
         }
     }
 
-    /// What the field at `stop` is called on the screen.
-    pub(crate) fn label(&self, stop: usize) -> String {
+    fn label(&self, stop: usize) -> String {
         match stop {
             PATH => "挂载路径".to_string(),
             DRIVER_ID => "驱动标识".to_string(),
@@ -329,49 +530,29 @@ impl MountForm {
         }
     }
 
-    /// What is written in the field at `stop`, for a field that is written into: the text as
-    /// it shows in `width` cells, and the column the cursor is at in it.
-    pub(crate) fn shown(&self, stop: usize, width: u16) -> Option<(String, u16)> {
+    fn shown(&self, stop: usize, width: u16) -> Option<(String, u16)> {
         self.text_at(stop).map(|text| text.shown(width))
     }
 
-    fn text_at(&self, stop: usize) -> Option<&TextField> {
-        match stop {
-            PATH => Some(&self.path),
-            DRIVER_ID => Some(&self.driver_id),
-            PROXY => self.proxy.as_ref(),
-            at => self.config.written(at - FIRST_CONFIG).text(),
-        }
-    }
-
-    /// What the field at `stop` shows, for a field that is not written into.
-    pub(crate) fn mark_shown(&self, stop: usize) -> Option<String> {
+    fn mark_shown(&self, stop: usize) -> Option<String> {
         (stop >= FIRST_CONFIG)
             .then(|| self.config.shown(stop - FIRST_CONFIG))
             .flatten()
     }
 
-    /// What is to be known of the field at `stop`: that it has to be filled, or that the
-    /// server keeps what it has while it is left empty.
-    pub(crate) fn mark(&self, stop: usize) -> &'static str {
+    fn mark(&self, stop: usize) -> &'static str {
         match stop {
             PATH => "必填",
             DRIVER_ID | PROXY => "可留空",
-            at => {
-                let field = self.config.field(at - FIRST_CONFIG);
-                if field.kept {
-                    "已保存，留空不变"
-                } else if field.required {
-                    "必填"
-                } else {
-                    "可留空"
-                }
-            }
+            at => mark_of(self.config.field(at - FIRST_CONFIG)),
         }
     }
 
-    /// What the schema says the field at `stop` is for, when it says anything.
-    pub(crate) fn said(&self, stop: usize) -> Option<String> {
+    fn said_wrong(&self) -> Option<String> {
+        self.wrong.clone()
+    }
+
+    fn said(&self, stop: usize) -> Option<String> {
         if stop < FIRST_CONFIG {
             return match stop {
                 PATH => Some("以 / 开头的挂载路径，例如 /docs"),
@@ -412,6 +593,236 @@ impl MountForm {
             });
         }
         said.map(|said| format!("{said}{kept}"))
+    }
+}
+
+impl Kept {
+    /// What it is, as one says "保存密钥".
+    pub(crate) fn called(self) -> &'static str {
+        match self {
+            Self::Secret => "密钥",
+            Self::Proxy => "代理",
+        }
+    }
+
+    fn saving(self) -> Lane {
+        match self {
+            Self::Secret => Lane::SecretSave,
+            Self::Proxy => Lane::ProxySave,
+        }
+    }
+
+    /// What the field of a form of it is called on the screen.
+    fn label(self, name: &str) -> &'static str {
+        match (self, name) {
+            (Self::Secret, "key") => "键",
+            (Self::Secret, "value") => "值",
+            (Self::Secret, _) => "说明",
+            (Self::Proxy, "id") => "标识",
+            (Self::Proxy, "name") => "名称",
+            (Self::Proxy, "protocol") => "协议",
+            (Self::Proxy, "host") => "主机",
+            (Self::Proxy, "port") => "端口",
+            (Self::Proxy, "username") => "用户名",
+            (Self::Proxy, "password") => "密码",
+            (Self::Proxy, "no_proxy") => "不走代理",
+            (Self::Proxy, _) => "说明",
+        }
+    }
+}
+
+impl KeptForm {
+    /// The form of a secret: a new one, or one that is there to have its value replaced. The
+    /// server never says what a value is, so it is written again.
+    pub(crate) fn secret(existing: Option<SecretSummary>) -> Self {
+        let mut fields = Form::the(vec![
+            field(
+                "key",
+                "服务端保存它的名字；引用时写 secret://<键>。不能含 / 或 \\",
+                FieldKind::Text,
+                true,
+            ),
+            field(
+                "value",
+                "凭据的值。服务端加密保存，界面上不回显",
+                FieldKind::Secret,
+                true,
+            ),
+            field("description", "它是什么的凭据", FieldKind::Text, false),
+        ]);
+        let existing = existing.map(|secret| {
+            fields.fill(&serde_json::json!({ "description": secret.description }));
+            secret.key
+        });
+        Self::the(Kept::Secret, fields, existing)
+    }
+
+    /// The form of a proxy: a new one, or one that is there to be changed. Its password is the
+    /// server's: the field starts empty, and left empty it stays.
+    pub(crate) fn proxy(existing: Option<ProxySummary>) -> Self {
+        let mut fields = Form::the(vec![
+            field(
+                "id",
+                "挂载引用它时写的名字。不能含 / 或 \\",
+                FieldKind::Text,
+                true,
+            ),
+            field("name", "给人看的名字", FieldKind::Text, true),
+            field(
+                "protocol",
+                "http 或 https；socks5h 是由代理来解析域名",
+                FieldKind::Choice(WAYS.iter().map(|way| way.scheme().to_string()).collect()),
+                true,
+            ),
+            field("host", "代理服务器的主机名或地址", FieldKind::Text, true),
+            field(
+                "port",
+                "代理服务器的端口，1 到 65535",
+                FieldKind::Number,
+                true,
+            ),
+            field("username", "留给不需要认证的代理", FieldKind::Text, false),
+            field("password", "留给不需要认证的代理", FieldKind::Secret, false),
+            field(
+                "no_proxy",
+                "不走代理的地址，逗号分隔",
+                FieldKind::Text,
+                false,
+            ),
+            field("description", "它是什么的代理", FieldKind::Text, false),
+        ]);
+        if existing.is_none() {
+            // A new proxy is spoken to the common way until another is chosen.
+            fields.choose(PROTOCOL, Some(0));
+        }
+        let existing = existing.map(|proxy| {
+            fields.fill(&serde_json::json!({
+                "name": proxy.name,
+                "protocol": proxy.protocol,
+                "host": proxy.host,
+                "port": proxy.port,
+                "username": proxy.username,
+                "no_proxy": proxy.no_proxy,
+                "description": proxy.description,
+            }));
+            if proxy.has_password {
+                fields.kept(&["password".to_string()]);
+            }
+            proxy.id
+        });
+        Self::the(Kept::Proxy, fields, existing)
+    }
+
+    fn the(kept: Kept, mut fields: Form, existing: Option<String>) -> Self {
+        // One that is there keeps its key: the keys start at the next field, and the key is
+        // not asked for again.
+        let focus = usize::from(existing.is_some());
+        if existing.is_some() {
+            fields.fields[0].kept = true;
+        }
+        Self {
+            kept,
+            fields,
+            existing,
+            focus,
+            wrong: None,
+        }
+    }
+
+    /// What is written in the field at `at`, trimmed, when anything is.
+    fn written(&self, at: usize) -> Option<String> {
+        let text = self.fields.written(at).text()?;
+        let said = text.value().trim();
+        (!said.is_empty()).then(|| said.to_string())
+    }
+
+    /// Whether the form is of the `kept` called `named`.
+    fn is_of(&self, kept: Kept, named: &str) -> bool {
+        self.kept == kept
+            && named
+                == self
+                    .existing
+                    .clone()
+                    .unwrap_or_else(|| self.written(ID).unwrap_or_default())
+    }
+
+    /// The way the proxy is spoken to, as chosen.
+    fn protocol(&self) -> ProxyProtocol {
+        let chosen = match (
+            &self.fields.field(PROTOCOL).kind,
+            self.fields.written(PROTOCOL),
+        ) {
+            (FieldKind::Choice(choices), Written::Choice(Some(at))) => choices.get(*at).cloned(),
+            _ => None,
+        };
+        WAYS.iter()
+            .find(|way| chosen.as_deref() == Some(way.scheme()))
+            .copied()
+            .unwrap_or(ProxyProtocol::Http)
+    }
+
+    /// What is wrong with what was written, when something is: a key the server would not
+    /// take, a port that is not one, or what a field requires. Checked when Enter is pressed,
+    /// and not before: a form half filled out is not wrong.
+    pub(crate) fn what_is_wrong(&self) -> Option<String> {
+        if self.existing.is_none() {
+            let named = self.written(ID).unwrap_or_default();
+            if named.contains('/') || named.contains('\\') {
+                return Some(format!(
+                    "{}里不能有 / 或 \\",
+                    self.kept.label(&self.fields.field(0).name)
+                ));
+            }
+        }
+        if self.kept == Kept::Proxy {
+            let port = self.written(PORT).and_then(|port| port.parse::<u64>().ok());
+            if port.is_some_and(|port| !(1..=65535).contains(&port)) {
+                return Some("端口要在 1 到 65535 之间".to_string());
+            }
+        }
+        self.fields
+            .wrong_as(|field| self.kept.label(&field.name).to_string())
+    }
+}
+
+impl Sheet for KeptForm {
+    fn stops(&self) -> Vec<usize> {
+        (usize::from(self.existing.is_some())..self.fields.len()).collect()
+    }
+
+    fn focused(&self) -> usize {
+        self.focus
+    }
+
+    fn take(&mut self, key: KeyEvent) -> bool {
+        self.fields.take(self.focus, key)
+    }
+
+    fn label(&self, stop: usize) -> String {
+        self.kept.label(&self.fields.field(stop).name).to_string()
+    }
+
+    fn shown(&self, stop: usize, width: u16) -> Option<(String, u16)> {
+        self.fields
+            .written(stop)
+            .text()
+            .map(|text| text.shown(width))
+    }
+
+    fn mark_shown(&self, stop: usize) -> Option<String> {
+        self.fields.shown(stop)
+    }
+
+    fn mark(&self, stop: usize) -> &'static str {
+        mark_of(self.fields.field(stop))
+    }
+
+    fn said(&self, stop: usize) -> Option<String> {
+        self.fields.field(stop).description.clone()
+    }
+
+    fn said_wrong(&self) -> Option<String> {
+        self.wrong.clone()
     }
 }
 
@@ -551,14 +962,24 @@ struct Authorizing {
 }
 
 /// What a mount was sent as: it is said so when the server has it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Sent {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
     /// A mount that was not there.
     New,
     /// A change to one that is there.
     Changed,
     /// New credentials for one whose drive refused them: the drive is waited for after.
     Authorized,
+}
+
+/// What is on its way to be saved from a form, and from which form: a mount by its path, a
+/// secret by its key, a proxy by its id. What comes of it is said in that form, if it is still
+/// open; at most one of each is on its way.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Sending {
+    mount: Option<(String, How)>,
+    secret: Option<String>,
+    proxy: Option<String>,
 }
 
 /// The console: all of its state, and nothing of the terminal or the server.
@@ -593,16 +1014,21 @@ pub(crate) struct App {
     /// The drives the server can build, with what each asks for.
     pub(crate) schemas: Vec<DriverSchemaDescriptor>,
     schemas_read: bool,
-    /// The keys of the secrets the server keeps, once they are read.
+    /// The keys of the secrets the server keeps, once they are read, and when they were read:
+    /// what each says of when it was changed is said against that.
     pub(crate) secrets: Option<SecretListResponse>,
+    pub(crate) secrets_read_at_ms: i64,
+    /// The proxies the server keeps, once they are read.
+    pub(crate) proxies: Option<ProxyListResponse>,
     /// A secret of the server's is being picked, to fill the field of the form that has the
     /// keys with a reference to it.
     pub(crate) picking: Option<Picking>,
     authorizing: Option<Authorizing>,
     /// What the user asked for and the server has not answered yet, and what it is.
     pub(crate) working: Option<(Lane, String)>,
-    /// A mount is on its way to the server, and as what.
-    sent: Option<Sent>,
+    sending: Sending,
+    /// What is on its way to be taken away, while the server has not answered.
+    deleting: Option<Deleting>,
     /// When the mount on the host is looked at again, while it is mounting.
     next_host_look: Option<Instant>,
     /// A mount's configuration came back before the schemas the form is made from did.
@@ -647,10 +1073,13 @@ impl App {
             schemas: Vec::new(),
             schemas_read: false,
             secrets: None,
+            secrets_read_at_ms: 0,
+            proxies: None,
             picking: None,
             authorizing: None,
             working: None,
-            sent: None,
+            sending: Sending::default(),
+            deleting: None,
             next_host_look: None,
             pending_config: None,
             now: Instant::now(),
@@ -775,8 +1204,34 @@ impl App {
                 self.mounts_to_see_to().len().min(LISTED) + usize::from(self.host_can_be_asked())
             }
             Tab::Mounts => self.mounts.len(),
+            Tab::Secrets => self.secrets.as_ref().map_or(0, |kept| kept.secrets.len()),
+            Tab::Proxies => self.proxies.as_ref().map_or(0, |kept| kept.proxies.len()),
             Tab::Logs => 0,
         }
+    }
+
+    /// Whether the server keeps secrets and proxies: it does with a database, and does not
+    /// without one (`vfs-semantics.md`, section 7). Not known until the server is asked.
+    pub(crate) fn keeps(&self) -> Option<bool> {
+        self.health
+            .as_ref()
+            .map(|health| health.database_kind.is_some())
+    }
+
+    /// The secret that is picked on the page of the secrets.
+    pub(crate) fn picked_secret(&self) -> Option<&SecretSummary> {
+        if self.tab != Tab::Secrets {
+            return None;
+        }
+        self.secrets.as_ref()?.secrets.get(self.picked)
+    }
+
+    /// The proxy that is picked on the page of the proxies.
+    pub(crate) fn picked_proxy(&self) -> Option<&ProxySummary> {
+        if self.tab != Tab::Proxies {
+            return None;
+        }
+        self.proxies.as_ref()?.proxies.get(self.picked)
     }
 
     /// Asks the server whether it is there. Nothing asked before is waited for any more.
@@ -825,7 +1280,20 @@ impl App {
                     self.ask(Task::Schemas);
                 }
             }
+            Tab::Secrets => self.ask_kept(Task::Secrets),
+            Tab::Proxies => self.ask_kept(Task::Proxies),
             Tab::Logs => {}
+        }
+    }
+
+    /// Reads the secrets or the proxies the server keeps. Where the server has said it keeps
+    /// none there is nothing to read (`vfs-semantics.md`, section 7); where it has not said
+    /// yet, it is asked, and the reading follows that.
+    fn ask_kept(&mut self, task: Task) {
+        match self.health.as_ref().and_then(|health| health.database_kind) {
+            Some(_) => self.ask(task),
+            None if self.health.is_none() => self.ask(Task::Health),
+            None => {}
         }
     }
 
@@ -875,20 +1343,27 @@ impl App {
             self.picker_key(key);
             return;
         }
-        if let Overlay::Mount(_) = self.overlay {
-            self.mount_key(key);
+        if let Overlay::Mount(_) | Overlay::Kept(_) = self.overlay {
+            self.form_key(key);
             return;
         }
         if let Overlay::Host(_) = self.overlay {
             self.host_key(key);
             return;
         }
-        if matches!(self.overlay, Overlay::Deleting(_)) {
+        if let Overlay::Deleting(_) = self.overlay {
             match key.code {
-                // Only Enter takes the mount away: `d` was pressed once already.
-                KeyCode::Enter => self.delete_mount(),
+                // Only Enter takes it away: `d` was pressed once already.
+                KeyCode::Enter => self.delete(),
                 KeyCode::Esc => self.overlay = Overlay::Nothing,
                 _ => {}
+            }
+            return;
+        }
+        if matches!(self.overlay, Overlay::Told { .. }) {
+            // Read, and closed.
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                self.overlay = Overlay::Nothing;
             }
             return;
         }
@@ -908,9 +1383,9 @@ impl App {
             KeyCode::Char('q') => self.effects.quit = true,
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('r') => self.refresh(),
-            // On the page of the mounts a mount is added, and one is taken away.
-            KeyCode::Char('a') if self.tab == Tab::Mounts => self.new_mount(),
-            KeyCode::Char('d') if self.tab == Tab::Mounts => self.ask_delete(),
+            // On a page where things are written, one is added, and one is taken away.
+            KeyCode::Char('a') if self.tab.writes() => self.new_thing(),
+            KeyCode::Char('d') if self.tab.writes() => self.ask_delete(),
             KeyCode::Up | KeyCode::Char('k') => self.pick_moved(-1),
             KeyCode::Down | KeyCode::Char('j') => self.pick_moved(1),
             KeyCode::Enter => self.open_picked(),
@@ -942,61 +1417,114 @@ impl App {
         self.picked = (self.picked as i64 + way).rem_euclid(rows.max(1)) as usize;
     }
 
-    /// What Enter does to the row that is picked: a mount is opened to be seen to, and the
-    /// mount on the host is asked for, or stopped.
+    /// What Enter does to the row that is picked: a mount, a secret or a proxy is opened to be
+    /// changed, and the mount on the host is asked for, or stopped.
     fn open_picked(&mut self) {
-        let listed = match self.tab {
-            Tab::Overview => LISTED,
-            _ => usize::MAX,
-        };
-        if self.picked < listed {
-            if let Some(path) = self
-                .mounts_to_see_to()
-                .get(self.picked)
-                .map(|mount| mount.mount_path.clone())
-            {
-                self.edit_mount(path);
-                return;
+        match self.tab {
+            Tab::Mounts => {
+                if let Some(path) = self.picked_mount().map(|mount| mount.mount_path) {
+                    self.edit_mount(path);
+                }
             }
-        }
-        if self.tab == Tab::Overview && self.host_can_be_asked() {
-            self.open_host();
+            Tab::Secrets => {
+                if let Some(secret) = self.picked_secret().cloned() {
+                    self.overlay = Overlay::Kept(KeptForm::secret(Some(secret)));
+                }
+            }
+            Tab::Proxies => {
+                if let Some(proxy) = self.picked_proxy().cloned() {
+                    self.overlay = Overlay::Kept(KeptForm::proxy(Some(proxy)));
+                }
+            }
+            Tab::Overview => {
+                if self.picked < LISTED {
+                    if let Some(path) = self
+                        .mounts_to_see_to()
+                        .get(self.picked)
+                        .map(|mount| mount.mount_path.clone())
+                    {
+                        self.edit_mount(path);
+                        return;
+                    }
+                }
+                if self.host_can_be_asked() {
+                    self.open_host();
+                }
+            }
+            Tab::Logs => {}
         }
     }
 
-    /// Opens a new mount to be written, starting with which drive it is.
-    fn new_mount(&mut self) {
-        if !self.schemas_read {
-            self.ask(Task::Schemas);
+    /// Opens something new to be written: a mount on the page of the mounts, a secret or a
+    /// proxy on theirs.
+    fn new_thing(&mut self) {
+        match self.tab {
+            Tab::Mounts => {
+                if !self.schemas_read {
+                    self.ask(Task::Schemas);
+                }
+                self.overlay = Overlay::Mount(MountForm {
+                    kind: None,
+                    picked: 0,
+                    // The path grows after the slash.
+                    path: TextField::new("/", false),
+                    driver_id: TextField::default(),
+                    proxy: None,
+                    config: Form::default(),
+                    existing: None,
+                    focus: PATH,
+                    wrong: None,
+                });
+            }
+            // Nothing can be saved where the server keeps nothing (`vfs-semantics.md`,
+            // section 7).
+            Tab::Secrets if self.keeps() == Some(false) => {
+                self.said_nothing_is_kept();
+            }
+            Tab::Secrets => self.overlay = Overlay::Kept(KeptForm::secret(None)),
+            Tab::Proxies if self.keeps() == Some(false) => {
+                self.said_nothing_is_kept();
+            }
+            Tab::Proxies => self.overlay = Overlay::Kept(KeptForm::proxy(None)),
+            _ => {}
         }
-        self.overlay = Overlay::Mount(MountForm {
-            kind: None,
-            picked: 0,
-            // The path grows after the slash.
-            path: TextField::new("/", false),
-            driver_id: TextField::default(),
-            proxy: None,
-            config: Form::default(),
-            existing: None,
-            focus: PATH,
-            wrong: None,
-        });
     }
 
+    /// Says that the server keeps no secrets and no proxies, so that there is nothing to
+    /// write on these pages.
+    fn said_nothing_is_kept(&mut self) {
+        self.remark("服务端没有配置数据库，不保存密钥和代理");
+    }
+
+    /// Asks whether the row that is picked is to be taken away: Enter says so after this.
     fn ask_delete(&mut self) {
-        let picked = self.picked_mount().map(|mount| mount.mount_path.clone());
-        if let Some(path) = picked {
-            self.overlay = Overlay::Deleting(path);
+        let deleting = match self.tab {
+            Tab::Mounts => self
+                .picked_mount()
+                .map(|mount| Deleting::Mount(mount.mount_path)),
+            Tab::Secrets => self
+                .picked_secret()
+                .map(|secret| Deleting::Secret(secret.key.clone())),
+            Tab::Proxies => self
+                .picked_proxy()
+                .map(|proxy| Deleting::Proxy(proxy.id.clone())),
+            _ => None,
+        };
+        if let Some(deleting) = deleting {
+            self.overlay = Overlay::Deleting(deleting);
         }
     }
 
-    fn delete_mount(&mut self) {
-        if self.busy_with(Lane::Delete) {
-            return;
-        }
-        if let Overlay::Deleting(path) = std::mem::take(&mut self.overlay) {
-            self.work(Task::DeleteMount(path.clone()), "删除挂载…");
-            self.picked = self.picked.min(self.mounts.len().saturating_sub(1));
+    /// Takes it away, as Enter says after `d`.
+    fn delete(&mut self) {
+        if let Overlay::Deleting(deleting) = std::mem::take(&mut self.overlay) {
+            if !self.busy_with(deleting.task().lane()) {
+                self.deleting = Some(deleting.clone());
+                let asked = format!("删除{}…", deleting.called());
+                self.work(deleting.task(), &asked);
+            }
+            // A row that is not there any more is not picked.
+            self.picked = self.picked.min(self.pickable().saturating_sub(1));
         }
     }
 
@@ -1062,7 +1590,9 @@ impl App {
         });
     }
 
-    fn mount_key(&mut self, key: KeyEvent) {
+    /// A key for the form that is open, whoever's fields they are. A new mount starts with its
+    /// drive, picked from a list.
+    fn form_key(&mut self, key: KeyEvent) {
         enum Act {
             Leave,
             Move(i64),
@@ -1072,11 +1602,10 @@ impl App {
             Save,
             Write(KeyEvent),
         }
-        let listed = self.schemas.len() as i64;
-        let picking = matches!(&self.overlay, Overlay::Mount(form) if form.kind.is_none());
+        let choosing = matches!(&self.overlay, Overlay::Mount(form) if form.kind.is_none());
         let act = match key.code {
             KeyCode::Esc => Act::Leave,
-            _ if picking => match key.code {
+            _ if choosing => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => Act::Move(-1),
                 KeyCode::Down | KeyCode::Char('j') => Act::Move(1),
                 KeyCode::Enter => Act::Choose,
@@ -1091,7 +1620,8 @@ impl App {
             Act::Leave => self.overlay = Overlay::Nothing,
             Act::Move(way) => {
                 if let Overlay::Mount(form) = &mut self.overlay {
-                    form.picked = (form.picked as i64 + way).rem_euclid(listed.max(1)) as usize;
+                    let listed = self.schemas.len().max(1) as i64;
+                    form.picked = (form.picked as i64 + way).rem_euclid(listed) as usize;
                 }
             }
             Act::Choose => {
@@ -1102,27 +1632,38 @@ impl App {
                 if let (Overlay::Mount(form), Some(schema)) = (&mut self.overlay, schema) {
                     form.kind = Some(form.picked);
                     form.config = Form::of(&schema.config_schema);
-                    form.proxy = schema.supports_proxy.then(|| TextField::new("", false));
+                    form.proxy = schema.supports_proxy.then(TextField::default);
                     form.focus = PATH;
                 }
             }
-            Act::Next => {
-                if let Overlay::Mount(form) = &mut self.overlay {
-                    form.focus = form.stop_moved(form.focus, 1);
-                }
-            }
-            Act::Before => {
-                if let Overlay::Mount(form) = &mut self.overlay {
-                    form.focus = form.stop_moved(form.focus, -1);
-                }
-            }
-            Act::Save => self.save_mount(),
-            Act::Write(key) => {
-                if let Overlay::Mount(form) = &mut self.overlay {
+            Act::Next => self.keys_moved(1),
+            Act::Before => self.keys_moved(-1),
+            Act::Save => match self.overlay {
+                Overlay::Mount(_) => self.save_mount(),
+                Overlay::Kept(_) => self.save_kept(),
+                _ => {}
+            },
+            // What was wrong is not said any more, and the key goes to the field.
+            Act::Write(key) => match &mut self.overlay {
+                Overlay::Mount(form) => {
                     form.wrong = None;
                     form.take(key);
                 }
-            }
+                Overlay::Kept(form) => {
+                    form.wrong = None;
+                    form.take(key);
+                }
+                _ => {}
+            },
+        }
+    }
+
+    /// The keys go to the next field of the form that is open, or the one before.
+    fn keys_moved(&mut self, way: isize) {
+        match &mut self.overlay {
+            Overlay::Mount(form) => form.focus = form.moved(form.focus, way),
+            Overlay::Kept(form) => form.focus = form.moved(form.focus, way),
+            _ => {}
         }
     }
 
@@ -1170,11 +1711,12 @@ impl App {
                 config,
                 exists: existing.is_some(),
             };
-            self.sent = Some(match &existing {
-                Some(existing) if existing.refused.is_some() => Sent::Authorized,
-                Some(_) => Sent::Changed,
-                None => Sent::New,
-            });
+            let how = match &existing {
+                Some(existing) if existing.refused.is_some() => How::Authorized,
+                Some(_) => How::Changed,
+                None => How::New,
+            };
+            self.sending.mount = Some((mount.mount_path.clone(), how));
             self.work(Task::Save(mount), "保存挂载…");
             return;
         };
@@ -1186,29 +1728,134 @@ impl App {
     /// another may have been opened since.
     fn saved(&mut self, mount: &MountInfo) {
         let path = mount.mount_path.as_str();
-        let its_form = match &self.overlay {
-            Overlay::Mount(form) => form.existing.as_ref().map_or_else(
-                || form.path.value().trim() == path,
-                |existing| existing.mount_path == path,
-            ),
-            _ => false,
-        };
-        if its_form {
+        if matches!(&self.overlay, Overlay::Mount(form) if form.is_of(path)) {
             self.overlay = Overlay::Nothing;
         }
-        match self.sent.take() {
-            Some(Sent::Authorized) => {
+        match self.sending.mount.take() {
+            Some((_, How::Authorized)) => {
                 self.authorizing = Some(Authorizing {
                     mount_path: path.to_string(),
                     until: self.now + ANSWER_WITHIN,
                 });
                 self.remark(format!("已保存 {path} 的新凭据，等网盘的答复"));
             }
-            Some(Sent::Changed) => self.remark(format!("已更新挂载 {path}")),
-            Some(Sent::New) => self.remark(format!("已挂载 {path}")),
-            _ => {}
+            Some((_, How::Changed)) => self.remark(format!("已更新挂载 {path}")),
+            Some((_, How::New)) => self.remark(format!("已挂载 {path}")),
+            None => {}
         }
         self.refresh();
+    }
+
+    /// Sends the secret or the proxy as it was written, once what was written will do.
+    fn save_kept(&mut self) {
+        let Overlay::Kept(form) = &self.overlay else {
+            return;
+        };
+        if self.busy_with(form.kept.saving()) {
+            return;
+        }
+        let wrong = form.what_is_wrong();
+        let Overlay::Kept(form) = &mut self.overlay else {
+            return;
+        };
+        let Some(wrong) = wrong else {
+            form.wrong = None;
+            // One that is there keeps its key.
+            let key = form
+                .existing
+                .clone()
+                .unwrap_or_else(|| form.written(0).unwrap_or_default());
+            let (task, said) = match form.kept {
+                Kept::Secret => {
+                    // The value is what was written, spaces at its ends and all.
+                    let value = form
+                        .fields
+                        .written(1)
+                        .text()
+                        .map_or_else(String::new, |text| text.value().to_string());
+                    self.sending.secret = Some(key.clone());
+                    let secret = SecretToSend {
+                        key,
+                        value,
+                        description: form.written(2),
+                    };
+                    (Task::SaveSecret(secret), "保存密钥…")
+                }
+                Kept::Proxy => {
+                    // A password written replaces the one the server has; left empty, it stays.
+                    let password = form
+                        .fields
+                        .written(PASSWORD)
+                        .text()
+                        .map(|text| text.value().to_string())
+                        .filter(|password| !password.trim().is_empty());
+                    let keeps = password.is_none() && form.fields.field(PASSWORD).kept;
+                    let description = form.fields.len() - 1;
+                    self.sending.proxy = Some(key.clone());
+                    let proxy = ProxyToSend {
+                        id: key,
+                        name: form.written(NAME).unwrap_or_default(),
+                        protocol: form.protocol(),
+                        host: form.written(HOST).unwrap_or_default(),
+                        port: form
+                            .written(PORT)
+                            .and_then(|port| port.parse().ok())
+                            .unwrap_or_default(),
+                        username: form.written(USERNAME),
+                        password,
+                        keep_password: keeps,
+                        no_proxy: form.written(NO_PROXY),
+                        description: form.written(description),
+                    };
+                    (Task::SaveProxy(proxy), "保存代理…")
+                }
+            };
+            self.work(task, said);
+            return;
+        };
+        form.wrong = Some(wrong);
+    }
+
+    /// The secret is saved. What became of each mount that takes a credential from it is said,
+    /// one line for each (`vfs-semantics.md`, section 15), and written down.
+    fn secret_saved(&mut self, saved: PutSecretResponse) {
+        let key = saved.secret.key.clone();
+        let lines: Vec<String> = saved
+            .mounts
+            .iter()
+            .map(|mount| match (mount.rebuilt, mount.reason.as_deref()) {
+                (true, None) => format!("{} 已以新值重建", mount.mount_path),
+                (true, Some(why)) => {
+                    format!("{} 已以新值重建，但新值没能核对：{why}", mount.mount_path)
+                }
+                (false, Some(why)) => format!("{} 保留原值：{why}", mount.mount_path),
+                (false, None) => format!("{} 保留原值", mount.mount_path),
+            })
+            .collect();
+        for line in &lines {
+            self.logs.note(format!("密钥 {key}：{line}"));
+        }
+        self.sending.secret = None;
+        self.kept_closed(Kept::Secret, &key);
+        // What came of it is told over the page, unless something else was opened in the
+        // meantime: the log has it either way.
+        if !lines.is_empty() && self.overlay == Overlay::Nothing {
+            self.overlay = Overlay::Told {
+                title: format!("已保存密钥 {key}"),
+                lines,
+            };
+        }
+        self.remark(format!("已保存密钥 {key}"));
+        self.refresh();
+    }
+
+    /// The form of a secret or a proxy that was saved closes, if it is the one it was sent
+    /// from and it is still open: the console does not wait for the server with it, and
+    /// another may have been opened since.
+    fn kept_closed(&mut self, kept: Kept, named: &str) {
+        if matches!(&self.overlay, Overlay::Kept(form) if form.is_of(kept, named)) {
+            self.overlay = Overlay::Nothing;
+        }
     }
 
     /// Offers the secrets the server keeps, to fill the field that has the keys with a
@@ -1289,6 +1936,7 @@ impl App {
         // The keys are in, and there is none: what was opened to pick from is closed.
         let none = secrets.secrets.is_empty();
         self.secrets = Some(secrets);
+        self.secrets_read_at_ms = now_ms();
         if none && self.picking.take().is_some() {
             self.remark("服务端还没有保存密钥");
         }
@@ -1475,7 +2123,22 @@ impl App {
 
     fn take_in(&mut self, outcome: Outcome) {
         match outcome {
-            Outcome::Health(health) => self.health = Some(health),
+            Outcome::Health(health) => {
+                self.health = Some(health);
+                // A page of what the server keeps waited for this to know whether to read it.
+                let keeps = self
+                    .health
+                    .as_ref()
+                    .and_then(|health| health.database_kind)
+                    .is_some();
+                if keeps {
+                    match self.tab {
+                        Tab::Secrets if self.secrets.is_none() => self.ask(Task::Secrets),
+                        Tab::Proxies if self.proxies.is_none() => self.ask(Task::Proxies),
+                        _ => {}
+                    }
+                }
+            }
             Outcome::Mounts(mounts) => self.mounts = mounts,
             Outcome::LocalMount(local) => self.host_changed(local),
             Outcome::AuthStatus(_) => {}
@@ -1496,8 +2159,27 @@ impl App {
                 }
             }
             Outcome::Secrets(secrets) => self.took_secrets(secrets),
+            Outcome::Proxies(proxies) => self.proxies = Some(proxies),
+            Outcome::SecretSaved(saved) => self.secret_saved(saved),
+            Outcome::SecretDeleted(key) => {
+                self.deleting = None;
+                self.remark(format!("已删除密钥 {key}"));
+                self.refresh();
+            }
+            Outcome::ProxySaved(proxy) => {
+                self.sending.proxy = None;
+                self.kept_closed(Kept::Proxy, &proxy.id);
+                self.remark(format!("已保存代理 {}", proxy.id));
+                self.refresh();
+            }
+            Outcome::ProxyDeleted(id) => {
+                self.deleting = None;
+                self.remark(format!("已删除代理 {id}"));
+                self.refresh();
+            }
             Outcome::Saved(mount) => self.saved(&mount),
             Outcome::Deleted(path) => {
+                self.deleting = None;
                 self.remark(format!("已删除挂载 {path}"));
                 self.refresh();
             }
@@ -1574,7 +2256,8 @@ impl App {
         self.picking = None;
         self.authorizing = None;
         self.working = None;
-        self.sent = None;
+        self.sending = Sending::default();
+        self.deleting = None;
         self.next_host_look = None;
         self.pending_config = None;
         self.pending.clear();
@@ -1676,13 +2359,60 @@ impl App {
             (ClientError::Refused(refused), Lane::Config) if refused.status.as_u16() == 501 => {
                 "服务端没有配置数据库，挂载不在这里管理".to_string()
             }
+            // The server keeps no secrets and no proxies without a database
+            // (`vfs-semantics.md`, section 7).
+            (ClientError::Refused(refused), _)
+                if refused.status.as_u16() == 501 && lane.keeps() =>
+            {
+                "服务端没有配置数据库，不保存密钥和代理".to_string()
+            }
+            // A proxy a mount goes through is not taken away from under it. Which mount it is,
+            // the console has read.
+            (ClientError::Refused(refused), Lane::ProxyDelete)
+                if refused.code.as_deref() == Some("VFS_ALREADY_EXISTS") =>
+            {
+                let using = self
+                    .deleting
+                    .as_ref()
+                    .filter(|deleting| matches!(deleting, Deleting::Proxy(_)))
+                    .and_then(|deleting| {
+                        self.mounts
+                            .iter()
+                            .find(|mount| mount.proxy_id.as_deref() == Some(deleting.named()))
+                    })
+                    .map(|mount| mount.mount_path.clone());
+                match using {
+                    Some(path) => {
+                        format!("挂载 {path} 正在用这个代理，先把那个挂载的代理改掉")
+                    }
+                    None => err.to_string(),
+                }
+            }
             _ => err.to_string(),
         };
         self.logs.note(format!("失败：{}：{said}", lane.asking()));
-        // What was not taken was not sent.
-        if lane == Lane::Save {
-            self.sent = None;
+        // What was not taken away is no longer on its way.
+        if lane.takes_away() {
+            self.deleting = None;
         }
+        // What went wrong of what was sent from a form is said in that form, which stays open
+        // to be put right; a form of another thing, opened since, is left alone.
+        // The form a save was sent from, by what it is of.
+        enum FormOf {
+            Mount(String),
+            Secret(String),
+            Proxy(String),
+        }
+        let sent_from = match lane {
+            Lane::Save => self
+                .sending
+                .mount
+                .take()
+                .map(|(path, _)| FormOf::Mount(path)),
+            Lane::SecretSave => self.sending.secret.take().map(FormOf::Secret),
+            Lane::ProxySave => self.sending.proxy.take().map(FormOf::Proxy),
+            _ => None,
+        };
         let stays = lane.is_work() || lane == Lane::Config;
         self.note = Some(Note {
             head: lane.asking().to_string(),
@@ -1690,14 +2420,18 @@ impl App {
             failed: true,
             text: said.clone(),
         });
-        // What went wrong of what was sent from a form is said in the form too, which stays
-        // open to be put right.
-        let said = Some(said);
-        if let Overlay::Mount(form) = &mut self.overlay {
-            form.wrong = said.clone();
-        }
-        if let Overlay::Host(form) = &mut self.overlay {
-            form.wrong = said;
+        match (&mut self.overlay, sent_from) {
+            (Overlay::Mount(form), Some(FormOf::Mount(path))) if form.is_of(&path) => {
+                form.wrong = Some(said);
+            }
+            (Overlay::Kept(form), Some(FormOf::Secret(key))) if form.is_of(Kept::Secret, &key) => {
+                form.wrong = Some(said);
+            }
+            (Overlay::Kept(form), Some(FormOf::Proxy(id))) if form.is_of(Kept::Proxy, &id) => {
+                form.wrong = Some(said);
+            }
+            (Overlay::Host(form), _) if lane == Lane::HostStart => form.wrong = Some(said),
+            _ => {}
         }
     }
 
@@ -1711,6 +2445,13 @@ impl App {
             text,
         });
     }
+}
+
+/// Now, as the server says of its times: milliseconds since the epoch.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
 }
 
 /// The key a drive is under in a configuration, as the server reads it: spelled the way the

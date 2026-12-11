@@ -10,7 +10,8 @@ use serde::de::DeserializeOwned;
 use x_disk_spec::{
     ApiError, AuthStatusResponse, CredentialEvent, DriverSchemaDescriptor, DriverSchemasResponse,
     HealthResponse, LocalMountStatus, MetricsSnapshot, MountConfigSnapshot, MountInfo,
-    SecretListResponse, StartLocalMountRequest,
+    ProxyListResponse, ProxyProtocol, ProxySummary, PutSecretResponse, SecretListResponse,
+    StartLocalMountRequest,
 };
 
 use crate::ClientOpts;
@@ -133,6 +134,22 @@ pub(crate) fn build_request(
     }
 }
 
+/// `text` as one segment of the path of a request. What is not a letter, a digit or one of
+/// `-._~` is written as the bytes of its UTF-8, each behind a percent sign, so that a key
+/// with a space, a `?` or Chinese in it reaches the server as it was written.
+pub(crate) fn segment(text: &str) -> String {
+    let mut said = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                said.push(byte as char)
+            }
+            _ => said.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    said
+}
+
 /// Sends `req` and returns the server's answer when its status is one of `expected`.
 async fn answer(req: RequestBuilder, expected: &[StatusCode]) -> Result<String, ClientError> {
     let resp = req
@@ -212,6 +229,57 @@ impl MountSpec<'_> {
             "proxy_id": self.proxy_id,
             "config": self.config,
         })
+    }
+}
+
+/// A proxy as a client sends it, the way `PutProxyRequest` reads it: with the password in
+/// the clear, the way the server keeps it encrypted.
+///
+/// It is not `PutProxyRequest` itself, serialized: a `SecretString` says `[REDACTED]` where
+/// its value would go, and the server would keep that for the password.
+#[derive(Clone)]
+pub(crate) struct ProxySpec<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) protocol: ProxyProtocol,
+    pub(crate) host: &'a str,
+    pub(crate) port: u16,
+    pub(crate) username: Option<&'a str>,
+    pub(crate) password: Option<&'a str>,
+    pub(crate) keep_existing_password: bool,
+    pub(crate) no_proxy: Option<&'a str>,
+    pub(crate) description: Option<&'a str>,
+}
+
+impl ProxySpec<'_> {
+    fn body(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "protocol": self.protocol,
+            "host": self.host,
+            "port": self.port,
+            "username": self.username,
+            "password": self.password,
+            "keep_existing_password": self.keep_existing_password,
+            "no_proxy": self.no_proxy,
+            "description": self.description,
+        })
+    }
+}
+
+// Said without the password.
+impl fmt::Debug for ProxySpec<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxySpec")
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("keep_existing_password", &self.keep_existing_password)
+            .field("no_proxy", &self.no_proxy)
+            .field("description", &self.description)
+            .finish()
     }
 }
 
@@ -333,6 +401,74 @@ impl ApiClient {
             &[StatusCode::OK],
         )
         .await
+    }
+
+    /// Saves the secret `key`: the server keeps `value` encrypted, and builds again every
+    /// mount that takes a credential from it, unless its drive refuses. That can mean asking a
+    /// drive, so it is not hurried. The value goes into the body as it is: `PutSecretRequest`
+    /// serialized would say `[REDACTED]` in its place, and the server would keep that.
+    pub(crate) async fn put_secret(
+        &self,
+        key: &str,
+        value: &str,
+        description: Option<&str>,
+    ) -> Result<PutSecretResponse, ClientError> {
+        let request = self
+            .call(
+                Method::PUT,
+                &format!("/api/v1/secrets/{}", segment(key)),
+                Wait::Patient,
+            )
+            .json(&serde_json::json!({
+                "value": value,
+                "description": description,
+            }));
+        read_json(request, &[StatusCode::OK]).await
+    }
+
+    pub(crate) async fn delete_secret(&self, key: &str) -> Result<(), ClientError> {
+        let request = self.call(
+            Method::DELETE,
+            &format!("/api/v1/secrets/{}", segment(key)),
+            Wait::Ordinary,
+        );
+        answer(request, &[StatusCode::NO_CONTENT]).await.map(|_| ())
+    }
+
+    /// The proxies the server keeps. Their passwords are never sent: each says only whether
+    /// it has one.
+    pub(crate) async fn proxies(&self) -> Result<ProxyListResponse, ClientError> {
+        read_json(
+            self.call(Method::GET, "/api/v1/proxies", Wait::Ordinary),
+            &[StatusCode::OK],
+        )
+        .await
+    }
+
+    /// Saves the proxy `id`. A password given takes the place of the one the server has;
+    /// without one, the server keeps it only where asked to.
+    pub(crate) async fn put_proxy(
+        &self,
+        id: &str,
+        proxy: &ProxySpec<'_>,
+    ) -> Result<ProxySummary, ClientError> {
+        let request = self
+            .call(
+                Method::PUT,
+                &format!("/api/v1/proxies/{}", segment(id)),
+                Wait::Ordinary,
+            )
+            .json(&proxy.body());
+        read_json(request, &[StatusCode::OK]).await
+    }
+
+    pub(crate) async fn delete_proxy(&self, id: &str) -> Result<(), ClientError> {
+        let request = self.call(
+            Method::DELETE,
+            &format!("/api/v1/proxies/{}", segment(id)),
+            Wait::Ordinary,
+        );
+        answer(request, &[StatusCode::NO_CONTENT]).await.map(|_| ())
     }
 
     /// Mounts the server's namespace on a directory of its host. The host can take a while
@@ -953,5 +1089,125 @@ mod tests {
             Some(StreamEvent::Metrics(snapshot)) => assert_eq!(snapshot.active_mounts, 2),
             other => panic!("then comes a snapshot, got {other:?}"),
         }
+    }
+
+    /// The pages of the secrets and the proxies read and change what the server keeps. A
+    /// secret's value and a proxy's password go in, and never come back out; a proxy changed
+    /// without a password keeps the one the server has only where asked to; a key with
+    /// characters of a path in it reaches the server as it was written.
+    #[tokio::test]
+    async fn every_call_the_pages_of_the_secrets_and_the_proxies_make_reaches_the_server() {
+        let served = server().await;
+        let client = ApiClient::new(&ClientOpts {
+            server: served.base.clone(),
+            token: Some(TOKEN.to_string()),
+        });
+
+        // Nothing kept yet, in a database to keep it in.
+        let secrets = client.secrets().await.unwrap();
+        assert_eq!(
+            (secrets.database_kind, secrets.secrets.len()),
+            (DatabaseKind::Sqlite, 0)
+        );
+        let proxies = client.proxies().await.unwrap();
+        assert_eq!(
+            (proxies.database_kind, proxies.proxies.len()),
+            (DatabaseKind::Sqlite, 0)
+        );
+
+        // A secret is saved. No mount takes a credential from it, so none was built again.
+        let key = "演示 密钥?with spaces";
+        let saved = client
+            .put_secret(key, "SENTINEL-SECRET-VALUE", Some("一个演示密钥"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                saved.secret.key.as_str(),
+                saved.secret.description.as_deref(),
+                saved.mounts.len()
+            ),
+            (key, Some("一个演示密钥"), 0)
+        );
+        assert_eq!(client.secrets().await.unwrap().secrets, [saved.secret]);
+        // What the server keeps is the value itself.
+        let kept = served.store.get_secret(key).await.unwrap();
+        assert_eq!(
+            kept.map(|bytes| String::from_utf8(bytes).unwrap()),
+            Some("SENTINEL-SECRET-VALUE".to_string())
+        );
+
+        client.delete_secret(key).await.unwrap();
+        assert!(client.secrets().await.unwrap().secrets.is_empty());
+        let absent = client.delete_secret(key).await.unwrap_err();
+        assert_eq!(
+            absent.to_string(),
+            format!("server returned HTTP 404 Not Found [VFS_NOT_FOUND]: entry not found: secret not found: {key}")
+        );
+        // A key may not hold a slash.
+        let refused = client.put_secret("a/b", "x", None).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "server returned HTTP 400 Bad Request [VFS_INVALID_PATH]: invalid path: invalid secret key: a/b"
+        );
+
+        fn request(password: Option<&str>, keep: bool) -> ProxySpec<'_> {
+            ProxySpec {
+                name: "公司代理",
+                protocol: x_disk_spec::ProxyProtocol::Http,
+                host: "127.0.0.1",
+                port: 18080,
+                username: Some("demo"),
+                password,
+                keep_existing_password: keep,
+                no_proxy: Some("localhost,127.0.0.1"),
+                description: Some("演示"),
+            }
+        }
+        let saved = client
+            .put_proxy("corp", &request(Some("SENTINEL-PROXY-PASSWORD"), false))
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                saved.id.as_str(),
+                saved.endpoint.as_str(),
+                saved.has_password,
+                saved.username.as_deref()
+            ),
+            ("corp", "http://127.0.0.1:18080", true, Some("demo"))
+        );
+        assert_eq!(
+            client.proxies().await.unwrap().proxies,
+            std::slice::from_ref(&saved)
+        );
+        // What is said of a proxy says whether it has a password, never what it is.
+        assert!(!format!("{saved:?}").contains("SENTINEL-PROXY-PASSWORD"));
+        let sent = request(Some("SENTINEL-PROXY-PASSWORD"), false);
+        assert!(!format!("{sent:?}").contains("SENTINEL-PROXY-PASSWORD"));
+
+        // Changed without a password: kept where asked, gone where not.
+        assert!(
+            client
+                .put_proxy("corp", &request(None, true))
+                .await
+                .unwrap()
+                .has_password
+        );
+        assert!(
+            !client
+                .put_proxy("corp", &request(None, false))
+                .await
+                .unwrap()
+                .has_password
+        );
+
+        client.delete_proxy("corp").await.unwrap();
+        assert!(client.proxies().await.unwrap().proxies.is_empty());
+        let absent = client.delete_proxy("corp").await.unwrap_err();
+        assert_eq!(
+            absent.to_string(),
+            "server returned HTTP 404 Not Found [VFS_NOT_FOUND]: entry not found: proxy not found: corp"
+        );
     }
 }

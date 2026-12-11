@@ -1,5 +1,5 @@
-//! What is drawn over the page: the form of a mount, the form that asks for the mount on the
-//! host, the confirmations, and the list of the secrets the server keeps.
+//! What is drawn over the page: the forms, the confirmations, and the list of the secrets
+//! the server keeps.
 
 use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -9,8 +9,8 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 use x_disk_spec::{DriverSchemaDescriptor, LocalMountStatus, SecretListResponse};
 
-use super::super::app::{tag, App, HostForm, MountForm};
-use super::{dim, keen, opened};
+use super::super::app::{tag, App, Deleting, HostForm, Kept, KeptForm, MountForm, Sheet};
+use super::{dim, keen, laid, opened, wrapped};
 
 /// The form of a mount: what is wrong with the one that is there, when the drive refused its
 /// credentials; then the fields, what the one that has the keys is for, and what to press.
@@ -33,22 +33,54 @@ pub(super) fn mount(
             Color::Cyan,
         ),
     };
-    let inner = opened(frame, area, 76, 20, &title, color);
+    // The drive refused the credentials: what is written is a new authorization.
     let refused = form
         .existing
         .as_ref()
         .and_then(|existing| existing.refused.as_ref())
         .map(|why| format!("网盘拒绝了凭据：{why}"));
+    sheet(frame, area, &title, color, refused.as_deref(), form, true);
+}
+
+/// The form of a secret or a proxy of the server's.
+pub(super) fn kept(frame: &mut Frame, area: Rect, form: &KeptForm) {
+    let title = match &form.existing {
+        Some(named) => {
+            let verb = match form.kept {
+                // A value is never said back: to change a secret is to write it again.
+                Kept::Secret => "更新密钥",
+                Kept::Proxy => "编辑代理",
+            };
+            format!("{verb} {named}")
+        }
+        None => format!("新增{}", form.kept.called()),
+    };
+    sheet(frame, area, &title, Color::Cyan, None, form, false);
+}
+
+/// A form, whoever's fields they are: what is the matter, then the fields, what the one that
+/// has the keys is for, and what to press. Where secrets of the server's can be referred to,
+/// that key is said.
+fn sheet(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    color: Color,
+    the_matter: Option<&str>,
+    form: &impl Sheet,
+    refers: bool,
+) {
+    let inner = opened(frame, area, 76, 20, title, color);
     let rows = Layout::vertical([
-        Constraint::Length(u16::from(refused.is_some()) * 2),
+        Constraint::Length(u16::from(the_matter.is_some()) * 2),
         Constraint::Min(1),
         Constraint::Length(2),
-        Constraint::Length(u16::from(form.wrong.is_some()) * 2),
+        Constraint::Length(u16::from(form.said_wrong().is_some()) * 2),
         // Two rows, for all there is to press fits in one only on a wide screen.
         Constraint::Length(2),
     ])
     .split(inner);
-    if let Some(why) = refused {
+    if let Some(why) = the_matter {
         frame.render_widget(
             Paragraph::new(why)
                 .style(Style::new().fg(Color::Yellow))
@@ -57,12 +89,12 @@ pub(super) fn mount(
         );
     }
     fields(frame, rows[1], form);
-    // What the field that has the keys is for, as its schema says.
+    // What the field that has the keys is for.
     frame.render_widget(
         Paragraph::new(
             form.stops()
                 .iter()
-                .find(|stop| **stop == form.focus)
+                .find(|stop| **stop == form.focused())
                 .and_then(|stop| form.said(*stop))
                 .unwrap_or_default(),
         )
@@ -70,17 +102,22 @@ pub(super) fn mount(
         .wrap(Wrap { trim: false }),
         rows[2],
     );
-    if let Some(wrong) = &form.wrong {
+    if let Some(wrong) = form.said_wrong() {
         frame.render_widget(
-            Paragraph::new(wrong.as_str())
+            Paragraph::new(wrong)
                 .style(Style::new().fg(Color::Red))
                 .wrap(Wrap { trim: false }),
             rows[3],
         );
     }
+    let keys = if refers {
+        "Tab 下一字段   Space 勾选或切换   Ctrl+Y 引用密钥"
+    } else {
+        "Tab 下一字段   Space 勾选或切换"
+    };
     frame.render_widget(
         Paragraph::new(vec![
-            Line::styled("Tab 下一字段   Space 勾选或切换   Ctrl+Y 引用密钥", dim()),
+            Line::styled(keys, dim()),
             Line::styled("Enter 保存   Esc 取消", dim()),
         ]),
         rows[4],
@@ -89,7 +126,7 @@ pub(super) fn mount(
 
 /// The fields of the form, with the one that has the keys in the middle of the room as far as
 /// the ends of the form allow.
-fn fields(frame: &mut Frame, area: Rect, form: &MountForm) {
+fn fields(frame: &mut Frame, area: Rect, form: &impl Sheet) {
     let stops = form.stops();
     // The names of the fields stand in a column as wide as the longest of them, as long as
     // that leaves a field room to be written in.
@@ -100,7 +137,7 @@ fn fields(frame: &mut Frame, area: Rect, form: &MountForm) {
         .unwrap_or(0)
         + 2;
     let named = named.min(area.width.saturating_sub(LEAST_WRITTEN + SAID_OF));
-    let at = stops.iter().position(|stop| *stop == form.focus);
+    let at = stops.iter().position(|stop| *stop == form.focused());
     let room = area.height as usize;
     let first = at
         .unwrap_or(0)
@@ -123,7 +160,7 @@ fn fields(frame: &mut Frame, area: Rect, form: &MountForm) {
             &label,
             filled,
             form.mark(*stop),
-            *stop == form.focus,
+            *stop == form.focused(),
         );
     }
 }
@@ -244,20 +281,62 @@ fn drives(frame: &mut Frame, area: Rect, form: &MountForm, schemas: &[DriverSche
     );
 }
 
-/// A mount is about to be deleted: it takes Enter, after the `d` that opened this.
-pub(super) fn deleting(frame: &mut Frame, area: Rect, path: &str) {
-    let inner = opened(frame, area, 60, 7, "删除挂载", Color::Red);
+/// A mount, a secret or a proxy is about to be deleted: it takes Enter, after the `d` that
+/// opened this.
+pub(super) fn deleting(frame: &mut Frame, area: Rect, deleting: &Deleting) {
+    let inner = opened(
+        frame,
+        area,
+        60,
+        6,
+        &format!("删除{}", deleting.called()),
+        Color::Red,
+    );
     let rows = Layout::vertical([Constraint::Length(3), Constraint::Length(1)]).split(inner);
+    // What is asked, with the name in it, and then what comes of it: so the name is not
+    // carried off the row it is asked on.
+    let comes_of_it = match deleting {
+        Deleting::Mount(_) => "正在它上面读写的会就此中断。",
+        // The server takes a secret away whatever refers to it; a mount that does finds out
+        // when it reads it.
+        Deleting::Secret(_) => "引用它的挂载不会跟着改，再读到它时才会知道它没有了。",
+        Deleting::Proxy(_) => "走它的挂载会连不上，直到改走别的。",
+    };
+    let asked = Line::styled(
+        format!("确定删除{} {}？", deleting.called(), deleting.named()),
+        Style::new().fg(Color::Yellow),
+    );
+    let comes = Line::styled(comes_of_it, Style::new().fg(Color::Yellow));
     frame.render_widget(
-        Paragraph::new(format!("确定删除挂载 {path}？正在它上面读写的会就此中断。"))
-            .style(Style::new().fg(Color::Yellow))
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(vec![asked, comes]).wrap(Wrap { trim: false }),
         rows[0],
     );
     frame.render_widget(
         Paragraph::new("Enter 确认删除   Esc 取消").style(dim()),
         rows[1],
     );
+}
+
+/// What came of a change, told line by line: it takes any key to close.
+pub(super) fn told(frame: &mut Frame, area: Rect, title: &str, lines: &[String]) {
+    // A line wider than the box goes on on the next row: the box is as tall as they all take.
+    let inner_width = 76.min(area.width).saturating_sub(2) as usize;
+    let rows: usize = lines
+        .iter()
+        .map(|line| wrapped(line, inner_width).len())
+        .sum();
+    let inner = opened(
+        frame,
+        area,
+        76,
+        (rows + 4).max(5) as u16,
+        title,
+        Color::Cyan,
+    );
+    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    let shown: Vec<Line> = lines.iter().cloned().map(Line::raw).collect();
+    frame.render_widget(Paragraph::new(shown).wrap(Wrap { trim: false }), rows[0]);
+    frame.render_widget(Paragraph::new("Enter 或 Esc 关闭").style(dim()), rows[1]);
 }
 
 /// The server's namespace on a directory of the server's host, as it is being asked for.
@@ -406,13 +485,4 @@ pub(super) fn picker(
         Paragraph::new("↑↓ 选择   Enter 填入引用   Esc 取消").style(dim()),
         rows[1],
     );
-}
-
-/// `text` followed by spaces until it is `cells` cells wide; as it is when it is wider.
-fn laid(text: &str, cells: usize) -> String {
-    let taken = text.cell_width() as usize;
-    if taken >= cells {
-        return text.to_string();
-    }
-    format!("{text}{}", " ".repeat(cells - taken))
 }

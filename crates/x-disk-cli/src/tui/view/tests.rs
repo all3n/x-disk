@@ -7,12 +7,15 @@ use serde_json::json;
 use x_disk_drivers::builtin_driver_schema_descriptors;
 use x_disk_spec::{
     BlockCacheStats, CredentialState, CredentialStatus, DatabaseKind, DriverKind, HealthResponse,
-    LocalMountState, LocalMountStatus, LocalMountVia, MetricsSnapshot, MountInfo, ResourceUsage,
-    SecretListResponse, SecretSummary,
+    LocalMountState, LocalMountStatus, LocalMountVia, MetricsSnapshot, MountInfo,
+    ProxyListResponse, ProxyProtocol, ProxySummary, ResourceUsage, SecretListResponse,
+    SecretSummary,
 };
 
 use super::*;
-use crate::tui::app::{tag, Existing, HostForm, MountForm, Picking, Stream};
+use crate::tui::app::{
+    tag, Deleting, Existing, HostForm, KeptForm, MountForm, Picking, Sheet, Stream,
+};
 use crate::tui::form::Form;
 
 /// What the console draws on a terminal of the given size, a string a line.
@@ -140,7 +143,7 @@ fn row_of<'a>(lines: &'a [String], name: &str) -> &'a str {
 fn every_screen_draws_on_a_small_terminal_and_on_an_ordinary_one() {
     let mut app = ready();
     for (width, height) in [(80, 24), (60, 20)] {
-        for tab in [Tab::Overview, Tab::Mounts, Tab::Logs] {
+        for tab in Tab::ALL {
             app.tab = tab;
             let lines = drawn(&app, width, height);
             assert_eq!(lines.len(), height as usize);
@@ -149,9 +152,15 @@ fn every_screen_draws_on_a_small_terminal_and_on_an_ordinary_one() {
             assert!(said.contains("指标流正常"), "{width}x{height}:\n{said}");
             assert!(said.contains("日志"), "{width}x{height}:\n{said}");
             // The pages there are, each behind its key.
-            assert!(said.contains("1 总览"), "{width}x{height}:\n{said}");
-            assert!(said.contains("2 挂载"), "{width}x{height}:\n{said}");
-            assert!(said.contains("6 日志"), "{width}x{height}:\n{said}");
+            for (key, page) in [
+                ("1 总览", Tab::Overview),
+                ("2 挂载", Tab::Mounts),
+                ("4 密钥", Tab::Secrets),
+                ("5 代理", Tab::Proxies),
+                ("6 日志", Tab::Logs),
+            ] {
+                assert!(said.contains(key), "{page:?} at {width}x{height}:\n{said}");
+            }
         }
         app.tab = Tab::Overview;
         let overview = joined(&drawn(&app, width, height));
@@ -420,14 +429,27 @@ fn the_help_says_what_there_is_to_press() {
     assert!(said.contains("帮助"), "{said}");
     assert!(said.contains("Ctrl+R"), "{said}");
     assert!(said.contains("退出"), "{said}");
-    // Only the pages there are said, not the keys of those still to come.
-    assert!(said.contains("1/2/6, Tab, 左右键"), "{said}");
+    // The pages there are said to be opened by digits; which digit opens what, the row of
+    // the pages says, for a key is still missing in between.
+    assert!(said.contains("数字, Tab, 左右键"), "{said}");
 
     app.tab = Tab::Mounts;
     let said = joined(&drawn(&app, 80, 24));
     assert!(said.contains("新增挂载"), "{said}");
     assert!(said.contains("删除挂载"), "{said}");
     assert!(said.contains("重新授权"), "{said}");
+
+    // Each of the pages where things are written says what it takes.
+    app.tab = Tab::Secrets;
+    let said = joined(&drawn(&app, 80, 24));
+    assert!(said.contains("更新：值要重新输入"), "{said}");
+    assert!(said.contains("新增密钥"), "{said}");
+    assert!(said.contains("删除密钥"), "{said}");
+    app.tab = Tab::Proxies;
+    let said = joined(&drawn(&app, 60, 20));
+    assert!(said.contains("密码留空则保持不变"), "{said}");
+    assert!(said.contains("新增代理"), "{said}");
+    assert!(said.contains("挂载在用的删不掉"), "{said}");
 }
 
 /// The page of the mounts lists them all, marks the one that is picked, and says of it what
@@ -563,8 +585,12 @@ fn the_form_of_a_new_mount_has_its_fields_and_says_what_each_is_for() {
     assert!(said.contains("[/docs]"), "{said}");
     assert!(said.contains("以 / 开头的挂载路径，例如 /docs"), "{said}");
     assert!(said.contains("驱动标识"), "{said}");
-    // The drive takes no proxy: there is no field for one.
-    assert!(!said.contains("代理"), "{said}");
+    // The drive takes no proxy: there is no field for one. (The row of the pages names the
+    // page of the proxies, whatever drive it is.)
+    assert!(
+        !lines.iter().any(|line| line.contains("││代理")),
+        "{lines:#?}"
+    );
     // A drive that goes through a proxy has the field.
     assert!(row_of(&lines, "root_dir").contains("必填"), "{lines:#?}");
     assert!(row_of(&lines, "readonly").contains("[ ]"), "{lines:#?}");
@@ -741,7 +767,7 @@ fn a_credential_is_shown_as_stars_in_a_form() {
 fn deleting_a_mount_takes_enter() {
     let mut app = ready();
     app.tab = Tab::Mounts;
-    app.overlay = Overlay::Deleting("/quark".to_string());
+    app.overlay = Overlay::Deleting(Deleting::Mount("/quark".to_string()));
     let said = joined(&drawn(&app, 80, 24));
     assert!(said.contains("删除挂载"), "{said}");
     assert!(said.contains("确定删除挂载 /quark？"), "{said}");
@@ -922,7 +948,15 @@ fn everything_open_over_the_page_fits_the_smallest_terminal() {
             form.kind = None;
             form
         }),
-        Overlay::Deleting("/a-mount-with-a-rather-long-path/and-more/of-it".to_string()),
+        Overlay::Deleting(Deleting::Mount(
+            "/a-mount-with-a-rather-long-path/and-more/of-it".to_string(),
+        )),
+        Overlay::Kept(KeptForm::proxy(Some(proxy("corp", "公司出口", true)))),
+        Overlay::Kept({
+            let mut form = KeptForm::secret(None);
+            form.wrong = Some("值 还没有填".to_string());
+            form
+        }),
         Overlay::Host(HostForm {
             target: TextField::new(
                 "/a/target/directory/that/is/as/long/as/a/row/of/the/form/itself/and/then/some",
@@ -1016,4 +1050,520 @@ fn what_the_bottom_row_says_fits_the_smallest_terminal() {
     let last = drawn(&app, 60, 20).pop().expect("a row");
     assert!(last.contains("a 新增") && last.contains("d 删除"), "{last}");
     assert!(!last.contains("页签") && !last.contains("帮助"), "{last}");
+}
+
+// The pages of the secrets and the proxies, and what is open over them.
+
+/// A secret as the server lists it, changed at `updated_at_ms`.
+fn secret(key: &str, description: Option<&str>, updated_at_ms: i64) -> SecretSummary {
+    SecretSummary {
+        key: key.to_string(),
+        description: description.map(str::to_string),
+        updated_at_ms,
+    }
+}
+
+/// A proxy as the server lists it.
+fn proxy(id: &str, name: &str, has_password: bool) -> ProxySummary {
+    ProxySummary {
+        id: id.to_string(),
+        name: name.to_string(),
+        protocol: ProxyProtocol::Socks5,
+        host: "127.0.0.1".to_string(),
+        port: 1080,
+        username: Some("sentinel-user".to_string()),
+        has_password,
+        no_proxy: Some("localhost,127.0.0.1".to_string()),
+        description: Some("公司出口".to_string()),
+        endpoint: "socks5://127.0.0.1:1080".to_string(),
+        updated_at_ms: 1_700_000_000_000,
+    }
+}
+
+/// What is on the screen without the edges of the boxes and the whitespace, so that what is
+/// said on one row on a wide screen is found again where it is broken over two.
+fn bare(lines: &[String]) -> String {
+    joined(lines)
+        .chars()
+        .filter(|&typed| !typed.is_whitespace() && typed != '│')
+        .collect()
+}
+
+/// The page of the secrets lists their keys, and says of the one that is picked what the
+/// table has no room for. A value is never anywhere on it.
+#[test]
+fn the_page_of_the_secrets_lists_their_keys_and_never_a_value() {
+    let mut app = ready();
+    app.tab = Tab::Secrets;
+    // The epoch of these secrets, in milliseconds.
+    let epoch = 1_700_000_000_000;
+    app.secrets = Some(SecretListResponse {
+        database_kind: DatabaseKind::Sqlite,
+        secrets: vec![
+            secret(
+                "r2-secret",
+                Some("R2 的访问密钥"),
+                epoch + 2 * 86_400_000 + 3_600_000,
+            ),
+            secret("quark-cookie", None, epoch),
+            secret("old", Some("很久以前的"), epoch - 100 * 86_400_000),
+        ],
+    });
+    // The list was read three minutes and five seconds after the first was changed.
+    app.secrets_read_at_ms = epoch + 2 * 86_400_000 + 3_600_000 + 185_000;
+    for (width, height) in [(80, 24), (60, 20)] {
+        app.picked = 0;
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(said.contains("密钥 (3)"), "{width}x{height}:\n{said}");
+        // How long ago each was changed, as said against when the list was read; what was
+        // changed a hundred days ago or more is said in days alone.
+        let row = row_of(&lines, "r2-secret");
+        assert!(
+            row.contains("3 分钟 5 秒 前"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        assert!(row.contains("R2 的访问密钥"), "{width}x{height}:\n{row}");
+        assert!(
+            row_of(&lines, "quark-cookie").contains("2 天 1 小时 前"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        assert!(
+            row_of(&lines, "old").contains("102 天 前"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        // What the table says once is said again of the one that is picked.
+        assert!(said.contains("所选密钥"), "{width}x{height}:\n{said}");
+        assert!(
+            said.contains(&format!("{}r2-secret", laid("键", 5))),
+            "{width}x{height}:\n{said}"
+        );
+        assert!(
+            said.contains(&format!("{}R2 的访问密钥", laid("说明", 5))),
+            "{width}x{height}:\n{said}"
+        );
+        assert!(
+            said.contains(&format!("{}3 分钟 5 秒 前", laid("更新", 5))),
+            "{width}x{height}:\n{said}"
+        );
+        assert!(
+            said.contains("按 Enter 更新，值要重新输入"),
+            "{width}x{height}:\n{said}"
+        );
+        // Only the one that is picked is marked.
+        assert!(!row_of(&lines, "quark-cookie").contains('›'), "{lines:#?}");
+
+        app.picked = 1;
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(row_of(&lines, "quark-cookie").contains('›'), "{lines:#?}");
+        assert!(!row_of(&lines, "r2-secret").contains('›'), "{lines:#?}");
+        // Nothing is said of it, and that is said.
+        assert!(
+            said.contains(&format!("{}—", laid("说明", 5))),
+            "{width}x{height}:\n{said}"
+        );
+    }
+}
+
+/// Until what the server keeps is read the pages say that it is being; with none there,
+/// they say how one is added.
+#[test]
+fn while_what_the_server_keeps_is_being_read_or_there_is_none_the_pages_say_so() {
+    let mut app = ready();
+    app.tab = Tab::Secrets;
+    let said = joined(&drawn(&app, 80, 24));
+    assert!(
+        said.contains("正在读取密钥列表…") && said.contains("按 a 新增一个密钥"),
+        "{said}"
+    );
+    app.secrets = Some(SecretListResponse {
+        database_kind: DatabaseKind::Sqlite,
+        secrets: Vec::new(),
+    });
+    let said = joined(&drawn(&app, 60, 20));
+    assert!(
+        said.contains("没有密钥，按 a 新增") && said.contains("密钥 (0)"),
+        "{said}"
+    );
+
+    app.tab = Tab::Proxies;
+    let said = joined(&drawn(&app, 80, 24));
+    assert!(
+        said.contains("正在读取代理列表…") && said.contains("按 a 新增一个代理"),
+        "{said}"
+    );
+    app.proxies = Some(ProxyListResponse {
+        database_kind: DatabaseKind::Sqlite,
+        proxies: Vec::new(),
+    });
+    let said = joined(&drawn(&app, 60, 20));
+    assert!(
+        said.contains("没有代理，按 a 新增") && said.contains("代理 (0)"),
+        "{said}"
+    );
+}
+
+/// Where the server keeps no secrets and no proxies, the pages say so, and nothing else.
+#[test]
+fn where_the_server_keeps_nothing_the_pages_say_so() {
+    let mut app = ready();
+    app.health
+        .as_mut()
+        .expect("the server said of itself")
+        .database_kind = None;
+    for (width, height) in [(80, 24), (60, 20)] {
+        app.tab = Tab::Secrets;
+        let said = joined(&drawn(&app, width, height));
+        assert!(
+            said.contains("服务端以无库模式运行，不保存密钥"),
+            "{width}x{height}:\n{said}"
+        );
+        assert!(
+            !said.contains("所选") && !said.contains("正在读取"),
+            "{width}x{height}:\n{said}"
+        );
+        app.tab = Tab::Proxies;
+        let said = joined(&drawn(&app, width, height));
+        assert!(
+            said.contains("服务端以无库模式运行，不保存代理"),
+            "{width}x{height}:\n{said}"
+        );
+        assert!(
+            !said.contains("所选") && !said.contains("正在读取"),
+            "{width}x{height}:\n{said}"
+        );
+    }
+}
+
+/// The page of the proxies lists them, saying whether each keeps a password, and says of
+/// the one that is picked what the table has no room for. The password itself is never said.
+#[test]
+fn the_page_of_the_proxies_lists_them_and_says_whether_a_password_is_kept() {
+    let mut app = ready();
+    app.tab = Tab::Proxies;
+    app.proxies = Some(ProxyListResponse {
+        database_kind: DatabaseKind::Sqlite,
+        proxies: vec![
+            proxy("corp", "公司出口", true),
+            proxy("lab", "实验室", false),
+        ],
+    });
+    for (width, height) in [(80, 24), (60, 20)] {
+        app.picked = 0;
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(said.contains("代理 (2)"), "{width}x{height}:\n{said}");
+        let row = row_of(&lines, "corp");
+        for what in ["›", "公司出口", "socks5", "127.0.0.1:1080", "已保存"] {
+            assert!(row.contains(what), "{what} at {width}x{height}:\n{row}");
+        }
+        // The other keeps no password, and that is said too.
+        let other = row_of(&lines, "lab");
+        assert!(
+            !other.contains('›') && other.contains("实验室") && other.contains("—"),
+            "{width}x{height}:\n{other}"
+        );
+        assert!(said.contains("所选代理"), "{width}x{height}:\n{said}");
+        assert!(
+            said.contains(&format!(
+                "{}用户名和密码；密码已加密保存，留空保持不变",
+                laid("认证", 9)
+            )),
+            "{width}x{height}:\n{said}"
+        );
+        assert!(
+            said.contains(&format!("{}localhost,127.0.0.1", laid("不走代理", 9))),
+            "{width}x{height}:\n{said}"
+        );
+        assert!(
+            said.contains(&format!("{}公司出口", laid("说明", 9))),
+            "{width}x{height}:\n{said}"
+        );
+        assert!(said.contains("按 Enter 编辑"), "{width}x{height}:\n{said}");
+
+        app.picked = 1;
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(row_of(&lines, "lab").contains('›'), "{lines:#?}");
+        assert!(!row_of(&lines, "corp").contains('›'), "{lines:#?}");
+        assert!(
+            said.contains(&format!("{}只有用户名", laid("认证", 9))),
+            "{width}x{height}:\n{said}"
+        );
+        assert!(
+            !said.contains("密码已加密保存"),
+            "{width}x{height}:\n{said}"
+        );
+    }
+}
+
+/// A table with more proxies than rows keeps the one that is picked in it.
+#[test]
+fn a_table_of_proxies_scrolls_to_the_one_that_is_picked() {
+    let mut app = ready();
+    app.tab = Tab::Proxies;
+    app.proxies = Some(ProxyListResponse {
+        database_kind: DatabaseKind::Sqlite,
+        proxies: (0..30)
+            .map(|at| proxy(&format!("proxy-{at:02}"), &format!("出口 {at:02}"), true))
+            .collect(),
+    });
+    for picked in [0, 5, 29] {
+        app.picked = picked;
+        let lines = drawn(&app, 60, 20);
+        let marked = lines
+            .iter()
+            .filter(|line| line.contains('›'))
+            .collect::<Vec<_>>();
+        assert_eq!(marked.len(), 1, "{picked}:\n{lines:#?}");
+        assert!(
+            marked[0].contains(&format!("proxy-{picked:02}")),
+            "{picked}: {lines:#?}"
+        );
+    }
+}
+
+/// The form of a new secret has its key, its value and its description; the value is shown
+/// as stars. Of a secret that is there the key is kept, and the value is written anew.
+#[test]
+fn the_form_of_a_secret_has_its_fields_and_shows_its_value_as_stars() {
+    let mut app = ready();
+    app.tab = Tab::Secrets;
+    app.overlay = Overlay::Kept(KeptForm::secret(None));
+    {
+        let Overlay::Kept(form) = &mut app.overlay else {
+            unreachable!("it was just put there");
+        };
+        form.fields
+            .fill(&json!({ "value": "SENTINEL-SECRET-VALUE" }));
+    }
+    for (width, height) in [(80, 24), (60, 20)] {
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(said.contains("新增密钥"), "{width}x{height}:\n{said}");
+        // The key and the value have to be filled; the description does not.
+        for (name, mark) in [("键", "必填"), ("值", "必填"), ("说明", "可留空")] {
+            let row = row_of(&lines, name);
+            assert!(row.contains(mark), "{name} at {width}x{height}:\n{row}");
+        }
+        // As many stars as the value is long, and never the value.
+        let stars = format!("[{}]", "*".repeat("SENTINEL-SECRET-VALUE".len()));
+        assert!(
+            row_of(&lines, "值").contains(&stars),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        assert!(
+            !said.contains("SENTINEL-SECRET-VALUE"),
+            "{width}x{height}:\n{said}"
+        );
+        assert!(said.contains("Enter 保存"), "{width}x{height}:\n{said}");
+        // A value is written, not referred to: no list of secrets is offered here.
+        assert!(!said.contains("Ctrl+Y"), "{width}x{height}:\n{said}");
+    }
+    // What the field that has the keys is for is said.
+    {
+        let Overlay::Kept(form) = &mut app.overlay else {
+            unreachable!("it was just put there");
+        };
+        form.focus = 1;
+    }
+    let said = joined(&drawn(&app, 80, 24));
+    assert!(said.contains("服务端加密保存，界面上不回显"), "{said}");
+
+    app.overlay = Overlay::Kept(KeptForm::secret(Some(secret(
+        "r2-secret",
+        Some("R2 的访问密钥"),
+        0,
+    ))));
+    for (width, height) in [(80, 24), (60, 20)] {
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(
+            said.contains("更新密钥 r2-secret"),
+            "{width}x{height}:\n{said}"
+        );
+        // The key is the one that is there, and is not written again.
+        assert!(
+            !lines.iter().any(|line| line.contains("│键")),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        assert!(
+            row_of(&lines, "值").contains("[]"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        assert!(
+            row_of(&lines, "说明").contains("[R2 的访问密钥]"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        // A form half filled out is not wrong: nothing is said until Enter was pressed.
+        let Overlay::Kept(form) = &app.overlay else {
+            unreachable!("it was just put there");
+        };
+        assert!(
+            form.what_is_wrong().is_some() && form.said_wrong().is_none(),
+            "it will not do as it stands, and that is not said yet"
+        );
+        assert!(!said.contains("还没有填"), "{width}x{height}:\n{said}");
+    }
+}
+
+/// The form of a proxy has its fields, and starts on the common way of speaking to one. Of
+/// a proxy that is there it says that the server keeps a password, never what it is; one
+/// that is written is shown as stars.
+#[test]
+fn the_form_of_a_proxy_has_its_fields_and_keeps_its_password_unsaid() {
+    let mut app = ready();
+    app.tab = Tab::Proxies;
+    app.overlay = Overlay::Kept(KeptForm::proxy(None));
+    for (width, height) in [(80, 24), (60, 20)] {
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(said.contains("新增代理"), "{width}x{height}:\n{said}");
+        for (name, mark) in [
+            ("标识", "必填"),
+            ("名称", "必填"),
+            ("协议", "必填"),
+            ("主机", "必填"),
+            ("端口", "必填"),
+            ("用户名", "可留空"),
+            ("密码", "可留空"),
+            ("不走代理", "可留空"),
+            ("说明", "可留空"),
+        ] {
+            let row = row_of(&lines, name);
+            assert!(row.contains(mark), "{name} at {width}x{height}:\n{row}");
+        }
+        assert!(
+            row_of(&lines, "协议").contains("http"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        assert!(
+            row_of(&lines, "密码").contains("[]"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+    }
+
+    app.overlay = Overlay::Kept(KeptForm::proxy(Some(proxy("corp", "公司出口", true))));
+    for (width, height) in [(80, 24), (60, 20)] {
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(said.contains("编辑代理 corp"), "{width}x{height}:\n{said}");
+        // The id is the one that is there, and is not written again.
+        assert!(
+            !lines.iter().any(|line| line.contains("│标识")),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        // That a password is kept is said; what it is, never.
+        let row = row_of(&lines, "密码");
+        assert!(
+            row.contains("[]") && row.contains("已保存，留空不变"),
+            "{width}x{height}:\n{row}"
+        );
+        assert!(
+            row_of(&lines, "协议").contains("socks5"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        assert!(
+            row_of(&lines, "端口").contains("[1080]"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        assert!(
+            !said.contains("sentinel-user") || said.contains("[sentinel-user]"),
+            "{said}"
+        );
+    }
+
+    // A password written is shown as stars.
+    {
+        let Overlay::Kept(form) = &mut app.overlay else {
+            unreachable!("it was just put there");
+        };
+        form.fields
+            .fill(&json!({ "password": "SENTINEL-PROXY-PASSWORD" }));
+    }
+    for (width, height) in [(80, 24), (60, 20)] {
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        let stars = format!("[{}]", "*".repeat("SENTINEL-PROXY-PASSWORD".len()));
+        assert!(
+            row_of(&lines, "密码").contains(&stars),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        assert!(
+            !said.contains("SENTINEL-PROXY-PASSWORD"),
+            "{width}x{height}:\n{said}"
+        );
+    }
+}
+
+/// What came of saving a secret is told line by line, and takes Enter or Esc to close.
+#[test]
+fn what_came_of_saving_a_secret_is_told_line_by_line() {
+    let mut app = ready();
+    app.tab = Tab::Secrets;
+    let told = [
+        "/quark 已以新值重建".to_string(),
+        "/quark-b 保留原值：drive is busy, and the reason goes on for longer than a row of the smallest terminal has room for".to_string(),
+    ];
+    app.overlay = Overlay::Told {
+        title: "已保存密钥 quark-cookie".to_string(),
+        lines: told.to_vec(),
+    };
+    for (width, height) in [(80, 24), (60, 20)] {
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(
+            said.contains("已保存密钥 quark-cookie"),
+            "{width}x{height}:\n{said}"
+        );
+        // A line longer than the box is wide goes on on the next row.
+        let on_screen = bare(&lines);
+        for line in &told {
+            let line: String = line
+                .chars()
+                .filter(|&typed| !typed.is_whitespace())
+                .collect();
+            assert!(on_screen.contains(&line), "{width}x{height}:\n{lines:#?}");
+        }
+        assert!(
+            said.contains("Enter 或 Esc 关闭"),
+            "{width}x{height}:\n{said}"
+        );
+    }
+}
+
+/// Taking away a secret or a proxy is asked about first, by name.
+#[test]
+fn taking_away_a_secret_or_a_proxy_is_asked_about_by_name() {
+    let mut app = ready();
+    app.tab = Tab::Secrets;
+    let asked_about = [
+        (
+            Deleting::Secret("quark-cookie".to_string()),
+            "删除密钥",
+            "确定删除密钥 quark-cookie？",
+        ),
+        (
+            Deleting::Proxy("corp".to_string()),
+            "删除代理",
+            "确定删除代理 corp？",
+        ),
+    ];
+    for (deleting, title, asked) in asked_about {
+        app.overlay = Overlay::Deleting(deleting);
+        for (width, height) in [(80, 24), (60, 20)] {
+            let lines = drawn(&app, width, height);
+            let said = joined(&lines);
+            assert!(said.contains(title), "{width}x{height}:\n{said}");
+            assert!(
+                bare(&lines).contains(&asked.replace(' ', "")),
+                "{width}x{height}:\n{lines:#?}"
+            );
+            assert!(
+                said.contains("Enter 确认删除") && said.contains("Esc 取消"),
+                "{width}x{height}:\n{said}"
+            );
+        }
+    }
 }

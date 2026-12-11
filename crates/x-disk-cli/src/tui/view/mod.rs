@@ -4,6 +4,8 @@
 mod mounts;
 mod overlay;
 mod overview;
+mod proxies;
+mod secrets;
 
 use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -84,6 +86,8 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) {
         Screen::Ready => match app.tab {
             Tab::Overview => overview::draw(app, frame, body),
             Tab::Mounts => mounts::draw(app, frame, body),
+            Tab::Secrets => secrets::draw(app, frame, body),
+            Tab::Proxies => proxies::draw(app, frame, body),
             Tab::Logs => logs(app, frame, body),
         },
     }
@@ -99,7 +103,9 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) {
     match &app.overlay {
         Overlay::Nothing => {}
         Overlay::Mount(form) => overlay::mount(frame, over, form, &app.schemas),
-        Overlay::Deleting(path) => overlay::deleting(frame, over, path),
+        Overlay::Kept(form) => overlay::kept(frame, over, form),
+        Overlay::Deleting(deleting) => overlay::deleting(frame, over, deleting),
+        Overlay::Told { title, lines } => overlay::told(frame, over, title, lines),
         Overlay::Host(form) => overlay::host(frame, over, form, app.local.as_ref()),
         Overlay::StoppingHost => overlay::stopping_host(frame, over, app),
     }
@@ -282,6 +288,15 @@ fn tail(text: &str, cells: usize) -> String {
         kept.push(typed);
     }
     kept.into_iter().rev().collect()
+}
+
+/// `text` followed by spaces until it is `cells` cells wide; as it is when it is wider.
+pub(super) fn laid(text: &str, cells: usize) -> String {
+    let taken = text.cell_width() as usize;
+    if taken >= cells {
+        return text.to_string();
+    }
+    format!("{text}{}", " ".repeat(cells - taken))
 }
 
 /// What is said of a mount's credentials, and how (`vfs-semantics.md`, section 15).
@@ -493,6 +508,20 @@ fn help(frame: &mut Frame, area: Rect, tab: Tab) {
             ("Enter", "查看或编辑；凭据失效的挂载由此重新授权"),
             ("a", "新增挂载"),
             ("d", "删除挂载，再按 Enter 确认"),
+        ]),
+        Tab::Secrets => rows.extend([
+            ("密钥页", ""),
+            ("↑↓, j k", "选中一个密钥"),
+            ("Enter", "更新：值要重新输入，说明可改"),
+            ("a", "新增密钥"),
+            ("d", "删除密钥，再按 Enter 确认"),
+        ]),
+        Tab::Proxies => rows.extend([
+            ("代理页", ""),
+            ("↑↓, j k", "选中一个代理"),
+            ("Enter", "编辑；密码留空则保持不变"),
+            ("a", "新增代理"),
+            ("d", "删除代理，再按 Enter 确认；挂载在用的删不掉"),
         ]),
         Tab::Logs => {}
     }

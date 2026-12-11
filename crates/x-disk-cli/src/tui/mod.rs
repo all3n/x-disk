@@ -16,7 +16,7 @@ use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 
-use crate::client::{ApiClient, MountSpec, StreamEvent, Wait};
+use crate::client::{ApiClient, MountSpec, ProxySpec, StreamEvent, Wait};
 use crate::ClientOpts;
 use message::{Effects, Message, Outcome, StreamCommand, Task};
 
@@ -153,6 +153,35 @@ async fn ask(api: Arc<ApiClient>, id: u64, task: Task, tell: mpsc::Sender<Messag
             .await
             .map(Outcome::HostStarted),
         Task::StopHost => api.stop_local_mount().await.map(Outcome::HostStopped),
+        Task::SaveSecret(secret) => api
+            .put_secret(&secret.key, &secret.value, secret.description.as_deref())
+            .await
+            .map(Outcome::SecretSaved),
+        Task::DeleteSecret(key) => api
+            .delete_secret(&key)
+            .await
+            .map(|()| Outcome::SecretDeleted(key)),
+        Task::Proxies => api.proxies().await.map(Outcome::Proxies),
+        Task::SaveProxy(proxy) => {
+            let spec = ProxySpec {
+                name: &proxy.name,
+                protocol: proxy.protocol,
+                host: &proxy.host,
+                port: proxy.port,
+                username: proxy.username.as_deref(),
+                password: proxy.password.as_deref(),
+                keep_existing_password: proxy.keep_password,
+                no_proxy: proxy.no_proxy.as_deref(),
+                description: proxy.description.as_deref(),
+            };
+            api.put_proxy(&proxy.id, &spec)
+                .await
+                .map(Outcome::ProxySaved)
+        }
+        Task::DeleteProxy(id) => api
+            .delete_proxy(&id)
+            .await
+            .map(|()| Outcome::ProxyDeleted(id)),
     };
     let _ = tell.send(Message::Done { id, result }).await;
 }
