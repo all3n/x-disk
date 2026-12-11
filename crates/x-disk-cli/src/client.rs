@@ -1,12 +1,29 @@
-//! The control plane of a running server, as the command line talks to it.
+//! The control plane of a running server, as the command line talks to it: the requests the
+//! client subcommands make, and the client the terminal console reads everything through.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::time::Duration;
 
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
-use x_disk_spec::{ApiError, MountInfo};
+use x_disk_spec::{
+    ApiError, AuthStatusResponse, CredentialEvent, HealthResponse, LocalMountStatus,
+    MetricsSnapshot, MountInfo,
+};
 
 use crate::ClientOpts;
+
+/// How long the first request waits to learn whether a server listens at the address.
+const PROBE: Duration = Duration::from_secs(3);
+
+/// How long an ordinary request waits. Each of them is answered from the server's own state or
+/// from its metadata cache.
+const ORDINARY: Duration = Duration::from_secs(10);
+
+/// How long a request waits that has to wait for the host the server runs on. Whether the host
+/// can mount is found out by trying to load FUSE, and a host that cannot takes a while to say so.
+const PATIENT: Duration = Duration::from_secs(30);
 
 /// The server's answer to a request it did not take as asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +60,12 @@ impl Refused {
         }
     }
 
+    /// Whether the gateway's own check turned the request away (`vfs-semantics.md`, section 9).
+    /// The caller has to present the gateway's token; no drive has to be authorized again.
+    pub(crate) fn is_unauthorized(&self) -> bool {
+        self.status == StatusCode::UNAUTHORIZED
+    }
+
     /// What stands after the status: the code and the message, the answer as it came, or nothing.
     fn stated(&self) -> String {
         match &self.code {
@@ -59,7 +82,7 @@ pub(crate) enum ClientError {
     /// The server could not be reached.
     #[error("failed to connect to x-disk server: {0}")]
     Connect(String),
-    /// The server's answer broke off before it was complete.
+    /// The server's answer broke off before it is complete.
     #[error("failed to read server response: {0}")]
     Read(String),
     /// The server answered, but not with a status the caller was waiting for.
@@ -68,6 +91,13 @@ pub(crate) enum ClientError {
     /// The answer has the status the caller waited for, but does not say what it should.
     #[error("invalid JSON from server: {0}")]
     Decode(String),
+}
+
+impl ClientError {
+    /// Whether the gateway turned the request away for want of its token.
+    pub(crate) fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Refused(refused) if refused.is_unauthorized())
+    }
 }
 
 /// The HTTP library's account of a failed request and of each error behind it, without the
@@ -141,6 +171,28 @@ pub(crate) async fn send_empty(req: RequestBuilder, expected: &[StatusCode]) -> 
         .map_err(|e| e.to_string())
 }
 
+/// How long a request may take before the console gives up on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wait {
+    Probe,
+    Ordinary,
+    /// One that waits for the host the server runs on.
+    Patient,
+    /// A stream: it lasts as long as the server keeps going.
+    Endless,
+}
+
+impl Wait {
+    fn limit(self) -> Option<Duration> {
+        match self {
+            Self::Probe => Some(PROBE),
+            Self::Ordinary => Some(ORDINARY),
+            Self::Patient => Some(PATIENT),
+            Self::Endless => None,
+        }
+    }
+}
+
 /// A mount as a client sends it: where it goes, and the drive's configuration with its
 /// credentials in the clear, the way the server keeps them encrypted.
 #[derive(Debug, Clone)]
@@ -162,8 +214,7 @@ impl MountSpec<'_> {
     }
 }
 
-/// The control plane of the server at the address and with the token of a `ClientOpts`, for
-/// callers that read the answers themselves.
+/// The control plane of the server at the address and with the token of a `ClientOpts`.
 pub(crate) struct ApiClient {
     opts: ClientOpts,
     http: Client,
@@ -177,35 +228,268 @@ impl ApiClient {
         }
     }
 
-    fn call(&self, method: Method, path_and_query: &str) -> RequestBuilder {
-        build_request(&self.http, &self.opts, method, path_and_query)
+    fn call(&self, method: Method, path_and_query: &str, wait: Wait) -> RequestBuilder {
+        let request = build_request(&self.http, &self.opts, method, path_and_query);
+        match wait.limit() {
+            Some(limit) => request.timeout(limit),
+            None => request,
+        }
     }
 
+    /// Whether a server is at the address, and whether it takes the token.
+    pub(crate) async fn auth_status(&self) -> Result<AuthStatusResponse, ClientError> {
+        read_json(
+            self.call(Method::GET, "/api/v1/auth/status", Wait::Probe),
+            &[StatusCode::OK],
+        )
+        .await
+    }
+
+    pub(crate) async fn health(&self) -> Result<HealthResponse, ClientError> {
+        read_json(
+            self.call(Method::GET, "/api/v1/health", Wait::Ordinary),
+            &[StatusCode::OK],
+        )
+        .await
+    }
+
+    pub(crate) async fn mounts(&self) -> Result<Vec<MountInfo>, ClientError> {
+        read_json(
+            self.call(Method::GET, "/api/v1/mounts", Wait::Ordinary),
+            &[StatusCode::OK],
+        )
+        .await
+    }
+
+    /// The server looks into whether its host can mount before it answers, and can take a
+    /// while about it.
+    pub(crate) async fn local_mount(&self) -> Result<LocalMountStatus, ClientError> {
+        read_json(
+            self.call(Method::GET, "/api/v1/local-mount", Wait::Patient),
+            &[StatusCode::OK],
+        )
+        .await
+    }
+
+    /// The console gives up on a mount after a while; the command line waits as long as it
+    /// always did.
     pub(crate) async fn create_mount(
         &self,
         mount: &MountSpec<'_>,
+        wait: Wait,
     ) -> Result<MountInfo, ClientError> {
         let request = self
-            .call(Method::POST, "/api/v1/mounts")
+            .call(Method::POST, "/api/v1/mounts", wait)
             .json(&mount.body());
         read_json(request, &[StatusCode::CREATED]).await
+    }
+
+    /// Opens the metrics stream of the server.
+    pub(crate) async fn metrics_stream(&self) -> Result<MetricsStream, ClientError> {
+        let response = self
+            .call(Method::GET, "/api/v1/metrics/stream", Wait::Endless)
+            .send()
+            .await
+            .map_err(|e| ClientError::Connect(request_failure(e)))?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            let body = response.text().await.unwrap_or_default();
+            return Err(Refused::new(status, &body).into());
+        }
+        Ok(MetricsStream {
+            response,
+            framing: SseParser::default(),
+            events: VecDeque::new(),
+        })
+    }
+}
+
+/// One event of the metrics stream: a snapshot, or what became of a mount's credentials.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StreamEvent {
+    Metrics(MetricsSnapshot),
+    Credential(CredentialEvent),
+}
+
+/// The metrics stream of a running server, read one event at a time.
+pub(crate) struct MetricsStream {
+    response: reqwest::Response,
+    framing: SseParser,
+    events: VecDeque<StreamEvent>,
+}
+
+impl MetricsStream {
+    /// The next event, or `None` once the server has closed the stream.
+    pub(crate) async fn next_event(&mut self) -> Result<Option<StreamEvent>, ClientError> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                return Ok(Some(event));
+            }
+            match self.response.chunk().await {
+                Ok(Some(bytes)) => {
+                    self.events.extend(
+                        self.framing
+                            .push(&bytes)
+                            .into_iter()
+                            .filter_map(stream_event),
+                    );
+                }
+                Ok(None) => return Ok(None),
+                Err(err) => return Err(ClientError::Read(request_failure(err))),
+            }
+        }
+    }
+}
+
+/// What an event of the metrics stream says, when it is one the console listens for.
+fn stream_event(sse: Sse) -> Option<StreamEvent> {
+    match sse.event.as_deref() {
+        Some("metrics") => serde_json::from_str(&sse.data)
+            .ok()
+            .map(StreamEvent::Metrics),
+        Some("credential") => serde_json::from_str(&sse.data)
+            .ok()
+            .map(StreamEvent::Credential),
+        _ => None,
+    }
+}
+
+/// An event of a `text/event-stream` body, as the framing leaves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sse {
+    pub(crate) event: Option<String>,
+    pub(crate) data: String,
+}
+
+/// Reads a `text/event-stream` body as its bytes arrive. The framing does not care where a
+/// chunk ends, so neither does this.
+#[derive(Debug, Default)]
+pub(crate) struct SseParser {
+    unread: Vec<u8>,
+    event: Option<String>,
+    data: Vec<String>,
+}
+
+impl SseParser {
+    /// Takes the next bytes and gives back every event they completed.
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<Sse> {
+        self.unread.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        while let Some((end, through)) = next_line(&self.unread) {
+            let mut line: Vec<u8> = self.unread.drain(..through).collect();
+            line.truncate(end);
+            self.take(&line, &mut events);
+        }
+        events
+    }
+
+    fn take(&mut self, line: &[u8], events: &mut Vec<Sse>) {
+        if line.is_empty() {
+            if !self.data.is_empty() {
+                events.push(Sse {
+                    event: self.event.take(),
+                    data: self.data.join("\n"),
+                });
+            }
+            self.data.clear();
+            self.event = None;
+            return;
+        }
+        // A comment: the keep-alive the server sends between snapshots.
+        if line[0] == b':' {
+            return;
+        }
+        let line = String::from_utf8_lossy(line);
+        let (field, value) = line.split_once(':').unwrap_or((&line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => self.event = Some(value.to_string()),
+            "data" => self.data.push(value.to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// Where the first line of `bytes` ends and where what follows it starts, or `None` while the
+/// line may still go on.
+fn next_line(bytes: &[u8]) -> Option<(usize, usize)> {
+    let end = bytes.iter().position(|&b| b == b'\r' || b == b'\n')?;
+    // A carriage return at the very end may be the first half of a CRLF.
+    if bytes[end] == b'\r' && end + 1 == bytes.len() {
+        return None;
+    }
+    let through = if bytes[end] == b'\r' && bytes.get(end + 1) == Some(&b'\n') {
+        end + 2
+    } else {
+        end + 1
+    };
+    Some((end, through))
+}
+
+/// A server for the tests, wherever in this crate they are.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::Arc;
+
+    use x_disk_api::{api_router, ApiState, SystemMonitor};
+    use x_disk_core::{derive_master_key, SecretStore, SqlSecretStore, VfsPath, VfsService};
+    use x_disk_drivers::{
+        builtin_driver_schema_descriptors, create_memory_driver, BuiltinDriverFactory,
+    };
+    use x_disk_spec::{BuildInfo, SecretString};
+
+    /// The gateway's token, which must never turn up in a log.
+    pub(crate) const TOKEN: &str = "SENTINEL-7f3a-TOKEN";
+
+    /// A server with a database and one drive, on a port of its own, and the store it keeps.
+    pub(crate) async fn server() -> Served {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("x.db").display());
+        let store = Arc::new(
+            SqlSecretStore::connect(&url, derive_master_key("one-time"))
+                .await
+                .unwrap(),
+        );
+        let vfs = Arc::new(VfsService::new());
+        vfs.mount(
+            VfsPath::parse("/demo").unwrap(),
+            create_memory_driver("demo-memory", false),
+        )
+        .unwrap();
+        let state = ApiState {
+            vfs,
+            driver_schemas: builtin_driver_schema_descriptors(),
+            driver_factory: Some(Arc::new(BuiltinDriverFactory)),
+            secret_store: Some(Arc::clone(&store) as Arc<dyn SecretStore>),
+            api_token: Some(SecretString::new(TOKEN)),
+            local_mount: None,
+            system: SystemMonitor::start(BuildInfo::default()),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, api_router(state)).await.unwrap() });
+        Served {
+            base,
+            store,
+            _dir: dir,
+        }
+    }
+
+    pub(crate) struct Served {
+        /// Where the server listens.
+        pub(crate) base: String,
+        pub(crate) store: Arc<SqlSecretStore>,
+        pub(crate) _dir: tempfile::TempDir,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use x_disk_core::SecretStore;
+    use x_disk_spec::{DatabaseKind, DriverConfig};
 
-    use x_disk_api::{api_router, ApiState, SystemMonitor};
-    use x_disk_core::{VfsPath, VfsService};
-    use x_disk_drivers::{
-        builtin_driver_schema_descriptors, create_memory_driver, BuiltinDriverFactory,
-    };
-    use x_disk_spec::{BuildInfo, DriverConfig, SecretString};
-
+    use super::testing::{server, TOKEN};
     use super::*;
-
-    const TOKEN: &str = "SENTINEL-7f3a-TOKEN";
 
     /// A refusal is stated the way the command line always stated it, whichever shape the
     /// server's answer has.
@@ -227,6 +511,54 @@ mod tests {
             stated(StatusCode::BAD_GATEWAY, "  the drive is away \n"),
             "server returned HTTP 502 Bad Gateway: the drive is away"
         );
+    }
+
+    const FIRST: &str = r#"{"timestamp_ms":1000,"active_mounts":1,"cache_entry_count":0,"resources":{"uptime_ms":1000,"memory_rss_bytes":1,"cpu_percent":0.0,"host_memory_used_bytes":1,"host_memory_total_bytes":2,"host_cpu_percent":0.0}}"#;
+    const SECOND: &str = r#"{"timestamp_ms":6000,"active_mounts":1,"cache_entry_count":0,"resources":{"uptime_ms":6000,"memory_rss_bytes":1,"cpu_percent":0.0,"host_memory_used_bytes":1,"host_memory_total_bytes":2,"host_cpu_percent":0.0}}"#;
+
+    /// The server's chunks end wherever they end, and a multi-byte character may straddle two
+    /// of them: the events come out the same at every seam.
+    #[test]
+    fn a_stream_cut_anywhere_reads_the_same() {
+        let text = format!(
+            "event: credential\ndata: {{\"mount_path\":\"/中文\"}}\n\nevent: metrics\ndata: {FIRST}\n\nevent: metrics\ndata: {SECOND}\n\n"
+        );
+        let bytes = text.as_bytes();
+        let whole = SseParser::default().push(bytes);
+        assert_eq!(whole.len(), 3);
+        for seam in 0..bytes.len() {
+            let mut parser = SseParser::default();
+            let mut events = parser.push(&bytes[..seam]);
+            events.extend(parser.push(&bytes[seam..]));
+            assert_eq!(events, whole, "cut at byte {seam}");
+        }
+    }
+
+    /// Lines end the way the server ends them, with LF or with CRLF; a comment keeps the
+    /// connection alive without saying anything; lines of data are joined by newlines; and
+    /// whatever is still coming when the stream ends is not an event.
+    #[test]
+    fn comments_line_endings_and_split_data_are_read_as_written() {
+        let mut parser = SseParser::default();
+        let events = parser.push(
+            b": keep-alive\r\nevent: metrics\r\ndata: {\"timestamp_ms\":\r\ndata: 7}\r\n\r\nretry: 3000\ndata: not listened for\n\n",
+        );
+        assert_eq!(
+            events,
+            vec![
+                Sse {
+                    event: Some("metrics".to_string()),
+                    data: "{\"timestamp_ms\":\n7}".to_string()
+                },
+                Sse {
+                    event: None,
+                    data: "not listened for".to_string()
+                }
+            ]
+        );
+        assert!(SseParser::default()
+            .push(b"event: metrics\ndata: {")
+            .is_empty());
     }
 
     /// An answer that breaks off before it is complete is not mistaken for one the server
@@ -271,9 +603,9 @@ mod tests {
     /// command line has always used.
     #[tokio::test]
     async fn a_mount_is_sent_as_written_and_a_refusal_is_read_as_answered() {
-        let base = server().await;
+        let served = server().await;
         let client = ApiClient::new(&ClientOpts {
-            server: base.clone(),
+            server: served.base.clone(),
             token: Some(TOKEN.to_string()),
         });
 
@@ -283,12 +615,15 @@ mod tests {
         }))
         .unwrap();
         let added = client
-            .create_mount(&MountSpec {
-                mount_path: "/scratch",
-                driver_id: Some("scratch-memory"),
-                proxy_id: None,
-                config: config.to_unredacted_json(),
-            })
+            .create_mount(
+                &MountSpec {
+                    mount_path: "/scratch",
+                    driver_id: Some("scratch-memory"),
+                    proxy_id: None,
+                    config: config.to_unredacted_json(),
+                },
+                Wait::Endless,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -297,12 +632,15 @@ mod tests {
         );
 
         let error = client
-            .create_mount(&MountSpec {
-                mount_path: "/scratch",
-                driver_id: None,
-                proxy_id: None,
-                config: config.to_unredacted_json(),
-            })
+            .create_mount(
+                &MountSpec {
+                    mount_path: "/scratch",
+                    driver_id: None,
+                    proxy_id: None,
+                    config: config.to_unredacted_json(),
+                },
+                Wait::Endless,
+            )
             .await
             .unwrap_err();
         assert_eq!(
@@ -313,50 +651,113 @@ mod tests {
         // The gateway's own check is told apart by the status: the caller has to present its
         // token, and no drive has to be authorized again.
         let refused = ApiClient::new(&ClientOpts {
-            server: base,
+            server: served.base.clone(),
             token: Some("SENTINEL-WRONG".to_string()),
         })
-        .create_mount(&MountSpec {
-            mount_path: "/other",
-            driver_id: None,
-            proxy_id: None,
-            config: config.to_unredacted_json(),
-        })
+        .create_mount(
+            &MountSpec {
+                mount_path: "/other",
+                driver_id: None,
+                proxy_id: None,
+                config: config.to_unredacted_json(),
+            },
+            Wait::Endless,
+        )
         .await
         .unwrap_err();
-        assert!(
-            matches!(
-                &refused,
-                ClientError::Refused(Refused {
-                    status: StatusCode::UNAUTHORIZED,
-                    code: Some(code),
-                    ..
-                }) if code == "VFS_AUTH_EXPIRED"
-            ),
-            "{refused}"
-        );
+        assert!(refused.is_unauthorized(), "{refused}");
     }
 
-    /// A server with one drive, on a port of its own.
-    async fn server() -> String {
-        let vfs = Arc::new(VfsService::new());
-        vfs.mount(
-            VfsPath::parse("/demo").unwrap(),
-            create_memory_driver("demo-memory", false),
-        )
-        .unwrap();
-        let state = ApiState {
-            vfs,
-            driver_schemas: builtin_driver_schema_descriptors(),
-            driver_factory: Some(Arc::new(BuiltinDriverFactory)),
-            secret_store: None,
-            api_token: Some(SecretString::new(TOKEN)),
-            local_mount: None,
-            system: SystemMonitor::start(BuildInfo::default()),
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, api_router(state)).await.unwrap() });
-        base
+    /// A server that cannot be reached is told apart from one that refuses the token: the
+    /// latter asks for another token, and nothing else would help.
+    #[tokio::test]
+    async fn a_server_that_is_not_there_is_told_apart_from_one_that_refuses_the_token() {
+        let served = server().await;
+        let wrong = ApiClient::new(&ClientOpts {
+            server: served.base.clone(),
+            token: Some("SENTINEL-WRONG".to_string()),
+        });
+        let status = wrong.auth_status().await.unwrap();
+        assert!(status.auth_required && !status.authenticated);
+        let error = wrong.mounts().await.unwrap_err();
+        assert!(error.is_unauthorized(), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "server returned HTTP 401 Unauthorized [VFS_AUTH_EXPIRED]: authentication expired: missing or invalid bearer token, basic password or session cookie"
+        );
+
+        let elsewhere = ApiClient::new(&ClientOpts {
+            server: "http://127.0.0.1:9".to_string(),
+            token: Some(TOKEN.to_string()),
+        });
+        let error = elsewhere.auth_status().await.unwrap_err();
+        assert!(matches!(error, ClientError::Connect(_)), "{error}");
+        assert!(!error.is_unauthorized());
+        assert!(!error.to_string().contains("SENTINEL"), "{error}");
+    }
+
+    /// Every call the overview makes reaches the server and reads what it answers; a mount's
+    /// credentials arrive as they were sent; and the stream tells of every mount before its
+    /// first snapshot.
+    #[tokio::test]
+    async fn every_call_the_overview_makes_reaches_the_server_and_reads_what_it_answers() {
+        let served = server().await;
+        let client = ApiClient::new(&ClientOpts {
+            server: served.base.clone(),
+            token: Some(TOKEN.to_string()),
+        });
+
+        let status = client.auth_status().await.unwrap();
+        assert!(status.auth_required && status.authenticated);
+        let health = client.health().await.unwrap();
+        assert_eq!(health.mount_count, 1);
+        assert_eq!(health.database_kind, Some(DatabaseKind::Sqlite));
+        assert_eq!(client.mounts().await.unwrap().len(), 1);
+        // No one asked this server to mount a directory of the host.
+        assert!(!client.local_mount().await.unwrap().supported);
+
+        // An S3 drive is built without asking it anything: the endpoint need not answer.
+        client
+            .create_mount(
+                &MountSpec {
+                    mount_path: "/r2",
+                    driver_id: None,
+                    proxy_id: None,
+                    config: serde_json::json!({
+                        "kind": "s3",
+                        "endpoint": "http://127.0.0.1:9",
+                        "bucket": "bucket",
+                        "region": "auto",
+                        "access_key_id": "key-id",
+                        "secret_access_key": "SENTINEL-DRIVE-SECRET",
+                        "prefix": null,
+                        "enable_direct_link": false,
+                    }),
+                },
+                Wait::Ordinary,
+            )
+            .await
+            .unwrap();
+        // What the server keeps is what was sent, not the placeholder a `SecretString` says.
+        let kept = served.store.list_mounts().await.unwrap();
+        let r2 = kept.iter().find(|mount| mount.mount_path == "/r2").unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&r2.config_json).unwrap();
+        assert_eq!(config["secret_access_key"], "SENTINEL-DRIVE-SECRET");
+
+        // The stream tells of every mount first, then takes the first snapshot.
+        let mut stream = client.metrics_stream().await.unwrap();
+        let mut told = Vec::new();
+        for _ in 0..2 {
+            match stream.next_event().await.unwrap() {
+                Some(StreamEvent::Credential(event)) => told.push(event.mount_path),
+                other => panic!("every mount is told of first, got {other:?}"),
+            }
+        }
+        told.sort();
+        assert_eq!(told, vec!["/demo", "/r2"]);
+        match stream.next_event().await.unwrap() {
+            Some(StreamEvent::Metrics(snapshot)) => assert_eq!(snapshot.active_mounts, 2),
+            other => panic!("then comes a snapshot, got {other:?}"),
+        }
     }
 }

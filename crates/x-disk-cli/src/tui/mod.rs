@@ -1,0 +1,265 @@
+//! The terminal console, `x-disk tui`: a running picture of a server, and a way to see to it.
+
+mod app;
+mod format;
+mod input;
+mod log_buffer;
+mod message;
+mod view;
+
+use std::io::{self, IsTerminal};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, EventStream, KeyEventKind};
+use futures::StreamExt;
+use tokio::sync::mpsc;
+
+use crate::client::{ApiClient, StreamEvent};
+use crate::ClientOpts;
+use message::{Effects, Message, Outcome, StreamCommand, Task};
+
+/// How often the loop wakes up on its own: for clocks, countdowns, and what is still going on.
+const TICK: Duration = Duration::from_millis(250);
+
+/// How many messages may wait for the loop at once.
+const WAITING: usize = 64;
+
+/// Runs the console until the user leaves it, on the server at `opts`'s address.
+pub(crate) async fn run(opts: &ClientOpts) -> Result<(), String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(
+            "x-disk tui needs a terminal: its standard input and output must both be one"
+                .to_string(),
+        );
+    }
+    let logs = log_buffer::LogBuffer::default();
+    // The log of the process goes into the console, not onto the terminal it draws on.
+    log_buffer::log_into(logs.clone());
+    let mut app = app::App::new(opts.clone(), crate::build_info().display, logs);
+    let mut terminal =
+        ratatui::try_init().map_err(|err| format!("cannot take over the terminal: {err}"))?;
+    // The terminal is given back whatever came of the loop.
+    let outcome = drive(&mut terminal, &mut app).await;
+    ratatui::restore();
+    outcome
+}
+
+/// Draws, takes what the terminal and the server say, and has what was asked for done, until
+/// the user leaves.
+async fn drive(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> Result<(), String> {
+    let (tell, mut told) = mpsc::channel::<Message>(WAITING);
+    listen_for_signals(tell.clone());
+    let mut api = Arc::new(ApiClient::new(&app.opts));
+    let mut keys = EventStream::new();
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut following: Option<tokio::task::JoinHandle<()>> = None;
+
+    let mut effects = app.start();
+    loop {
+        if effects.another_client {
+            api = Arc::new(ApiClient::new(&app.opts));
+        }
+        for (id, task) in effects.tasks {
+            tokio::spawn(ask(api.clone(), id, task, tell.clone()));
+        }
+        match effects.stream {
+            Some(StreamCommand::Open) => {
+                if let Some(old) = following.take() {
+                    old.abort();
+                }
+                let generation = app.stream_generation();
+                following = Some(tokio::spawn(follow(api.clone(), generation, tell.clone())));
+            }
+            Some(StreamCommand::Drop) => {
+                if let Some(old) = following.take() {
+                    old.abort();
+                }
+            }
+            None => {}
+        }
+        terminal
+            .draw(|frame| view::draw(app, frame))
+            .map_err(|err| format!("cannot draw on the terminal: {err}"))?;
+        if effects.quit {
+            return Ok(());
+        }
+
+        let message = tokio::select! {
+            message = told.recv() => message,
+            event = keys.next() => match event {
+                Some(Ok(event)) => Message::of(event),
+                // The terminal's answer could not be read: ask again in a moment, not at once.
+                Some(Err(_)) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Some(Message::Redraw)
+                }
+                None => None,
+            },
+            _ = tick.tick() => Some(Message::Tick),
+        };
+        // Nothing more will be said: the terminal has stopped answering.
+        let Some(message) = message else {
+            return Ok(());
+        };
+        // Everything that is already waiting is taken together, and one frame is drawn for all
+        // of it: a key held down is not a frame a key.
+        let mut batch = vec![message];
+        while let Ok(next) = told.try_recv() {
+            batch.push(next);
+        }
+        let now = Instant::now();
+        effects = Effects::default();
+        for message in batch {
+            effects.absorb(app.update(message, now));
+        }
+    }
+}
+
+/// Sends one task, and tells the console what came of it.
+async fn ask(api: Arc<ApiClient>, id: u64, task: Task, tell: mpsc::Sender<Message>) {
+    let result = match task {
+        Task::AuthStatus => api.auth_status().await.map(Outcome::AuthStatus),
+        Task::Health => api.health().await.map(Outcome::Health),
+        Task::Mounts => api.mounts().await.map(Outcome::Mounts),
+        Task::LocalMount => api.local_mount().await.map(Outcome::LocalMount),
+    };
+    let _ = tell.send(Message::Done { id, result }).await;
+}
+
+/// Follows the metrics stream and tells the console everything it says, until it ends.
+async fn follow(api: Arc<ApiClient>, generation: u64, tell: mpsc::Sender<Message>) {
+    let mut stream = match api.metrics_stream().await {
+        Ok(stream) => stream,
+        Err(err) => return ended(tell, generation, Some(err)).await,
+    };
+    if tell
+        .send(Message::StreamOpened { generation })
+        .await
+        .is_err()
+    {
+        return;
+    }
+    loop {
+        let message = match stream.next_event().await {
+            Ok(Some(StreamEvent::Metrics(snapshot))) => Message::Metrics(snapshot),
+            Ok(Some(StreamEvent::Credential(event))) => Message::Credential(event),
+            Ok(None) => return ended(tell, generation, None).await,
+            Err(err) => return ended(tell, generation, Some(err)).await,
+        };
+        if tell.send(message).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn ended(
+    tell: mpsc::Sender<Message>,
+    generation: u64,
+    why: Option<crate::client::ClientError>,
+) {
+    let _ = tell.send(Message::StreamEnded { generation, why }).await;
+}
+
+/// Tells the console when the process is asked to stop: Ctrl-C's signal, which the terminal
+/// does not make of a Ctrl-C it hands over as a key, or a termination.
+fn listen_for_signals(tell: mpsc::Sender<Message>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let (Ok(mut interrupt), Ok(mut terminate)) = (
+                signal(SignalKind::interrupt()),
+                signal(SignalKind::terminate()),
+            ) else {
+                return;
+            };
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
+        let _ = tell.send(Message::Quit).await;
+    });
+}
+
+impl Message {
+    /// The message an event of the terminal is, when it is one.
+    fn of(event: Event) -> Option<Self> {
+        match event {
+            // Only presses: some terminals tell of releases and repeats as well.
+            Event::Key(key) if key.kind == KeyEventKind::Press => Some(Self::Key(key)),
+            Event::Resize(_, _) => Some(Self::Redraw),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing_subscriber::EnvFilter;
+
+    use super::log_buffer::LogBuffer;
+    use super::*;
+    use crate::client::testing;
+
+    /// Everything the process says, at the most talkative there is, while the console talks to
+    /// the server with a token, goes into the log the console shows; and none of it says a
+    /// token, neither the one the server takes nor the one it refuses.
+    #[test]
+    fn the_log_never_says_the_token() {
+        let logs = LogBuffer::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The log goes to whoever listens on the thread it is said on: everything runs here,
+        // the HTTP library's account of it included.
+        tracing::subscriber::with_default(
+            log_buffer::sink(logs.clone(), EnvFilter::new("trace")),
+            || {
+                runtime.block_on(async {
+                    let served = testing::server().await;
+                    let with = |token: &str| {
+                        ApiClient::new(&ClientOpts {
+                            server: served.base.clone(),
+                            token: Some(token.to_string()),
+                        })
+                    };
+                    with(testing::TOKEN).health().await.unwrap();
+                    with(testing::TOKEN).mounts().await.unwrap();
+                    let mut stream = with(testing::TOKEN).metrics_stream().await.unwrap();
+                    stream.next_event().await.unwrap().unwrap();
+                    drop(stream);
+                    with("SENTINEL-REFUSED").mounts().await.unwrap_err();
+                    ApiClient::new(&ClientOpts {
+                        server: "http://127.0.0.1:9".to_string(),
+                        token: Some(testing::TOKEN.to_string()),
+                    })
+                    .auth_status()
+                    .await
+                    .unwrap_err();
+                    tracing::trace!("everything that was said was written down");
+                })
+            },
+        );
+        let lines = logs.read();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.ends_with("everything that was said was written down")),
+            "the least important of what is said is kept: {lines:#?}"
+        );
+        // The HTTP library says something of its own on the way.
+        assert!(lines.len() > 1, "{lines:#?}");
+        for token in [testing::TOKEN, "SENTINEL-REFUSED"] {
+            let said: Vec<_> = lines.iter().filter(|line| line.contains(token)).collect();
+            assert!(said.is_empty(), "the log says {token}: {said:#?}");
+        }
+    }
+}

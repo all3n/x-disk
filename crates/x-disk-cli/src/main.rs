@@ -11,7 +11,7 @@ use axum::http::{header, Extensions, HeaderMap, StatusCode as AxumStatusCode, Ur
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use client::{build_request, send_empty, send_json, ApiClient, MountSpec};
+use client::{build_request, send_empty, send_json, ApiClient, MountSpec, Wait};
 use reqwest::{Client, Method, StatusCode};
 use tower_http::compression::predicate::{Predicate, SizeAbove};
 use tower_http::compression::CompressionLayer;
@@ -46,6 +46,7 @@ use x_disk_spec::{
 mod client;
 mod local_mount;
 mod proto_mount;
+mod tui;
 
 #[derive(Parser)]
 #[command(
@@ -90,6 +91,8 @@ enum Commands {
         #[command(subcommand)]
         action: SpecAction,
     },
+    /// Open the terminal console of a running x-disk server.
+    Tui(ClientOpts),
     /// Inspect built-in storage drivers and capabilities.
     Driver {
         #[command(subcommand)]
@@ -461,16 +464,20 @@ enum DriverAction {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_tracing();
     // `--version` says in full what the binary is, the way the console shows it. Clap only
     // takes a version that lives as long as the process, and so this one does.
     let shown: &'static str = Box::leak(build_info().display.into_boxed_str());
     let cli = Cli::from_arg_matches(&Cli::command().version(shown).get_matches())
         .unwrap_or_else(|err| err.exit());
+    // The console draws on the terminal, so its log goes elsewhere: into a buffer of its own.
+    if !matches!(cli.command, Commands::Tui(_)) {
+        init_tracing();
+    }
 
     let res = match cli.command {
         Commands::Serve(args) => run_serve(args).await,
         Commands::Health(client) => run_client_health(&client).await,
+        Commands::Tui(client) => tui::run(&client).await,
         Commands::Secret { client, action } => run_client_secret(&client, action).await,
         Commands::Proxies { client, action } => run_client_proxies(&client, action).await,
         Commands::Mounts { client, action } => run_client_mounts(&client, action).await,
@@ -1660,12 +1667,15 @@ async fn send_create_mount(
     config: &DriverConfig,
 ) -> Result<(), String> {
     let info = ApiClient::new(client)
-        .create_mount(&MountSpec {
-            mount_path,
-            driver_id: driver_id.as_deref(),
-            proxy_id: proxy_id.as_deref(),
-            config: config.to_unredacted_json(),
-        })
+        .create_mount(
+            &MountSpec {
+                mount_path,
+                driver_id: driver_id.as_deref(),
+                proxy_id: proxy_id.as_deref(),
+                config: config.to_unredacted_json(),
+            },
+            Wait::Endless,
+        )
         .await
         .map_err(|e| e.to_string())?;
     println!(
@@ -2134,6 +2144,31 @@ mod tests {
             Commands::Serve(args) => args,
             _ => panic!("serve was asked for"),
         }
+    }
+
+    /// The console takes what the other client subcommands take, the address and the token,
+    /// and nothing of what `serve` takes.
+    #[test]
+    fn the_console_takes_the_address_and_the_token_of_the_client_commands() {
+        let words = [
+            "x-disk",
+            "tui",
+            "--server",
+            "http://127.0.0.1:9090",
+            "--token",
+            "SENTINEL-TOKEN",
+        ];
+        match Cli::try_parse_from(words)
+            .expect("the command line parses")
+            .command
+        {
+            Commands::Tui(client) => {
+                assert_eq!(client.server, "http://127.0.0.1:9090");
+                assert_eq!(client.token.as_deref(), Some("SENTINEL-TOKEN"));
+            }
+            _ => panic!("tui was asked for"),
+        }
+        assert!(Cli::try_parse_from(["x-disk", "tui", "--bind", "127.0.0.1:9"]).is_err());
     }
 
     #[test]
