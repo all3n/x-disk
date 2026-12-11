@@ -1,6 +1,6 @@
 # 里程碑 17–22：终端控制台（`x-disk tui`）
 
-> 状态：设计稿，尚未实现。已定的决定见本文第 5 节的 D1、D2。基线为 `main` @ `390c8ee`。
+> 状态：M17 已完成，M18–M22 尚未实现。已定的决定见本文第 5 节的 D1、D2。基线为 `main` @ `390c8ee`，实现分支 `feat/tui-terminal-console`。
 > 文中的行号以该提交为准；实现时以函数名为准。
 
 ## 1. 背景
@@ -324,7 +324,25 @@ X_DISK_SERVER=http://127.0.0.1:18099 ./target/debug/x-disk tui
 
 ## 4. 里程碑明细
 
-### M17 控制面客户端收拢
+### M17 控制面客户端收拢（已完成）
+
+**已完成。** `build_request`、`request_failure`、`send_json`、`send_empty` 搬到 `crates/x-disk-cli/src/client.rs`，错误在内部换成 `ClientError`（`Connect`、`Read`、`Refused`、`Decode`），对旧的调用方仍交出逐字相同的文本；`ApiClient::create_mount` 是 `send_create_mount` 现在走的路。
+
+与原方案的出入：
+
+- **只有带着调用方的部分随 M17 提交**：`create_mount`。其余端点方法、按请求的超时、SSE 解析与 `metrics_stream()` 随 M18 的控制台一起提交。`x-disk-cli` 是纯二进制 crate，没有调用方的代码就是死代码，过不了 clippy `-D warnings`，而仓库不用 `allow`。
+- `send_create_mount` 留在 `main.rs`：它负责打印，属于命令层。
+- `format_server_error` 并入 `Refused` 的 `Display`。三种应答体（`ApiError`、空的、别的）的文本与原来逐字相同，有测试守着。
+- 多了一个 `Read`：应答读到一半断开，既不是连不上，也不是服务端拒绝。原方案的 `Unauthorized` 没有做成变体，改为按 `Refused` 的状态判断：`401` 的应答体不一定带 code（反向代理的页面就是这样）。
+- 现有命令的行为没有变，新增挂载的请求也和原来一样不设超时；三档超时随 M18 的界面引入。
+
+验收：
+
+- 新增三个测试：`a_refusal_is_stated_with_its_code_its_message_or_nothing`、`an_answer_that_breaks_off_is_reported_as_unread`、`a_mount_is_sent_as_written_and_a_refusal_is_read_as_answered`。CLI 的 31 个测试全部通过，包括 `a_failed_server_request_is_reported_without_its_address`。
+- 打印输出的代码一行没有动，所以 `health`、`secret`、`proxies`、`mounts` 的输出不变；错误文本由上面第一个测试守着。
+- 下面两条原始验收随 M18 完成：SSE 解析器的单元测试，以及客户端对着真实路由走一遍每个方法。
+
+以下为原始方案，保留备查。
 
 **方案。** 这一步不改任何行为，也不加界面，是后面几步的安全网。
 

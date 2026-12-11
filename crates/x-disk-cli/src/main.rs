@@ -11,7 +11,8 @@ use axum::http::{header, Extensions, HeaderMap, StatusCode as AxumStatusCode, Ur
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use reqwest::{Client, Method, RequestBuilder, StatusCode};
+use client::{build_request, send_empty, send_json, ApiClient, MountSpec};
+use reqwest::{Client, Method, StatusCode};
 use tower_http::compression::predicate::{Predicate, SizeAbove};
 use tower_http::compression::CompressionLayer;
 use tracing::{error, info, warn};
@@ -35,13 +36,14 @@ use x_disk_proto_fuse::{self as fuse, FuseOptions, MountOptions};
 use x_disk_proto_smb::{Serving, SmbAccount, SmbGateway, SmbOptions};
 use x_disk_proto_webdav::{webdav_router, WebDavConfig};
 use x_disk_spec::{
-    build_baidu_oauth_authorize_url, export_driver_schemas_json, parse_google_oauth_json, ApiError,
+    build_baidu_oauth_authorize_url, export_driver_schemas_json, parse_google_oauth_json,
     BaiduDriverConfig, BuildInfo, DriverConfig, ExchangeBaiduOAuthCodeResponse, GDriveDriverConfig,
     HealthResponse, LocalDriverConfig, MemoryDriverConfig, MountInfo, ParsedGoogleOAuth,
     ProxyListResponse, ProxyProtocol, ProxySummary, PutSecretResponse, QuarkDriverConfig,
     S3DriverConfig, SecretListResponse, SecretString,
 };
 
+mod client;
 mod local_mount;
 mod proto_mount;
 
@@ -1259,86 +1261,6 @@ async fn serve_web_static(State(root): State<Arc<PathBuf>>, uri: Uri) -> Respons
         .unwrap_or_else(|_| AxumStatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn build_request(
-    http: &Client,
-    client: &ClientOpts,
-    method: Method,
-    path_and_query: &str,
-) -> RequestBuilder {
-    let base = client.server.trim_end_matches('/');
-    let url = format!("{base}{path_and_query}");
-    let req = http.request(method, url);
-    if let Some(tok) = client.token.as_deref().filter(|t| !t.trim().is_empty()) {
-        req.bearer_auth(tok)
-    } else {
-        req
-    }
-}
-
-/// The HTTP library's account of a failed request and of each error behind it, without the
-/// address of the request, which names the server the way the user wrote it.
-fn request_failure(err: reqwest::Error) -> String {
-    let err = err.without_url();
-    let mut text = String::new();
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&err);
-    while let Some(current) = cause {
-        if !text.is_empty() {
-            text.push_str(": ");
-        }
-        text.push_str(&current.to_string());
-        cause = current.source();
-    }
-    text
-}
-
-async fn send_json<T: serde::de::DeserializeOwned>(
-    req: RequestBuilder,
-    expected: &[StatusCode],
-) -> Result<T, String> {
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("failed to connect to x-disk server: {}", request_failure(e)))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("failed to read server response: {}", request_failure(e)))?;
-    if !expected.contains(&status) {
-        return Err(format_server_error(status, &body));
-    }
-    serde_json::from_str(&body).map_err(|e| format!("invalid JSON from server: {e}"))
-}
-
-async fn send_empty(req: RequestBuilder, expected: &[StatusCode]) -> Result<(), String> {
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("failed to connect to x-disk server: {}", request_failure(e)))?;
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("failed to read server response: {}", request_failure(e)))?;
-    if !expected.contains(&status) {
-        return Err(format_server_error(status, &body));
-    }
-    Ok(())
-}
-
-fn format_server_error(status: StatusCode, body: &str) -> String {
-    if let Ok(err) = serde_json::from_str::<ApiError>(body) {
-        format!(
-            "server returned HTTP {status} [{}]: {}",
-            err.code, err.message
-        )
-    } else if body.trim().is_empty() {
-        format!("server returned HTTP {status}")
-    } else {
-        format!("server returned HTTP {status}: {}", body.trim())
-    }
-}
-
 async fn run_client_health(client: &ClientOpts) -> Result<(), String> {
     let http = Client::new();
     let req = build_request(&http, client, Method::GET, "/api/v1/health");
@@ -1534,7 +1456,7 @@ async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<
             readonly,
         } => {
             let cfg = DriverConfig::Memory(MemoryDriverConfig { readonly });
-            send_create_mount(&http, client, &path, driver_id, None, &cfg).await?;
+            send_create_mount(client, &path, driver_id, None, &cfg).await?;
         }
         MountsAction::AddLocal {
             path,
@@ -1543,7 +1465,7 @@ async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<
             readonly,
         } => {
             let cfg = DriverConfig::Local(LocalDriverConfig { root_dir, readonly });
-            send_create_mount(&http, client, &path, driver_id, None, &cfg).await?;
+            send_create_mount(client, &path, driver_id, None, &cfg).await?;
         }
         MountsAction::AddS3 {
             path,
@@ -1566,7 +1488,7 @@ async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<
                 prefix,
                 enable_direct_link,
             });
-            send_create_mount(&http, client, &path, driver_id, proxy_id, &cfg).await?;
+            send_create_mount(client, &path, driver_id, proxy_id, &cfg).await?;
         }
         MountsAction::AddGdrive {
             path,
@@ -1636,7 +1558,7 @@ async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<
                 refresh_token: SecretString::new(resolved_refresh_token),
                 root_folder_id,
             });
-            send_create_mount(&http, client, &path, driver_id, proxy_id, &cfg).await?;
+            send_create_mount(client, &path, driver_id, proxy_id, &cfg).await?;
         }
         MountsAction::AddBaidu {
             path,
@@ -1705,7 +1627,7 @@ async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<
                 chunk_size_bytes,
                 concurrency,
             });
-            send_create_mount(&http, client, &path, driver_id, proxy_id, &cfg).await?;
+            send_create_mount(client, &path, driver_id, proxy_id, &cfg).await?;
         }
         MountsAction::AddQuark {
             path,
@@ -1724,28 +1646,28 @@ async fn run_client_mounts(client: &ClientOpts, action: MountsAction) -> Result<
                 user_agent,
                 heartbeat_interval_secs,
             });
-            send_create_mount(&http, client, &path, driver_id, proxy_id, &cfg).await?;
+            send_create_mount(client, &path, driver_id, proxy_id, &cfg).await?;
         }
     }
     Ok(())
 }
 
 async fn send_create_mount(
-    http: &Client,
     client: &ClientOpts,
     mount_path: &str,
     driver_id: Option<String>,
     proxy_id: Option<String>,
     config: &DriverConfig,
 ) -> Result<(), String> {
-    let payload = serde_json::json!({
-        "mount_path": mount_path,
-        "driver_id": driver_id,
-        "proxy_id": proxy_id,
-        "config": config.to_unredacted_json(),
-    });
-    let req = build_request(http, client, Method::POST, "/api/v1/mounts").json(&payload);
-    let info: MountInfo = send_json(req, &[StatusCode::CREATED]).await?;
+    let info = ApiClient::new(client)
+        .create_mount(&MountSpec {
+            mount_path,
+            driver_id: driver_id.as_deref(),
+            proxy_id: proxy_id.as_deref(),
+            config: config.to_unredacted_json(),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     println!(
         "Mounted '{}' -> driver_id='{}' kind={:?} proxy={}",
         info.mount_path,
