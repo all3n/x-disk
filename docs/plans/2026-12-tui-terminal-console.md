@@ -1,6 +1,6 @@
 # 里程碑 17–22：终端控制台（`x-disk tui`）
 
-> 状态：M17–M21 已完成，M22 尚未实现。已定的决定见本文第 5 节的 D1、D2。基线为 `main` @ `390c8ee`，实现分支 `feat/tui-terminal-console`。
+> 状态：M17–M22 全部完成，`x-disk tui` 可用。已定的决定见本文第 5 节的 D1、D2。基线为 `main` @ `390c8ee`，实现分支 `feat/tui-terminal-console`。
 > 文中的行号以该提交为准；实现时以函数名为准。
 
 ## 1. 背景
@@ -571,7 +571,22 @@ X_DISK_SERVER=http://127.0.0.1:18099 ./target/debug/x-disk tui
 - 传一个 256 MiB 的文件，TUI 进程的常驻内存不随文件大小增长（传完后的常驻内存与传之前相差不超过几十 MiB）；下载下来的文件与原文件校验和一致。
 - 手工：对着临时网关的本地目录挂载浏览，进入中文目录，上传、下载并比对。
 
-### M22 文档与收尾
+### M22 文档与收尾（已完成）
+
+**已完成。** `docs/zh/cli.md` 与 `docs/en/cli.md`：第 1 节的命令总览表各加一行 `tui`，第 4 节各加 4.5 节「终端控制台」——用法，三条启动行为（标准输入输出都要是终端、窗口至少 60×20、连不上不算启动失败），键位表，传输的两条规矩（一次一个、覆盖要按两次 `Enter`、下载先写 `.part`），以及 `kill -9` 之后终端的恢复办法（`reset` 或 `stty sane`）。`README.md` 与 `README.en.md`：文档导航、核心特性、快速开始、仓库结构各补一句。`AGENTS.md`：仓库状态段与第 2 节拓扑补上 `x-disk tui`。CI 没有改：`./manager check` 覆盖 `x-disk-cli` 的测试，跨平台检查在 Windows 上本来就排除 `x-disk-cli`。
+
+与原方案的出入：
+
+- README 另外补了两处：文档导航里 CLI 指南那一行，仓库结构里 `x-disk-cli` 的说明。
+- 「终端没有恢复时」只说 `kill -9` 这一类，因为其余的都会还原终端：Ratatui 的 `try_init` 装了还原终端的 panic hook，`Ctrl+C`（原始模式下的按键）、`SIGINT` 与 `SIGTERM` 都走正常退出。这是对着代码与 Ratatui 的源码核实的，没有真的 `kill -9` 过。`SIGHUP` 没有处理：终端关掉时进程随之结束，没有终端可还原。
+
+验收：
+
+- 两份指南的键位表与 3.7 节、实现逐项对过，与文件页实际做的一致（`Esc` 的先后、`Backspace`、`Ctrl+X`、过滤的四页）。
+- `x-disk tui < /dev/null` 不启动，退出码非 0，报「x-disk tui needs a terminal: its standard input and output must both be one」。
+- `./manager check` 全过；`specs/` 没有改动。
+
+以下为原始方案，保留备查。
 
 - `docs/zh/cli.md` 与 `docs/en/cli.md`：第 1 节的命令总览表加一行 `tui`（“交互式终端控制台”，“HTTP 客户端（常驻界面）”）；第 4 节加一小节讲 `x-disk tui`——用法、键位表、`kill -9` 之后终端的恢复办法。`X_DISK_SERVER` 与 `X_DISK_API_TOKEN` 已在第 5 节的表里。
 - `README.md` 与 `README.en.md`：核心特性与快速开始各补一句。
