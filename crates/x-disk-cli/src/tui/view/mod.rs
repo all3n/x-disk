@@ -1,6 +1,7 @@
 //! What the console draws: the frame every page sits in, and the screens that take the place
 //! of a page.
 
+mod files;
 mod mounts;
 mod overlay;
 mod overview;
@@ -86,6 +87,7 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) {
         Screen::Ready => match app.tab {
             Tab::Overview => overview::draw(app, frame, body),
             Tab::Mounts => mounts::draw(app, frame, body),
+            Tab::Files => files::draw(app, frame, body),
             Tab::Secrets => secrets::draw(app, frame, body),
             Tab::Proxies => proxies::draw(app, frame, body),
             Tab::Logs => logs(app, frame, body),
@@ -104,6 +106,7 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) {
         Overlay::Nothing => {}
         Overlay::Mount(form) => overlay::mount(frame, over, form, &app.schemas),
         Overlay::Kept(form) => overlay::kept(frame, over, form),
+        Overlay::Ask(form) => overlay::ask(frame, over, form, &app.here),
         Overlay::Deleting(deleting) => overlay::deleting(frame, over, deleting),
         Overlay::Told { title, lines } => overlay::told(frame, over, title, lines),
         Overlay::Host(form) => overlay::host(frame, over, form, app.local.as_ref()),
@@ -214,6 +217,11 @@ fn footer_line(app: &App, width: u16) -> Line<'static> {
             )
         }
         // What the user asked for is on its way.
+        // The word of the filter is being written: every key goes to it, and that is said.
+        None if app.filter.as_ref().is_some_and(|filter| filter.writing) => (
+            "  Enter 完成过滤   Esc 清除过滤   ↑↓ 选择".to_string(),
+            dim(),
+        ),
         None if app.working.is_some() => (
             format!(" {} ", app.working.as_ref().map_or("", |(_, said)| said)),
             dim(),
@@ -288,6 +296,15 @@ fn tail(text: &str, cells: usize) -> String {
         kept.push(typed);
     }
     kept.into_iter().rev().collect()
+}
+
+/// How much of what a page lists it shows, and the word looked for: `(3/12) 过滤 [ab]`, or
+/// `(12)` where everything is shown.
+pub(super) fn counted(app: &App, shown: usize, all: usize) -> String {
+    match &app.filter {
+        Some(filter) => format!("({shown}/{all}) 过滤 [{}] ", filter.word.value()),
+        None => format!("({all})"),
+    }
 }
 
 /// `text` followed by spaces until it is `cells` cells wide; as it is when it is wider.
@@ -481,7 +498,8 @@ fn ended(rows: &mut Vec<String>, row: &mut String) {
 /// The help says what there is to press, over whatever was drawn: everywhere, and on the page
 /// that is open.
 fn help(frame: &mut Frame, area: Rect, tab: Tab) {
-    let area = centred(area, 66.min(area.width), 16.min(area.height));
+    // Tall enough for the page with the most to say, under the general rows.
+    let area = centred(area, 66.min(area.width), 18.min(area.height));
     frame.render_widget(Clear, area);
     let box_ = Block::bordered().title(" 帮助 ");
     let inner = box_.inner(area);
@@ -508,6 +526,19 @@ fn help(frame: &mut Frame, area: Rect, tab: Tab) {
             ("Enter", "查看或编辑；凭据失效的挂载由此重新授权"),
             ("a", "新增挂载"),
             ("d", "删除挂载，再按 Enter 确认"),
+            // The page is a list too, and takes the keys of a list.
+            ("g G", "选中第一项、最后一项"),
+            ("/", "只留名字里有这个字的；Enter 写完，Esc 清除"),
+        ]),
+        Tab::Files => rows.extend([
+            ("文件页", ""),
+            ("↑↓, j k, g G", "选中；第一项、最后一项"),
+            ("Enter", "进入目录"),
+            ("Backspace, Esc", "回到上级目录"),
+            ("n / e / c / d", "新建目录 / 改名 / 复制 / 删除"),
+            ("u / s", "上传到这里 / 下载到本机"),
+            ("Ctrl+X", "取消正在进行的传输"),
+            ("/", "只留名字里有这个字的，Esc 清除"),
         ]),
         Tab::Secrets => rows.extend([
             ("密钥页", ""),
@@ -515,6 +546,8 @@ fn help(frame: &mut Frame, area: Rect, tab: Tab) {
             ("Enter", "更新：值要重新输入，说明可改"),
             ("a", "新增密钥"),
             ("d", "删除密钥，再按 Enter 确认"),
+            ("g G", "选中第一项、最后一项"),
+            ("/", "只留键或说明里有这个字的；Enter 写完，Esc 清除"),
         ]),
         Tab::Proxies => rows.extend([
             ("代理页", ""),
@@ -522,6 +555,11 @@ fn help(frame: &mut Frame, area: Rect, tab: Tab) {
             ("Enter", "编辑；密码留空则保持不变"),
             ("a", "新增代理"),
             ("d", "删除代理，再按 Enter 确认；挂载在用的删不掉"),
+            ("g G", "选中第一项、最后一项"),
+            (
+                "/",
+                "只留标识、名称或地址里有这个字的；Enter 写完，Esc 清除",
+            ),
         ]),
         Tab::Logs => {}
     }

@@ -6,9 +6,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::Frame;
-use x_disk_spec::SecretSummary;
 
-use super::{dim, keen, laid};
+use super::{counted, dim, keen, laid};
 use crate::tui::app::App;
 use crate::tui::format::lasted;
 
@@ -32,14 +31,17 @@ pub(super) fn draw(app: &App, frame: &mut Frame, body: Rect) {
 }
 
 fn table(app: &App, frame: &mut Frame, area: Rect) {
-    let secrets = app.secrets.as_ref().map(|kept| kept.secrets.as_slice());
+    let all = app.secrets.as_ref().map_or(0, |kept| kept.secrets.len());
+    let kept = app.secrets_listed();
     // What there is to say when there is nothing to list.
-    let listed = match secrets {
+    let listed = match (app.keeps(), app.secrets.as_ref(), kept.is_empty()) {
         // The server keeps no secrets without a database (`vfs-semantics.md`, section 7).
-        _ if app.keeps() == Some(false) => Err("服务端以无库模式运行，不保存密钥"),
-        None => Err("正在读取密钥列表…"),
-        Some([]) => Err("没有密钥，按 a 新增"),
-        Some(secrets) => Ok(secrets),
+        (Some(false), _, _) => Err("服务端以无库模式运行，不保存密钥"),
+        (_, None, _) => Err("正在读取密钥列表…"),
+        // Only what the filter lets through is listed: what there is, is said of it.
+        (_, Some(secrets), true) if secrets.secrets.is_empty() => Err("没有密钥，按 a 新增"),
+        (_, Some(_), true) => Err("没有符合这个字的"),
+        _ => Ok(kept.as_slice()),
     };
     let (rows, widths): (Vec<Row>, Vec<Constraint>) = match listed {
         // One thing to say, over the whole room the columns would take.
@@ -85,17 +87,14 @@ fn table(app: &App, frame: &mut Frame, area: Rect) {
         Ok(_) => table.header(Row::new(["", "键", "说明", "更新"]).style(dim())),
         Err(_) => table,
     };
-    let box_ = Block::bordered().title(format!(
-        " 密钥 ({}) ",
-        secrets.map_or(0, <[SecretSummary]>::len)
-    ));
+    let box_ = Block::bordered().title(format!(" 密钥 {} ", counted(app, kept.len(), all)));
     // The row that is picked stays in the table as the table is scrolled to it.
     let room = area.height.saturating_sub(3) as usize;
-    let first = app.picked.saturating_add(1).saturating_sub(room).min(
-        secrets
-            .map_or(0, <[SecretSummary]>::len)
-            .saturating_sub(room),
-    );
+    let first = app
+        .picked
+        .saturating_add(1)
+        .saturating_sub(room)
+        .min(kept.len().saturating_sub(room));
     frame.render_stateful_widget(
         table.block(box_),
         area,

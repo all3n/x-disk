@@ -6,6 +6,7 @@ mod format;
 mod input;
 mod log_buffer;
 mod message;
+mod transfer;
 mod view;
 
 use std::io::{self, IsTerminal};
@@ -14,11 +15,11 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures::StreamExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::client::{ApiClient, MountSpec, ProxySpec, StreamEvent, Wait};
 use crate::ClientOpts;
-use message::{Effects, Message, Outcome, StreamCommand, Task};
+use message::{Effects, Message, Outcome, StreamCommand, Task, Told};
 
 /// How often the loop wakes up on its own: for clocks, countdowns, and what is still going on.
 const TICK: Duration = Duration::from_millis(250);
@@ -56,6 +57,8 @@ async fn drive(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> R
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut following: Option<tokio::task::JoinHandle<()>> = None;
+    // The transfer that is being carried, and how it is told to stop.
+    let mut carried: Option<(tokio::task::JoinHandle<()>, watch::Sender<bool>)> = None;
 
     let mut effects = app.start();
     loop {
@@ -64,6 +67,31 @@ async fn drive(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> R
         }
         for (id, task) in effects.tasks {
             tokio::spawn(ask(api.clone(), id, task, tell.clone()));
+        }
+        // One transfer goes at a time: the console says which, once the one before it ended.
+        if let Some(transfer) = effects.start.take() {
+            let (saying, mut hearing) = watch::channel(false);
+            let id = transfer.id;
+            let (api, told) = (api.clone(), tell.clone());
+            let task = tokio::spawn(async move {
+                let came = transfer::carry(&api, &transfer, &mut hearing, &told).await;
+                let _ = told
+                    .send(Message::Transfer {
+                        id,
+                        told: Told::Ended(came),
+                    })
+                    .await;
+            });
+            carried = Some((task, saying));
+        }
+        if effects.stop {
+            if let Some((_, saying)) = &carried {
+                // Where it is, is where it stops.
+                let _ = saying.send(true);
+            }
+        }
+        if !app.carrying() {
+            carried = None;
         }
         match effects.stream {
             Some(StreamCommand::Open) => {
@@ -84,6 +112,12 @@ async fn drive(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> R
             .draw(|frame| view::draw(app, frame))
             .map_err(|err| format!("cannot draw on the terminal: {err}"))?;
         if effects.quit {
+            // A transfer that is going is stopped, and given a moment to leave nothing half
+            // done behind it.
+            if let Some((task, saying)) = carried {
+                let _ = saying.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+            }
             return Ok(());
         }
 
@@ -124,6 +158,23 @@ async fn ask(api: Arc<ApiClient>, id: u64, task: Task, tell: mpsc::Sender<Messag
         Task::AuthStatus => api.auth_status().await.map(Outcome::AuthStatus),
         Task::Health => api.health().await.map(Outcome::Health),
         Task::Mounts => api.mounts().await.map(Outcome::Mounts),
+        Task::List { at, refresh } => api.list(&at, refresh).await.map(Outcome::Listed),
+        Task::Make(path) => api
+            .make_directory(&path)
+            .await
+            .map(|()| Outcome::Made(path)),
+        Task::Remove(path) => api
+            .delete_entry(&path)
+            .await
+            .map(|()| Outcome::Removed(path)),
+        Task::Rename(from, to) => api
+            .move_entry(&from, &to)
+            .await
+            .map(|()| Outcome::Renamed(to)),
+        Task::Duplicate(from, to) => api
+            .copy_entry(&from, &to)
+            .await
+            .map(|()| Outcome::Copied(to)),
         Task::LocalMount => api.local_mount().await.map(Outcome::LocalMount),
         Task::Schemas => api.driver_schemas().await.map(Outcome::Schemas),
         Task::Config(path) => api.mount_config(&path).await.map(Outcome::Config),

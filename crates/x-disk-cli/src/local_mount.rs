@@ -588,7 +588,8 @@ fn via_label(via: LocalMountVia) -> &'static str {
     }
 }
 
-fn host_home_dir() -> Option<PathBuf> {
+/// Where the user's home directory is on this host.
+pub(crate) fn host_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {

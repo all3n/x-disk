@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::Frame;
 use x_disk_spec::CredentialState;
 
-use super::{credential, dim, keen};
+use super::{counted, credential, dim, keen};
 use crate::tui::app::{tag, App};
 
 /// The rows the block of the mount that is picked takes, its border counted.
@@ -27,7 +27,7 @@ pub(super) fn draw(app: &App, frame: &mut Frame, body: Rect) {
 }
 
 fn table(app: &App, frame: &mut Frame, area: Rect) {
-    let order = app.mounts_to_see_to();
+    let order = app.mounts_listed();
     let header = Row::new(["", "路径", "驱动", "读写", "代理", "凭据"]).style(dim());
     let mut widths = [
         Constraint::Length(2),
@@ -40,7 +40,12 @@ fn table(app: &App, frame: &mut Frame, area: Rect) {
     let rows: Vec<Row> = if order.is_empty() {
         // One thing to say, over the room the columns would take.
         widths[1] = Constraint::Min(0);
-        vec![Row::new(["", "没有挂载，按 a 新增"]).style(dim())]
+        let said = if app.mounts.is_empty() {
+            "没有挂载，按 a 新增"
+        } else {
+            "没有符合这个字的"
+        };
+        vec![Row::new(["", said]).style(dim())]
     } else {
         order
             .iter()
@@ -71,7 +76,10 @@ fn table(app: &App, frame: &mut Frame, area: Rect) {
     };
     let table = Table::new(rows, widths)
         .header(header)
-        .block(Block::bordered().title(format!(" 挂载 ({}) ", app.mounts.len())));
+        .block(Block::bordered().title(format!(
+            " 挂载 {} ",
+            counted(app, order.len(), app.mounts.len())
+        )));
     // The row that is picked stays in the table as the table is scrolled to it.
     let room = area.height.saturating_sub(3) as usize;
     let first = app

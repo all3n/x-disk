@@ -7,9 +7,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
-use x_disk_spec::{DriverSchemaDescriptor, LocalMountStatus, SecretListResponse};
+use x_disk_spec::{DriverSchemaDescriptor, EntryKind, LocalMountStatus, SecretListResponse};
 
-use super::super::app::{tag, App, Deleting, HostForm, Kept, KeptForm, MountForm, Sheet};
+use super::super::app::{tag, App, Ask, Deleting, HostForm, Kept, KeptForm, MountForm, Sheet};
 use super::{dim, keen, laid, opened, wrapped};
 
 /// The form of a mount: what is wrong with the one that is there, when the drive refused its
@@ -301,6 +301,12 @@ pub(super) fn deleting(frame: &mut Frame, area: Rect, deleting: &Deleting) {
         // when it reads it.
         Deleting::Secret(_) => "引用它的挂载不会跟着改，再读到它时才会知道它没有了。",
         Deleting::Proxy(_) => "走它的挂载会连不上，直到改走别的。",
+        // The gateway takes a directory away with what is in it (`vfs-semantics.md`,
+        // section 3).
+        Deleting::Entry(entry) => match entry.kind {
+            EntryKind::Directory => "连同里面的东西一起，删掉就找不回来了。",
+            EntryKind::File => "删掉就找不回来了。",
+        },
     };
     let asked = Line::styled(
         format!("确定删除{} {}？", deleting.called(), deleting.named()),
@@ -337,6 +343,66 @@ pub(super) fn told(frame: &mut Frame, area: Rect, title: &str, lines: &[String])
     let shown: Vec<Line> = lines.iter().cloned().map(Line::raw).collect();
     frame.render_widget(Paragraph::new(shown).wrap(Wrap { trim: false }), rows[0]);
     frame.render_widget(Paragraph::new("Enter 或 Esc 关闭").style(dim()), rows[1]);
+}
+
+/// A form of one line: what is asked for, what is to be known of it, what was said of what
+/// was written, and what to press.
+pub(super) fn ask(frame: &mut Frame, area: Rect, form: &Ask, here: &str) {
+    let inner = opened(frame, area, 72, 9, form.called(), Color::Cyan);
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Length(u16::from(form.wrong.is_some()) * 2),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    // The line, under its name.
+    let named = (form.label().cell_width() + 2).min(inner.width.saturating_sub(LEAST_WRITTEN));
+    let [name, line] = {
+        let columns =
+            Layout::horizontal([Constraint::Length(named), Constraint::Min(0)]).split(rows[0]);
+        [columns[0], columns[1]]
+    };
+    let keen_ = keen();
+    frame.render_widget(Paragraph::new(form.label()).style(keen_), name);
+    let (shown, cursor) = form.text.shown(line.width.saturating_sub(2));
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("[", keen_),
+            Span::styled(shown, keen_),
+            Span::styled("]", keen_),
+        ])),
+        line,
+    );
+    let at = Position::new(line.x + 1 + cursor, line.y);
+    if let Some(cell) = frame.buffer_mut().cell_mut(at) {
+        cell.set_style(Style::new().add_modifier(Modifier::REVERSED));
+    }
+    frame.render_widget(
+        Paragraph::new(form.said(here))
+            .style(dim())
+            .wrap(Wrap { trim: false }),
+        rows[1],
+    );
+    if let Some(said) = &form.wrong {
+        // That a file is to be written over is a warning, not an error: it is said again.
+        let mood = if form.over { Color::Yellow } else { Color::Red };
+        frame.render_widget(
+            Paragraph::new(said.as_str())
+                .style(Style::new().fg(mood))
+                .wrap(Wrap { trim: false }),
+            rows[2],
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(if form.sent {
+            "服务端正在办…   Esc 关闭"
+        } else {
+            "Enter 确定   Esc 取消"
+        })
+        .style(dim()),
+        rows[3],
+    );
 }
 
 /// The server's namespace on a directory of the server's host, as it is being asked for.

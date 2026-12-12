@@ -5,13 +5,14 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 
+use reqwest::header::CONTENT_LENGTH;
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use x_disk_spec::{
     ApiError, AuthStatusResponse, CredentialEvent, DriverSchemaDescriptor, DriverSchemasResponse,
-    HealthResponse, LocalMountStatus, MetricsSnapshot, MountConfigSnapshot, MountInfo,
-    ProxyListResponse, ProxyProtocol, ProxySummary, PutSecretResponse, SecretListResponse,
-    StartLocalMountRequest,
+    HealthResponse, ListEntriesResponse, LocalMountStatus, MetricsSnapshot, MountConfigSnapshot,
+    MountInfo, ProxyListResponse, ProxyProtocol, ProxySummary, PutSecretResponse,
+    SecretListResponse, StartLocalMountRequest,
 };
 
 use crate::ClientOpts;
@@ -148,6 +149,23 @@ pub(crate) fn segment(text: &str) -> String {
         }
     }
     said
+}
+
+/// Where `vfs_path` is under the server's WebDAV gateway: each segment as `segment` writes
+/// it, so that a name with a space, a `+`, a `%`, a `?` or Chinese in it reaches the gateway
+/// as it was written (`vfs-semantics.md`, section 3).
+pub(crate) fn dav_path(vfs_path: &str) -> String {
+    let segments: Vec<String> = vfs_path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(segment)
+        .collect();
+    format!("/dav/{}", segments.join("/"))
+}
+
+/// The method of a WebDAV request, which the HTTP library has no name for.
+fn method(named: &[u8]) -> Method {
+    Method::from_bytes(named).expect("a WebDAV method is spelled the way RFC 4918 does")
 }
 
 /// Sends `req` and returns the server's answer when its status is one of `expected`.
@@ -491,6 +509,113 @@ impl ApiClient {
         .await
     }
 
+    /// What is in the directory at `path` (`vfs-semantics.md`, section 8): what the server
+    /// has read before, unless `refresh` has it ask the drive again.
+    pub(crate) async fn list(
+        &self,
+        path: &str,
+        refresh: bool,
+    ) -> Result<ListEntriesResponse, ClientError> {
+        let refresh = refresh.to_string();
+        read_json(
+            self.call(Method::GET, "/api/v1/fs/list", Wait::Ordinary)
+                .query(&[("path", path), ("refresh", refresh.as_str())]),
+            &[StatusCode::OK],
+        )
+        .await
+    }
+
+    /// Makes the directory at `path`. It is not hurried: the drive may be far away.
+    pub(crate) async fn make_directory(&self, path: &str) -> Result<(), ClientError> {
+        answer(
+            self.call(method(b"MKCOL"), &dav_path(path), Wait::Patient),
+            &[StatusCode::CREATED],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Takes away the file or the directory at `path`, and with a directory everything in it.
+    pub(crate) async fn delete_entry(&self, path: &str) -> Result<(), ClientError> {
+        answer(
+            self.call(Method::DELETE, &dav_path(path), Wait::Patient),
+            &[StatusCode::NO_CONTENT],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Gives the file or directory at `from` the place `to`. Nothing there is written over:
+    /// where something is at `to` already, the gateway answers `412` (`vfs-semantics.md`,
+    /// section 3).
+    pub(crate) async fn move_entry(&self, from: &str, to: &str) -> Result<(), ClientError> {
+        self.relocated(method(b"MOVE"), from, to).await
+    }
+
+    /// Copies the file or directory at `from` to `to`. Nothing there is written over.
+    pub(crate) async fn copy_entry(&self, from: &str, to: &str) -> Result<(), ClientError> {
+        self.relocated(method(b"COPY"), from, to).await
+    }
+
+    async fn relocated(&self, method: Method, from: &str, to: &str) -> Result<(), ClientError> {
+        answer(
+            self.call(method, &dav_path(from), Wait::Patient)
+                .header("Destination", dav_path(to))
+                .header("Overwrite", "F"),
+            &[StatusCode::CREATED],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// The request that writes `body` to the file at `path`, whole. With `size` the gateway is
+    /// told how much is coming, which a drive that writes in parts needs to know.
+    pub(crate) fn upload(
+        &self,
+        path: &str,
+        size: Option<u64>,
+        body: reqwest::Body,
+    ) -> RequestBuilder {
+        let request = self
+            .call(Method::PUT, &dav_path(path), Wait::Endless)
+            .body(body);
+        match size {
+            Some(size) => request.header(CONTENT_LENGTH, size),
+            None => request,
+        }
+    }
+
+    /// Sends an upload and says whether the gateway took it, whole.
+    pub(crate) async fn sent(&self, request: RequestBuilder) -> Result<(), ClientError> {
+        answer(request, &[StatusCode::CREATED, StatusCode::NO_CONTENT])
+            .await
+            .map(|_| ())
+    }
+
+    /// Starts the download of the file at `path`: what comes back is read a block at a
+    /// time. `proxy=1` keeps the reading at the gateway, which would otherwise answer with a
+    /// direct link for a drive that has one (`vfs-semantics.md`, section 4).
+    pub(crate) async fn started_download(
+        &self,
+        path: &str,
+    ) -> Result<reqwest::Response, ClientError> {
+        let response = self
+            .call(
+                Method::GET,
+                &format!("{}?proxy=1", dav_path(path)),
+                Wait::Endless,
+            )
+            .send()
+            .await
+            .map_err(|err| ClientError::Connect(request_failure(err)))?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            let body = response.text().await.unwrap_or_default();
+            return Err(Refused::new(status, &body).into());
+        }
+        Ok(response)
+    }
+
     /// Opens the metrics stream of the server.
     pub(crate) async fn metrics_stream(&self) -> Result<MetricsStream, ClientError> {
         let response = self
@@ -639,10 +764,13 @@ pub(crate) mod testing {
     use std::sync::Arc;
 
     use x_disk_api::{api_router, ApiState, SystemMonitor};
-    use x_disk_core::{derive_master_key, SecretStore, SqlSecretStore, VfsPath, VfsService};
+    use x_disk_core::{
+        derive_master_key, GatewayAuth, SecretStore, SqlSecretStore, VfsPath, VfsService,
+    };
     use x_disk_drivers::{
         builtin_driver_schema_descriptors, create_memory_driver, BuiltinDriverFactory,
     };
+    use x_disk_proto_webdav::{webdav_router, WebDavConfig};
     use x_disk_spec::{BuildInfo, SecretString};
 
     /// The gateway's token, which must never turn up in a log.
@@ -650,6 +778,17 @@ pub(crate) mod testing {
 
     /// A server with a database and one drive, on a port of its own, and the store it keeps.
     pub(crate) async fn server() -> Served {
+        let vfs = Arc::new(VfsService::new());
+        vfs.mount(
+            VfsPath::parse("/demo").unwrap(),
+            create_memory_driver("demo-memory", false),
+        )
+        .unwrap();
+        serving(vfs).await
+    }
+
+    /// A server as `server` is, with the drives of `vfs`.
+    pub(crate) async fn serving(vfs: Arc<VfsService>) -> Served {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}?mode=rwc", dir.path().join("x.db").display());
         let store = Arc::new(
@@ -657,14 +796,8 @@ pub(crate) mod testing {
                 .await
                 .unwrap(),
         );
-        let vfs = Arc::new(VfsService::new());
-        vfs.mount(
-            VfsPath::parse("/demo").unwrap(),
-            create_memory_driver("demo-memory", false),
-        )
-        .unwrap();
         let state = ApiState {
-            vfs,
+            vfs: Arc::clone(&vfs),
             driver_schemas: builtin_driver_schema_descriptors(),
             driver_factory: Some(Arc::new(BuiltinDriverFactory)),
             secret_store: Some(Arc::clone(&store) as Arc<dyn SecretStore>),
@@ -672,9 +805,22 @@ pub(crate) mod testing {
             local_mount: None,
             system: SystemMonitor::start(BuildInfo::default()),
         };
+        // Its files are where `x-disk serve` has them: under `/dav`, behind the same token.
+        let files = webdav_router(
+            Arc::clone(&vfs),
+            WebDavConfig {
+                mount_prefix: "/dav".to_string(),
+                allow_direct_link: false,
+                auth: GatewayAuth::new(Some(SecretString::new(TOKEN))),
+                read_only: false,
+            },
+        );
+        let app = axum::Router::new()
+            .merge(api_router(state))
+            .nest_service("/dav", files);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, api_router(state)).await.unwrap() });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Served {
             base,
             store,
@@ -693,7 +839,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use x_disk_core::SecretStore;
-    use x_disk_spec::{DatabaseKind, DriverConfig};
+    use x_disk_spec::{DatabaseKind, DriverConfig, EntryKind};
 
     use super::testing::{server, TOKEN};
     use super::*;
@@ -1208,6 +1354,166 @@ mod tests {
         assert_eq!(
             absent.to_string(),
             "server returned HTTP 404 Not Found [VFS_NOT_FOUND]: entry not found: proxy not found: corp"
+        );
+    }
+
+    /// What a directory holds, by name.
+    fn listed(entries: &[x_disk_spec::EntryMeta]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.name.as_str()).collect()
+    }
+
+    /// Where a path is under the WebDAV gateway: its segments written so that whatever is in
+    /// a name travels as it was written.
+    #[test]
+    fn a_path_is_written_under_the_gateway_segment_by_segment() {
+        assert_eq!(dav_path("/"), "/dav/");
+        assert_eq!(dav_path("//demo"), "/dav/demo");
+        assert_eq!(dav_path("/demo"), "/dav/demo");
+        assert_eq!(
+            dav_path("/demo/a b+c%d&e?f#g 中文"),
+            "/dav/demo/a%20b%2Bc%25d%26e%3Ff%23g%20%E4%B8%AD%E6%96%87"
+        );
+    }
+
+    /// Every way the console has of changing what a drive holds reaches the gateway, and a
+    /// name with whatever in it comes back as it was written.
+    #[tokio::test]
+    async fn every_way_of_changing_a_file_reaches_the_server_unchanged() {
+        let served = server().await;
+        let client = ApiClient::new(&ClientOpts {
+            server: served.base.clone(),
+            token: Some(TOKEN.to_string()),
+        });
+
+        // The root holds the drive, as a directory.
+        let root = client.list("/", false).await.unwrap();
+        assert_eq!(listed(&root.entries), ["demo"]);
+        assert_eq!(root.entries[0].kind, EntryKind::Directory);
+
+        // A directory is made; making it again is refused, and said so.
+        let folder = "/demo/a b+c%d&e?f#g 目录";
+        client.make_directory(folder).await.unwrap();
+        let again = client.make_directory(folder).await.unwrap_err();
+        assert_eq!(
+            again.to_string(),
+            "server returned HTTP 409 Conflict: entry already exists: /a b+c%d&e?f#g 目录"
+        );
+        assert!(!again.is_unauthorized());
+
+        // A file is written to it, from a stream with its length said.
+        let file = format!("{folder}/中文 文件+1.txt");
+        let content: Vec<u8> = (0..300_000u32).map(|at| (at % 251) as u8).collect();
+        let sent = content.clone();
+        let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(sent) });
+        let request = client.upload(
+            &file,
+            Some(content.len() as u64),
+            reqwest::Body::wrap_stream(stream),
+        );
+        client.sent(request).await.unwrap();
+
+        // It is listed, as it was named.
+        let held = client.list(folder, true).await.unwrap();
+        assert_eq!(listed(&held.entries), ["中文 文件+1.txt"]);
+        assert_eq!(held.entries[0].path, file);
+        assert_eq!(held.entries[0].size, content.len() as u64);
+        assert_eq!(held.entries[0].kind, EntryKind::File);
+        // A directory that is not there is said not to be, by its name inside the drive.
+        let absent = client.list("/demo/nope", false).await.unwrap_err();
+        assert_eq!(
+            absent.to_string(),
+            "server returned HTTP 404 Not Found [VFS_NOT_FOUND]: entry not found: /nope"
+        );
+
+        // Read back through the gateway, a block at a time.
+        let mut response = client.started_download(&file).await.unwrap();
+        assert_eq!(response.content_length(), Some(content.len() as u64));
+        let mut back = Vec::new();
+        while let Some(block) = response.chunk().await.unwrap() {
+            back.extend_from_slice(&block);
+        }
+        assert_eq!(back, content);
+
+        // Renamed, and not over what is there: a second rename to the same name is refused.
+        let renamed = format!("{folder}/改名.txt");
+        client.move_entry(&file, &renamed).await.unwrap();
+        let over = client.move_entry(&renamed, &renamed).await.unwrap_err();
+        assert_eq!(
+            over.to_string(),
+            "server returned HTTP 412 Precondition Failed"
+        );
+        // Copied, and not over what is there either.
+        let copied = "/demo/副本.txt";
+        client.copy_entry(&renamed, copied).await.unwrap();
+        assert_eq!(
+            client
+                .copy_entry(&renamed, copied)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "server returned HTTP 412 Precondition Failed"
+        );
+        let demo = client.list("/demo", false).await.unwrap();
+        assert_eq!(listed(&demo.entries), ["a b+c%d&e?f#g 目录", "副本.txt"]);
+
+        // Taken away: a file, then the directory with what is in it.
+        client.delete_entry(copied).await.unwrap();
+        client.delete_entry(folder).await.unwrap();
+        assert!(client
+            .list("/demo", false)
+            .await
+            .unwrap()
+            .entries
+            .is_empty());
+        assert_eq!(
+            client.delete_entry(copied).await.unwrap_err().to_string(),
+            "server returned HTTP 404 Not Found: entry not found: /副本.txt"
+        );
+
+        // The gateway's token guards the files as it guards the rest.
+        let stranger = ApiClient::new(&ClientOpts {
+            server: served.base.clone(),
+            token: Some("SENTINEL-NOT-THE-TOKEN".to_string()),
+        });
+        let refused = stranger.make_directory("/demo/x").await.unwrap_err();
+        assert!(refused.is_unauthorized());
+        let refused = stranger.started_download("/demo/x").await.unwrap_err();
+        assert!(refused.is_unauthorized());
+    }
+
+    /// An upload whose stream breaks off before the end is refused by the gateway, and
+    /// nothing of it is left on the drive (`vfs-semantics.md`, section 3).
+    #[tokio::test]
+    async fn an_upload_that_breaks_off_leaves_nothing_on_the_drive() {
+        let served = server().await;
+        let client = ApiClient::new(&ClientOpts {
+            server: served.base.clone(),
+            token: Some(TOKEN.to_string()),
+        });
+        let blocks = vec![
+            Ok::<_, std::io::Error>(vec![7u8; 300_000]),
+            Ok(vec![7u8; 300_000]),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "SENTINEL-CUT-OFF",
+            )),
+        ];
+        let request = client.upload(
+            "/demo/half.txt",
+            Some(900_000),
+            reqwest::Body::wrap_stream(futures::stream::iter(blocks)),
+        );
+        let refused = client.sent(request).await.unwrap_err();
+        // What is said of it does not quote the stream's own words as a server's.
+        assert!(
+            matches!(refused, ClientError::Read(_) | ClientError::Connect(_)),
+            "{refused:?}"
+        );
+        assert!(client.list("/demo", true).await.unwrap().entries.is_empty());
+        let absent = client.started_download("/demo/half.txt").await.unwrap_err();
+        assert_eq!(
+            absent.to_string(),
+            "server returned HTTP 404 Not Found: entry not found: /half.txt"
         );
     }
 }

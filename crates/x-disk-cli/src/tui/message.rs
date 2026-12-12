@@ -2,11 +2,13 @@
 
 use crossterm::event::KeyEvent;
 use x_disk_spec::{
-    AuthStatusResponse, CredentialEvent, DriverSchemaDescriptor, HealthResponse, LocalMountStatus,
-    MetricsSnapshot, MountConfigSnapshot, MountInfo, ProxyListResponse, ProxyProtocol,
-    ProxySummary, PutSecretResponse, SecretListResponse, StartLocalMountRequest,
+    AuthStatusResponse, CredentialEvent, DriverSchemaDescriptor, HealthResponse,
+    ListEntriesResponse, LocalMountStatus, MetricsSnapshot, MountConfigSnapshot, MountInfo,
+    ProxyListResponse, ProxyProtocol, ProxySummary, PutSecretResponse, SecretListResponse,
+    StartLocalMountRequest,
 };
 
+use super::transfer::{Fault, Transfer};
 use crate::client::ClientError;
 
 /// What the console asks the server for.
@@ -17,6 +19,20 @@ pub(crate) enum Task {
     Health,
     Mounts,
     LocalMount,
+    /// What is in a directory: as the server has read it, unless `refresh` has it ask the
+    /// drive again (`vfs-semantics.md`, section 8).
+    List {
+        at: String,
+        refresh: bool,
+    },
+    /// A directory to be made.
+    Make(String),
+    /// A file or a directory, and with a directory what is in it, to be taken away.
+    Remove(String),
+    /// A file or a directory to be given another place.
+    Rename(String, String),
+    /// A file or a directory to be copied to another place.
+    Duplicate(String, String),
     /// The drives the server can build, with what each of them asks for.
     Schemas,
     /// What the server kept of a mount's configuration, for the mount to be changed.
@@ -47,6 +63,11 @@ pub(crate) enum Lane {
     Health,
     Mounts,
     LocalMount,
+    Files,
+    Make,
+    Remove,
+    Rename,
+    Duplicate,
     Schemas,
     Config,
     Secrets,
@@ -68,6 +89,11 @@ impl Task {
             Self::Health => Lane::Health,
             Self::Mounts => Lane::Mounts,
             Self::LocalMount => Lane::LocalMount,
+            Self::List { .. } => Lane::Files,
+            Self::Make(_) => Lane::Make,
+            Self::Remove(_) => Lane::Remove,
+            Self::Rename(..) => Lane::Rename,
+            Self::Duplicate(..) => Lane::Duplicate,
             Self::Schemas => Lane::Schemas,
             Self::Config(_) => Lane::Config,
             Self::Secrets => Lane::Secrets,
@@ -179,6 +205,16 @@ pub(crate) enum Outcome {
     Deleted(String),
     HostStarted(LocalMountStatus),
     HostStopped(LocalMountStatus),
+    /// What is in a directory.
+    Listed(ListEntriesResponse),
+    /// The directory is made.
+    Made(String),
+    /// The file or the directory is gone.
+    Removed(String),
+    /// It is where it was moved to.
+    Renamed(String),
+    /// The copy is where it was asked to be.
+    Copied(String),
     /// The secret as the server keeps it, and what became of each mount that takes a
     /// credential from it.
     SecretSaved(PutSecretResponse),
@@ -214,6 +250,20 @@ pub(crate) enum Message {
         generation: u64,
         why: Option<ClientError>,
     },
+    /// How a transfer is going, or what came of it.
+    Transfer {
+        id: u64,
+        told: Told,
+    },
+}
+
+/// What is told of a transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Told {
+    /// How much has gone over, and how much there is in all once that is known.
+    Moved { done: u64, total: Option<u64> },
+    /// It is there, or it is not coming.
+    Ended(Result<(), Fault>),
 }
 
 /// What has to happen after the console took a message.
@@ -226,6 +276,10 @@ pub(crate) struct Effects {
     /// The address or the token changed: what goes out now goes through another client.
     pub(crate) another_client: bool,
     pub(crate) quit: bool,
+    /// A transfer to start carrying.
+    pub(crate) start: Option<Transfer>,
+    /// The transfer that is being carried is to stop where it is.
+    pub(crate) stop: bool,
 }
 
 impl Effects {
@@ -237,6 +291,10 @@ impl Effects {
         }
         self.another_client |= other.another_client;
         self.quit |= other.quit;
+        if other.start.is_some() {
+            self.start = other.start;
+        }
+        self.stop |= other.stop;
     }
 }
 

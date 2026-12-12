@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use x_disk_spec::{
-    CredentialEvent, CredentialState, DriverSchemaDescriptor, HealthResponse, LocalMountState,
-    LocalMountStatus, LocalMountVia, MetricsSnapshot, MountConfigSnapshot, MountInfo,
-    ProxyListResponse, ProxyProtocol, ProxySummary, PutSecretResponse, SecretListResponse,
-    SecretSummary, StartLocalMountRequest,
+    CredentialEvent, CredentialState, DriverSchemaDescriptor, EntryKind, EntryMeta, HealthResponse,
+    LocalMountState, LocalMountStatus, LocalMountVia, MetricsSnapshot, MountConfigSnapshot,
+    MountInfo, ProxyListResponse, ProxyProtocol, ProxySummary, PutSecretResponse,
+    SecretListResponse, SecretSummary, StartLocalMountRequest,
 };
 
 use super::form::{Field, Form, Kind as FieldKind, Written};
@@ -18,9 +18,10 @@ use super::input::TextField;
 use super::log_buffer::LogBuffer;
 use super::message::{
     again_after, Effects, Lane, Message, MountToSend, Outcome, ProxyToSend, SecretToSend,
-    StreamCommand, Task,
+    StreamCommand, Task, Told,
 };
-use crate::client::ClientError;
+use super::transfer::{Came, Fault, Stand, Transfer, Way};
+use crate::client::{ClientError, Refused};
 use crate::ClientOpts;
 
 /// The smallest terminal the console draws on.
@@ -57,6 +58,7 @@ const FIRST_CONFIG: usize = 3;
 pub(crate) enum Tab {
     Overview,
     Mounts,
+    Files,
     Secrets,
     Proxies,
     Logs,
@@ -64,9 +66,10 @@ pub(crate) enum Tab {
 
 impl Tab {
     /// The pages, in the order of their keys.
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Overview,
         Self::Mounts,
+        Self::Files,
         Self::Secrets,
         Self::Proxies,
         Self::Logs,
@@ -77,15 +80,26 @@ impl Tab {
         match self {
             Self::Overview => '1',
             Self::Mounts => '2',
+            Self::Files => '3',
             Self::Secrets => '4',
             Self::Proxies => '5',
             Self::Logs => '6',
         }
     }
 
-    /// Whether things are written on the page: added, changed and taken away.
+    /// Whether things are added, changed and taken away from the page with `a`, `Enter` and
+    /// `d`, as the pages of what the server keeps are.
     pub(crate) fn writes(self) -> bool {
         matches!(self, Self::Mounts | Self::Secrets | Self::Proxies)
+    }
+
+    /// Whether the page is one list that can be filtered (`vfs-semantics.md`, section 3.7
+    /// of the plan): mounts, files, secrets or proxies.
+    pub(crate) fn lists(self) -> bool {
+        matches!(
+            self,
+            Self::Mounts | Self::Files | Self::Secrets | Self::Proxies
+        )
     }
 
     /// The page behind `key`.
@@ -97,6 +111,7 @@ impl Tab {
         match self {
             Self::Overview => "总览",
             Self::Mounts => "挂载",
+            Self::Files => "文件",
             Self::Secrets => "密钥",
             Self::Proxies => "代理",
             Self::Logs => "日志",
@@ -116,17 +131,13 @@ impl Tab {
         self.moved(-1)
     }
 
-    /// The keys that open a page, as one says them: a range when they follow each other;
-    /// while some are still missing in between, only that they are digits, for the row of the
-    /// pages says which opens what.
+    /// The keys that open the pages, as one says them: a range, for they follow each other.
     pub(crate) fn page_keys() -> String {
-        let first = Self::ALL[0].key();
-        let last = Self::ALL[Self::ALL.len() - 1].key();
-        if (last as u8).saturating_sub(first as u8) as usize == Self::ALL.len() - 1 {
-            format!("{first}-{last}")
-        } else {
-            "数字".to_string()
-        }
+        format!(
+            "{}-{}",
+            Self::ALL[0].key(),
+            Self::ALL[Self::ALL.len() - 1].key()
+        )
     }
 
     /// What the page takes, for the line at the bottom of the screen.
@@ -146,6 +157,25 @@ impl Tab {
                     ["↑↓ 选择", "Enter 查看/编辑", "a 新增", "d 删除", "r 刷新"].map(String::from),
                 );
             }
+            // In the order of what matters most, for where the row is too short for all of
+            // it the last give way first. The rest is in the help.
+            Self::Files => hints.extend(
+                [
+                    "↑↓ 选择",
+                    "Enter 进入",
+                    "Backspace 上级",
+                    "/ 过滤",
+                    "u 上传",
+                    "s 下载",
+                    "d 删除",
+                    "n 目录",
+                    "e 改名",
+                    "c 复制",
+                    "r 刷新",
+                    "Ctrl+X 取消传输",
+                ]
+                .map(String::from),
+            ),
             Self::Logs => {}
         }
         hints.push(format!("{} 页签", Self::page_keys()));
@@ -162,6 +192,11 @@ impl Lane {
             Self::Health => "读取健康状态",
             Self::Mounts => "读取挂载",
             Self::LocalMount => "读取本地挂载状态",
+            Self::Files => "读取目录",
+            Self::Make => "新建目录",
+            Self::Remove => "删除",
+            Self::Rename => "改名",
+            Self::Duplicate => "复制",
             Self::Schemas => "读取驱动列表",
             Self::Config => "读取挂载配置",
             Self::Secrets => "读取密钥列表",
@@ -192,7 +227,19 @@ impl Lane {
 
     /// Whether the lane is of something being taken away.
     fn takes_away(self) -> bool {
-        matches!(self, Self::Delete | Self::SecretDelete | Self::ProxyDelete)
+        matches!(
+            self,
+            Self::Delete | Self::SecretDelete | Self::ProxyDelete | Self::Remove
+        )
+    }
+
+    /// Whether the lane is of a change made to what a drive holds, which the WebDAV gateway
+    /// answers in its own way (`vfs-semantics.md`, section 3).
+    fn changes_files(self) -> bool {
+        matches!(
+            self,
+            Self::Make | Self::Remove | Self::Rename | Self::Duplicate
+        )
     }
 
     /// Whether the user set the request in motion from a form or a confirmation. When it
@@ -202,6 +249,10 @@ impl Lane {
             self,
             Self::Save
                 | Self::Delete
+                | Self::Make
+                | Self::Remove
+                | Self::Rename
+                | Self::Duplicate
                 | Self::HostStart
                 | Self::HostStop
                 | Self::SecretSave
@@ -311,6 +362,8 @@ pub(crate) enum Overlay {
     /// Several things to say at once: what came of saving a secret, for each mount that
     /// takes a credential from it.
     Told { title: String, lines: Vec<String> },
+    /// One line is asked for: what something is to be called, or where a file is.
+    Ask(Ask),
 }
 
 /// Something that is about to be taken away, once Enter says so after the key that asked.
@@ -319,6 +372,8 @@ pub(crate) enum Deleting {
     Mount(String),
     Secret(String),
     Proxy(String),
+    /// A file or a directory of a drive's; with a directory, what is in it.
+    Entry(EntryMeta),
 }
 
 impl Deleting {
@@ -328,13 +383,18 @@ impl Deleting {
             Self::Mount(_) => "挂载",
             Self::Secret(_) => "密钥",
             Self::Proxy(_) => "代理",
+            Self::Entry(entry) => match entry.kind {
+                EntryKind::Directory => "目录",
+                EntryKind::File => "文件",
+            },
         }
     }
 
     /// Its path, its key or its id.
-    pub(crate) fn named(&self) -> &str {
+    pub(crate) fn named(&self) -> String {
         match self {
-            Self::Mount(named) | Self::Secret(named) | Self::Proxy(named) => named,
+            Self::Mount(named) | Self::Secret(named) | Self::Proxy(named) => named.clone(),
+            Self::Entry(entry) => entry.path.clone(),
         }
     }
 
@@ -343,8 +403,93 @@ impl Deleting {
             Self::Mount(path) => Task::DeleteMount(path.clone()),
             Self::Secret(key) => Task::DeleteSecret(key.clone()),
             Self::Proxy(id) => Task::DeleteProxy(id.clone()),
+            Self::Entry(entry) => Task::Remove(entry.path.clone()),
         }
     }
+}
+
+/// What one line is asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Asking {
+    /// A directory, in the directory that is listed.
+    Directory { at: String },
+    /// A new name for the entry, in the directory it is in.
+    Rename { entry: EntryMeta },
+    /// A name for a copy of the entry, beside it.
+    Copy { entry: EntryMeta },
+    /// A file of this host, to be written into the directory that is listed.
+    Upload { at: String },
+    /// Where on this host the file of the server's is to be written.
+    Download { entry: EntryMeta },
+}
+
+/// A form of one line: what something is to be called, or where a file is.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Ask {
+    pub(crate) asking: Asking,
+    pub(crate) text: TextField,
+    /// A file is where this one would be written: Enter has to say a second time that it is
+    /// to be written over.
+    pub(crate) over: bool,
+    /// What was asked for is on its way, or is being seen to: it is not sent twice.
+    pub(crate) sent: bool,
+    pub(crate) wrong: Option<String>,
+}
+
+impl Ask {
+    /// The form as it opens, with `written` in its line.
+    pub(crate) fn new(asking: Asking, written: impl Into<String>) -> Self {
+        Self {
+            asking,
+            text: TextField::new(written, false),
+            over: false,
+            sent: false,
+            wrong: None,
+        }
+    }
+
+    /// What it is, as the box over the page is called.
+    pub(crate) fn called(&self) -> &'static str {
+        match self.asking {
+            Asking::Directory { .. } => "新建目录",
+            Asking::Rename { .. } => "改名",
+            Asking::Copy { .. } => "复制",
+            Asking::Upload { .. } => "上传",
+            Asking::Download { .. } => "下载",
+        }
+    }
+
+    /// What the line is called.
+    pub(crate) fn label(&self) -> &'static str {
+        match self.asking {
+            Asking::Directory { .. } => "名称",
+            Asking::Rename { .. } => "新名称",
+            Asking::Copy { .. } => "副本的名称",
+            Asking::Upload { .. } => "本地文件",
+            Asking::Download { .. } => "保存到",
+        }
+    }
+
+    /// What is to be known of what is asked for: where it goes, and where a path of this
+    /// host is taken from.
+    pub(crate) fn said(&self, here: &str) -> String {
+        let place = format!("相对路径从 {here} 算，~ 是主目录");
+        match &self.asking {
+            Asking::Directory { at } => format!("建在 {at} 下"),
+            Asking::Rename { entry } => format!("现在叫 {}，还在它所在的目录里", entry.name),
+            Asking::Copy { entry } => format!("{} 的副本，放在它旁边", entry.name),
+            Asking::Upload { at } => format!("写进 {at}；{place}"),
+            Asking::Download { entry } => format!("{} 写到这里；{place}", entry.path),
+        }
+    }
+}
+
+/// What a list is to show: only what has `word` in it, case not mattering.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Filter {
+    pub(crate) word: TextField,
+    /// The word is being written: the keys go to it.
+    pub(crate) writing: bool,
 }
 
 /// Which of what the server keeps is being written.
@@ -1020,6 +1165,25 @@ pub(crate) struct App {
     pub(crate) secrets_read_at_ms: i64,
     /// The proxies the server keeps, once they are read.
     pub(crate) proxies: Option<ProxyListResponse>,
+    /// The directory the page of the files is in, and what is in it once it is read.
+    pub(crate) at: String,
+    pub(crate) entries: Option<Vec<EntryMeta>>,
+    /// The last reading of that directory failed: what is said of it at the bottom goes
+    /// away on its own, so the list says that it is not being read any more.
+    pub(crate) unreadable: bool,
+    /// What the list on the page shows: only what has the word in it, once there is one.
+    pub(crate) filter: Option<Filter>,
+    /// Where the console was started: a path of this host that does not start from the root
+    /// is from here.
+    pub(crate) here: String,
+    /// What is on its way between this host and the server, in the order it was asked for.
+    /// One goes at a time; the rest wait. What came of the last is shown as long as the note
+    /// of it is, and then they are let go of: the log keeps them.
+    pub(crate) transfers: Vec<Transfer>,
+    carried_until: Option<Instant>,
+    /// The forms a download was sent from, by the transfer it started: one opens again where
+    /// a file is already where it would be written.
+    asked: HashMap<u64, Ask>,
     /// A secret of the server's is being picked, to fill the field of the form that has the
     /// keys with a reference to it.
     pub(crate) picking: Option<Picking>,
@@ -1075,6 +1239,16 @@ impl App {
             secrets: None,
             secrets_read_at_ms: 0,
             proxies: None,
+            at: "/".to_string(),
+            entries: None,
+            unreadable: false,
+            filter: None,
+            here: std::env::current_dir()
+                .map(|here| here.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            transfers: Vec::new(),
+            carried_until: None,
+            asked: HashMap::new(),
             picking: None,
             authorizing: None,
             working: None,
@@ -1121,7 +1295,7 @@ impl App {
             Message::Key(key) => self.key(key),
             Message::Tick => self.tick(),
             Message::Redraw => {}
-            Message::Quit => self.effects.quit = true,
+            Message::Quit => self.leave(),
             Message::Done { id, result } => self.done(id, result),
             Message::StreamOpened { generation } => {
                 if generation == self.generation && self.following() {
@@ -1147,6 +1321,7 @@ impl App {
                 }
             }
             Message::StreamEnded { generation, why } => self.stream_ended(generation, why),
+            Message::Transfer { id, told } => self.transfer_told(id, told),
         }
         // A row that is not there any more is not picked.
         let rows = self.pickable();
@@ -1203,11 +1378,88 @@ impl App {
             Tab::Overview => {
                 self.mounts_to_see_to().len().min(LISTED) + usize::from(self.host_can_be_asked())
             }
-            Tab::Mounts => self.mounts.len(),
-            Tab::Secrets => self.secrets.as_ref().map_or(0, |kept| kept.secrets.len()),
-            Tab::Proxies => self.proxies.as_ref().map_or(0, |kept| kept.proxies.len()),
+            Tab::Mounts => self.mounts_listed().len(),
+            Tab::Files => self.entries_listed().len(),
+            Tab::Secrets => self.secrets_listed().len(),
+            Tab::Proxies => self.proxies_listed().len(),
             Tab::Logs => 0,
         }
+    }
+
+    /// Whether a thing is listed, by all that is said of it: it is, unless a word is wanted
+    /// that is in none of it. The case of the word does not matter.
+    fn shows(&self, said: &[&str]) -> bool {
+        let Some(filter) = &self.filter else {
+            return true;
+        };
+        let word = filter.word.value().trim().to_lowercase();
+        !said.is_empty()
+            && (word.is_empty() || said.iter().any(|said| said.to_lowercase().contains(&word)))
+    }
+
+    /// The mounts as the page of the mounts lists them: the ones to see to first come first,
+    /// and only those the filter lets through.
+    pub(crate) fn mounts_listed(&self) -> Vec<&MountInfo> {
+        self.mounts_to_see_to()
+            .into_iter()
+            .filter(|mount| self.shows(&[&mount.mount_path, &mount.driver_id]))
+            .collect()
+    }
+
+    /// The secrets the page lists, as the server lists them, that the filter lets through.
+    pub(crate) fn secrets_listed(&self) -> Vec<&SecretSummary> {
+        self.secrets
+            .as_ref()
+            .map(|kept| kept.secrets.iter())
+            .unwrap_or_default()
+            .filter(|secret| {
+                self.shows(&[&secret.key, secret.description.as_deref().unwrap_or("")])
+            })
+            .collect()
+    }
+
+    /// The proxies the page lists that the filter lets through.
+    pub(crate) fn proxies_listed(&self) -> Vec<&ProxySummary> {
+        self.proxies
+            .as_ref()
+            .map(|kept| kept.proxies.iter())
+            .unwrap_or_default()
+            .filter(|proxy| {
+                self.shows(&[
+                    &proxy.id,
+                    &proxy.name,
+                    &proxy.host,
+                    proxy.description.as_deref().unwrap_or(""),
+                ])
+            })
+            .collect()
+    }
+
+    /// What is in the directory, as the page lists it: directories before files, each by
+    /// name, and only those the filter lets through.
+    pub(crate) fn entries_listed(&self) -> Vec<&EntryMeta> {
+        let mut listed: Vec<&EntryMeta> = self
+            .entries
+            .as_ref()
+            .map(|entries| entries.iter())
+            .unwrap_or_default()
+            .filter(|entry| self.shows(&[&entry.name]))
+            .collect();
+        listed.sort_by_key(|entry| {
+            (
+                entry.kind != EntryKind::Directory,
+                entry.name.to_lowercase(),
+                entry.name.clone(),
+            )
+        });
+        listed
+    }
+
+    /// The entry that is picked on the page of the files.
+    pub(crate) fn picked_entry(&self) -> Option<&EntryMeta> {
+        (self.tab == Tab::Files)
+            .then(|| self.entries_listed())
+            .and_then(|listed| listed.into_iter().nth(self.picked))
     }
 
     /// Whether the server keeps secrets and proxies: it does with a database, and does not
@@ -1220,18 +1472,16 @@ impl App {
 
     /// The secret that is picked on the page of the secrets.
     pub(crate) fn picked_secret(&self) -> Option<&SecretSummary> {
-        if self.tab != Tab::Secrets {
-            return None;
-        }
-        self.secrets.as_ref()?.secrets.get(self.picked)
+        (self.tab == Tab::Secrets)
+            .then(|| self.secrets_listed())
+            .and_then(|listed| listed.into_iter().nth(self.picked))
     }
 
     /// The proxy that is picked on the page of the proxies.
     pub(crate) fn picked_proxy(&self) -> Option<&ProxySummary> {
-        if self.tab != Tab::Proxies {
-            return None;
-        }
-        self.proxies.as_ref()?.proxies.get(self.picked)
+        (self.tab == Tab::Proxies)
+            .then(|| self.proxies_listed())
+            .and_then(|listed| listed.into_iter().nth(self.picked))
     }
 
     /// Asks the server whether it is there. Nothing asked before is waited for any more.
@@ -1280,9 +1530,41 @@ impl App {
                     self.ask(Task::Schemas);
                 }
             }
+            // `r` has the server ask the drive again, past what it has read before
+            // (`vfs-semantics.md`, section 8).
+            Tab::Files => self.list(self.at.clone(), true),
             Tab::Secrets => self.ask_kept(Task::Secrets),
             Tab::Proxies => self.ask_kept(Task::Proxies),
             Tab::Logs => {}
+        }
+    }
+
+    /// Another page is opened, and what it shows is read.
+    fn opened(&mut self, tab: Tab) {
+        self.tab = tab;
+        // Each page lists something else: a word looked for on one is not looked for on
+        // the next.
+        self.filter = None;
+        match tab {
+            Tab::Files => self.list(self.at.clone(), false),
+            _ => self.refresh(),
+        }
+    }
+
+    /// Lists the directory at `at`: as the server has read it before, unless `refresh` has
+    /// it ask the drive again.
+    fn list(&mut self, at: String, refresh: bool) {
+        self.at = at.clone();
+        self.entries = None;
+        self.unreadable = false;
+        self.picked = 0;
+        self.work(Task::List { at, refresh }, "读取目录…");
+    }
+
+    /// The directory above the one that is listed. The root has none.
+    fn up(&mut self) {
+        if self.at != "/" {
+            self.list(above(&self.at), false);
         }
     }
 
@@ -1306,7 +1588,7 @@ impl App {
     fn key(&mut self, key: KeyEvent) {
         // Ctrl-C comes as a key: in raw mode the terminal no longer turns it into a signal.
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.effects.quit = true;
+            self.leave();
             return;
         }
         if self.screen == Screen::Connect {
@@ -1325,6 +1607,11 @@ impl App {
             }
             return;
         }
+        // The transfer that is going is stopped from wherever the user is.
+        if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.stop_transfer();
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             if key.code == KeyCode::Char('y') {
                 self.pick_secret();
@@ -1332,7 +1619,7 @@ impl App {
             }
             // With Ctrl held, the stream is opened again where nothing is written; where
             // something is, the keys are the field's, as `Ctrl+U` is.
-            if self.overlay == Overlay::Nothing {
+            if !self.writing() && self.overlay == Overlay::Nothing {
                 if key.code == KeyCode::Char('r') {
                     self.open_stream();
                 }
@@ -1345,6 +1632,10 @@ impl App {
         }
         if let Overlay::Mount(_) | Overlay::Kept(_) = self.overlay {
             self.form_key(key);
+            return;
+        }
+        if let Overlay::Ask(_) = self.overlay {
+            self.ask_key(key);
             return;
         }
         if let Overlay::Host(_) = self.overlay {
@@ -1379,37 +1670,411 @@ impl App {
     }
 
     fn page_key(&mut self, key: KeyEvent) {
+        // While the word of the filter is being written, every key is for it but these.
+        if self.writing() {
+            return self.filter_key(key);
+        }
         match key.code {
-            KeyCode::Char('q') => self.effects.quit = true,
+            KeyCode::Char('q') => self.leave(),
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('r') => self.refresh(),
-            // On a page where things are written, one is added, and one is taken away.
+            KeyCode::Char('/') if self.tab.lists() => self.write_filter(),
+            // First and last of what is listed.
+            KeyCode::Char('g') if self.tab.lists() => self.picked = 0,
+            KeyCode::Char('G') if self.tab.lists() => {
+                self.picked = self.pickable().saturating_sub(1)
+            }
+            // On a page where things are written, one is added, changed and taken away.
             KeyCode::Char('a') if self.tab.writes() => self.new_thing(),
+            KeyCode::Char('e') if self.tab.writes() => self.open_picked(),
             KeyCode::Char('d') if self.tab.writes() => self.ask_delete(),
             KeyCode::Up | KeyCode::Char('k') => self.pick_moved(-1),
             KeyCode::Down | KeyCode::Char('j') => self.pick_moved(1),
             KeyCode::Enter => self.open_picked(),
             KeyCode::Char(typed) => {
                 if let Some(tab) = Tab::behind(typed) {
-                    self.tab = tab;
-                    self.refresh();
+                    self.opened(tab);
+                } else if self.tab == Tab::Files {
+                    self.files_key(typed);
                 }
             }
-            KeyCode::Tab => {
-                self.tab = self.tab.next();
-                self.refresh();
+            KeyCode::Tab => self.opened(self.tab.next()),
+            KeyCode::BackTab | KeyCode::Left => self.opened(self.tab.previous()),
+            KeyCode::Right => self.opened(self.tab.next()),
+            // The filter goes first, then what failed and stays said until Esc, then the
+            // directory above, then what was said that goes away on its own.
+            KeyCode::Esc if self.filter.take().is_some() => {}
+            KeyCode::Esc if self.tab == Tab::Files && self.staying().is_some() => self.note = None,
+            // Out of the root there is no directory above: there Esc clears what was said, as
+            // it does everywhere, and Backspace does nothing.
+            KeyCode::Esc | KeyCode::Backspace if self.tab == Tab::Files && self.at != "/" => {
+                self.up()
             }
-            KeyCode::BackTab | KeyCode::Left => {
-                self.tab = self.tab.previous();
-                self.refresh();
-            }
-            KeyCode::Right => {
-                self.tab = self.tab.next();
-                self.refresh();
-            }
+            KeyCode::Backspace if self.tab == Tab::Files => {}
             KeyCode::Esc => self.note = None,
             _ => {}
         }
+    }
+
+    /// Whether the word of the filter is being written: the keys are the word's then.
+    fn writing(&self) -> bool {
+        self.filter.as_ref().is_some_and(|filter| filter.writing)
+    }
+
+    /// Has the list filtered: the word is written, or written again.
+    fn write_filter(&mut self) {
+        match &mut self.filter {
+            Some(filter) => filter.writing = true,
+            None => {
+                self.filter = Some(Filter {
+                    word: TextField::default(),
+                    writing: true,
+                })
+            }
+        }
+    }
+
+    fn filter_key(&mut self, key: KeyEvent) {
+        match key.code {
+            // Written: the list stays filtered, and the keys are the page's again.
+            KeyCode::Enter => {
+                if let Some(filter) = &mut self.filter {
+                    filter.writing = false;
+                }
+            }
+            KeyCode::Esc => self.filter = None,
+            KeyCode::Up => self.pick_moved(-1),
+            KeyCode::Down => self.pick_moved(1),
+            _ => {
+                if let Some(filter) = &mut self.filter {
+                    filter.word.take(key);
+                }
+            }
+        }
+        // A filter without a word is no filter.
+        let empty = self
+            .filter
+            .as_ref()
+            .is_some_and(|filter| !filter.writing && filter.word.value().trim().is_empty());
+        if empty {
+            self.filter = None;
+        }
+    }
+
+    /// What the keys that are no page's do on the page of the files.
+    fn files_key(&mut self, typed: char) {
+        let picked = self.picked_entry().cloned();
+        match typed {
+            'n' => self.ask_for(
+                Asking::Directory {
+                    at: self.at.clone(),
+                },
+                String::new(),
+            ),
+            'e' => {
+                if let Some(entry) = picked {
+                    let written = entry.name.clone();
+                    self.ask_for(Asking::Rename { entry }, written);
+                }
+            }
+            'c' => {
+                if let Some(entry) = picked {
+                    let written = copy_of(&entry.name);
+                    self.ask_for(Asking::Copy { entry }, written);
+                }
+            }
+            'd' => self.ask_delete(),
+            'u' => self.ask_for(
+                Asking::Upload {
+                    at: self.at.clone(),
+                },
+                String::new(),
+            ),
+            // A directory is not written to this host: what is in it is listed instead.
+            's' => {
+                if let Some(entry) = picked.filter(|entry| entry.kind == EntryKind::File) {
+                    let written = format!("./{}", entry.name);
+                    self.ask_for(Asking::Download { entry }, written);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Opens a form of one line over the page.
+    fn ask_for(&mut self, asking: Asking, written: String) {
+        self.overlay = Overlay::Ask(Ask::new(asking, written));
+    }
+
+    /// A key for the form of one line that is open.
+    fn ask_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.overlay = Overlay::Nothing,
+            KeyCode::Enter => self.send_ask(),
+            _ => {
+                if let Overlay::Ask(ask) = &mut self.overlay {
+                    if !ask.sent {
+                        // What was said is not said any more, and writing over is asked
+                        // again.
+                        ask.wrong = None;
+                        ask.over = false;
+                        ask.text.take(key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends what the form of one line asked for, once what was written will do.
+    fn send_ask(&mut self) {
+        let Overlay::Ask(ask) = &self.overlay else {
+            return;
+        };
+        if ask.sent {
+            return;
+        }
+        let asking = ask.asking.clone();
+        let over = ask.over;
+        let written = ask.text.value().trim().to_string();
+        let Overlay::Ask(ask) = &mut self.overlay else {
+            return;
+        };
+        if written.is_empty() {
+            ask.wrong = Some(format!("{}还没有填", ask.label()));
+            return;
+        }
+        match asking {
+            Asking::Directory { at } => {
+                if let Some(wrong) = name_will_do(&written, &self.entries) {
+                    ask.wrong = Some(wrong);
+                    return;
+                }
+                ask.sent = true;
+                self.work(Task::Make(join(&at, &written)), "新建目录…");
+            }
+            Asking::Rename { entry } => {
+                if entry.name == written {
+                    ask.wrong = Some("名字还是原来的".to_string());
+                    return;
+                }
+                if let Some(wrong) = name_will_do(&written, &self.entries) {
+                    ask.wrong = Some(wrong);
+                    return;
+                }
+                ask.sent = true;
+                let to = join(&above(&entry.path), &written);
+                self.work(Task::Rename(entry.path.clone(), to), "改名…");
+            }
+            Asking::Copy { entry } => {
+                if let Some(wrong) = name_will_do(&written, &self.entries) {
+                    ask.wrong = Some(wrong);
+                    return;
+                }
+                ask.sent = true;
+                let to = join(&above(&entry.path), &written);
+                self.work(Task::Duplicate(entry.path.clone(), to), "复制…");
+            }
+            Asking::Upload { at } => {
+                let named = file_name(&written).map(str::to_string);
+                let Some(name) = named else {
+                    ask.wrong = Some("看不出是哪个文件：路径的末尾要是它的名字".to_string());
+                    return;
+                };
+                // A file of the drive's is written over only once that is said.
+                let there = self
+                    .entries
+                    .as_ref()
+                    .is_some_and(|entries| entries.iter().any(|entry| entry.name == name));
+                if there && !over {
+                    ask.over = true;
+                    ask.wrong = Some(format!(
+                        "服务端上已经有 {name} 了：再按 Enter 覆盖，或者换个名字"
+                    ));
+                    return;
+                }
+                self.overlay = Overlay::Nothing;
+                let transfer = Transfer {
+                    id: self.next_id(),
+                    way: Way::Up,
+                    host: written,
+                    server: join(&at, &name),
+                    over,
+                    total: None,
+                    done: 0,
+                    how: Stand::Waiting,
+                };
+                self.queue(transfer);
+            }
+            Asking::Download { entry } => {
+                let Overlay::Ask(ask) = &self.overlay else {
+                    return;
+                };
+                let form = ask.clone();
+                self.overlay = Overlay::Nothing;
+                let id = self.next_id();
+                self.asked.insert(id, form);
+                let transfer = Transfer {
+                    id,
+                    way: Way::Down,
+                    host: written,
+                    server: entry.path.clone(),
+                    over,
+                    total: None,
+                    done: 0,
+                    how: Stand::Waiting,
+                };
+                self.queue(transfer);
+            }
+        }
+    }
+
+    /// The number of the next transfer, which no request has.
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Has a file carried: it waits its turn behind those asked for before it.
+    fn queue(&mut self, transfer: Transfer) {
+        self.transfers.push(transfer);
+        self.carried_until = None;
+        self.carry_next();
+    }
+
+    /// Whether a transfer is being carried.
+    pub(crate) fn carrying(&self) -> bool {
+        self.transfers
+            .iter()
+            .any(|transfer| transfer.how == Stand::Going)
+    }
+
+    /// Has the next transfer carried, unless one is going, or the console cannot talk to the
+    /// server.
+    fn carry_next(&mut self) {
+        if self.screen != Screen::Ready || self.carrying() {
+            return;
+        }
+        if let Some(next) = self
+            .transfers
+            .iter_mut()
+            .find(|transfer| transfer.how == Stand::Waiting)
+        {
+            next.how = Stand::Going;
+            self.effects.start = Some(next.clone());
+        }
+    }
+
+    /// Has the transfer that is going stop where it is: what is there stays, and what is half
+    /// written goes.
+    fn stop_transfer(&mut self) {
+        if self.carrying() {
+            self.effects.stop = true;
+            self.remark("正在取消传输…");
+        }
+    }
+
+    /// The user is leaving: a transfer that is going is stopped first, so that it leaves
+    /// nothing half done.
+    fn leave(&mut self) {
+        self.effects.quit = true;
+        self.effects.stop = self.carrying();
+    }
+
+    /// What the loop says of a transfer: how far it is, or what came of it.
+    fn transfer_told(&mut self, id: u64, told: Told) {
+        let Some(at) = self.transfers.iter().position(|transfer| transfer.id == id) else {
+            return;
+        };
+        match told {
+            Told::Moved { done, total } => {
+                let transfer = &mut self.transfers[at];
+                transfer.done = done;
+                if total.is_some() {
+                    transfer.total = total;
+                }
+            }
+            Told::Ended(result) => {
+                let transfer = self.transfers[at].clone();
+                let came = match &result {
+                    Ok(()) => Came::Well,
+                    Err(Fault::Stopped) => Came::Stopped,
+                    Err(fault) => Came::Badly(fault.clone()),
+                };
+                self.transfers[at].how = Stand::Ended(came);
+                // Where the file already is, the form it was sent from opens again out of
+                // what is kept of it; after that, nothing is waited for.
+                self.came_of(transfer, result);
+                self.asked.remove(&id);
+                self.carry_next();
+                // Once nothing goes and nothing waits, what came of them is shown as long as
+                // the note of it is.
+                self.carried_until = (!self.carrying()).then(|| self.now + FLASH);
+            }
+        }
+    }
+
+    /// Says what came of a transfer.
+    fn came_of(&mut self, transfer: Transfer, result: Result<(), Fault>) {
+        let name = transfer.name();
+        let said = match transfer.way {
+            Way::Up => "上传",
+            Way::Down => "下载",
+        };
+        match result {
+            Ok(()) => {
+                self.logs.note(format!("已{said} {name}"));
+                self.remark(format!("已{said} {name}"));
+                // What the directory holds changed if a file was written into the one that
+                // is listed. A download changed nothing there.
+                if transfer.way == Way::Up && above(&transfer.server) == self.at {
+                    self.list(self.at.clone(), false);
+                }
+            }
+            Err(Fault::Stopped) => self.remark(format!("已取消{said} {name}")),
+            Err(Fault::There) => {
+                // It never started. The form it was sent from opens again, and says what is
+                // there: Enter says a second time that it is to be written over.
+                self.transfers.retain(|kept| kept.id != transfer.id);
+                if let Some(mut form) = self.asked.remove(&transfer.id) {
+                    form.over = true;
+                    form.wrong =
+                        Some("这里已经有这个文件了：再按 Enter 覆盖，或者换个名字".to_string());
+                    self.overlay = Overlay::Ask(form);
+                }
+            }
+            Err(Fault::Local(text)) => {
+                let told = format!("没法{said} {name}：{text}");
+                self.logs.note(format!("失败：{told}"));
+                self.stayed(told);
+            }
+            Err(Fault::Server(err)) => {
+                if err.is_unauthorized() {
+                    self.blocked(token_refused());
+                    return;
+                }
+                let told = match &err {
+                    ClientError::Refused(refused) => {
+                        files_refused(refused).map(|why| format!("没法{said} {name}：{why}"))
+                    }
+                    _ => None,
+                }
+                .unwrap_or_else(|| format!("没法{said} {name}：{err}"));
+                self.logs.note(format!("失败：{told}"));
+                self.stayed(told);
+            }
+        }
+    }
+
+    /// A change to what a drive holds came off: the form it was asked from closes, and the
+    /// directory is listed again.
+    fn changed(&mut self, path: &str, said: &str) {
+        if matches!(&self.overlay, Overlay::Ask(ask) if ask.sent) {
+            self.overlay = Overlay::Nothing;
+        }
+        let name = path.rsplit('/').next().unwrap_or(path);
+        self.remark(format!("{said} {name}"));
+        self.list(self.at.clone(), false);
     }
 
     fn pick_moved(&mut self, way: i64) {
@@ -1434,6 +2099,15 @@ impl App {
             Tab::Proxies => {
                 if let Some(proxy) = self.picked_proxy().cloned() {
                     self.overlay = Overlay::Kept(KeptForm::proxy(Some(proxy)));
+                }
+            }
+            Tab::Files => {
+                if let Some(entry) = self
+                    .picked_entry()
+                    .filter(|entry| entry.kind == EntryKind::Directory)
+                {
+                    let at = join(&self.at, &entry.name);
+                    self.list(at, false);
                 }
             }
             Tab::Overview => {
@@ -1508,6 +2182,7 @@ impl App {
             Tab::Proxies => self
                 .picked_proxy()
                 .map(|proxy| Deleting::Proxy(proxy.id.clone())),
+            Tab::Files => self.picked_entry().cloned().map(Deleting::Entry),
             _ => None,
         };
         if let Some(deleting) = deleting {
@@ -2160,6 +2835,19 @@ impl App {
             }
             Outcome::Secrets(secrets) => self.took_secrets(secrets),
             Outcome::Proxies(proxies) => self.proxies = Some(proxies),
+            // Of the directory that is listed, and not of one left meanwhile.
+            Outcome::Listed(listed) => {
+                if listed.path == self.at {
+                    self.entries = Some(listed.entries);
+                }
+            }
+            Outcome::Made(path) => self.changed(&path, "已建目录"),
+            Outcome::Removed(path) => {
+                self.deleting = None;
+                self.changed(&path, "已删除");
+            }
+            Outcome::Renamed(to) => self.changed(&to, "已改名为"),
+            Outcome::Copied(to) => self.changed(&to, "已复制为"),
             Outcome::SecretSaved(saved) => self.secret_saved(saved),
             Outcome::SecretDeleted(key) => {
                 self.deleting = None;
@@ -2253,6 +2941,7 @@ impl App {
         self.ended_in_a_row = 0;
         // Nothing that was being written is worth keeping: it was for a server that is gone.
         self.overlay = Overlay::Nothing;
+        self.unreadable = false;
         self.picking = None;
         self.authorizing = None;
         self.working = None;
@@ -2260,6 +2949,11 @@ impl App {
         self.deleting = None;
         self.next_host_look = None;
         self.pending_config = None;
+        // Nothing can be carried to a server that will not take the token.
+        self.transfers.clear();
+        self.carried_until = None;
+        self.asked.clear();
+        self.effects.stop = true;
         self.pending.clear();
         self.latest.clear();
         self.effects.stream = Some(StreamCommand::Drop);
@@ -2330,6 +3024,17 @@ impl App {
         {
             self.note = None;
         }
+        // What came of the last transfer was said for as long as a note is: the panel of
+        // the transfers goes with it.
+        if self.carried_until.is_some_and(|until| self.now >= until) {
+            self.transfers.clear();
+            self.carried_until = None;
+        }
+    }
+
+    /// What is said and stays until Esc, if anything is.
+    fn staying(&self) -> Option<&Note> {
+        self.note.as_ref().filter(|note| note.until.is_none())
     }
 
     /// Says something that goes away on its own.
@@ -2359,6 +3064,15 @@ impl App {
             (ClientError::Refused(refused), Lane::Config) if refused.status.as_u16() == 501 => {
                 "服务端没有配置数据库，挂载不在这里管理".to_string()
             }
+            // The gateway says of a directory it has not got by the drive's own name for it.
+            (ClientError::Refused(refused), Lane::Files) if refused.status.as_u16() == 404 => {
+                "没有这个目录：它已经不在了，或者它所在的挂载没有了".to_string()
+            }
+            // What the gateway's refusal of a change to a drive's files means
+            // (`vfs-semantics.md`, section 3).
+            (ClientError::Refused(refused), lane) if lane.changes_files() => {
+                files_refused(refused).unwrap_or_else(|| err.to_string())
+            }
             // The server keeps no secrets and no proxies without a database
             // (`vfs-semantics.md`, section 7).
             (ClientError::Refused(refused), _)
@@ -2376,9 +3090,9 @@ impl App {
                     .as_ref()
                     .filter(|deleting| matches!(deleting, Deleting::Proxy(_)))
                     .and_then(|deleting| {
-                        self.mounts
-                            .iter()
-                            .find(|mount| mount.proxy_id.as_deref() == Some(deleting.named()))
+                        self.mounts.iter().find(|mount| {
+                            mount.proxy_id.as_deref() == Some(deleting.named().as_str())
+                        })
                     })
                     .map(|mount| mount.mount_path.clone());
                 match using {
@@ -2394,6 +3108,10 @@ impl App {
         // What was not taken away is no longer on its way.
         if lane.takes_away() {
             self.deleting = None;
+        }
+        // The directory is not being read any more, whatever is said of it below.
+        if lane == Lane::Files {
+            self.unreadable = true;
         }
         // What went wrong of what was sent from a form is said in that form, which stays open
         // to be put right; a form of another thing, opened since, is left alone.
@@ -2420,6 +3138,13 @@ impl App {
             failed: true,
             text: said.clone(),
         });
+        // What went wrong of a change asked for from a form of one line is said in it.
+        if let Overlay::Ask(ask) = &mut self.overlay {
+            if ask.sent && lane.changes_files() {
+                ask.wrong = Some(said.clone());
+                ask.sent = false;
+            }
+        }
         match (&mut self.overlay, sent_from) {
             (Overlay::Mount(form), Some(FormOf::Mount(path))) if form.is_of(&path) => {
                 form.wrong = Some(said);
@@ -2462,6 +3187,86 @@ pub(crate) fn tag(kind: x_disk_spec::DriverKind) -> String {
         Ok(serde_json::Value::String(said)) => said,
         _ => unreachable!("the kind of a drive is a word"),
     }
+}
+
+/// The path of `name` in the directory `at`.
+fn join(at: &str, name: &str) -> String {
+    let at = at.trim_end_matches('/');
+    if at.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("{at}/{name}")
+    }
+}
+
+/// The directory `at` is in. Of the root, the root.
+fn above(at: &str) -> String {
+    let trimmed = at.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(at) => trimmed[..at].to_string(),
+    }
+}
+
+/// The name of the file a path of this host leads to, when it says.
+fn file_name(path: &str) -> Option<&str> {
+    path.trim()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+}
+
+/// What a copy of `name` is called.
+fn copy_of(name: &str) -> String {
+    match name.rfind('.') {
+        Some(at) if at > 0 => format!("{} 副本{}", &name[..at], &name[at..]),
+        _ => format!("{name} 副本"),
+    }
+}
+
+/// Whether `name` will do for something new where the directory holds `entries`: it is not a
+/// path, and nothing there is called that already.
+fn name_will_do(name: &str, entries: &Option<Vec<EntryMeta>>) -> Option<String> {
+    if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Some("名称里不能有 /，也不能是 . 或 ..".to_string());
+    }
+    entries
+        .as_ref()?
+        .iter()
+        .find(|entry| entry.name == name)
+        .map(|_| format!("这里已经有叫 {name} 的了"))
+}
+
+/// What the gateway's refusal of a change to a drive's files means, in words of the console's,
+/// by the status it answered with (`vfs-semantics.md`, section 3).
+fn files_refused(refused: &Refused) -> Option<String> {
+    let status = refused.status.as_u16();
+    let said = match status {
+        403 => "没有权限（挂载根目录不能动，或者存储源只读）",
+        404 => "路径不存在：它已经不在了，或者那个位置没有挂载",
+        409 => "目标已经存在，或者与已有的目录同名",
+        412 => "目标已经存在",
+        423 => "目标正被别的 WebDAV 客户端锁着",
+        501 => "存储源不支持这个操作",
+        502 => "存储源出错",
+        _ => return None,
+    };
+    // Of a drive that went wrong, the first line of what the gateway said of it.
+    let reason: String = refused
+        .message
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(160)
+        .collect();
+    Some(if status == 502 && !reason.is_empty() {
+        format!("{said}（{reason}）")
+    } else {
+        said.to_string()
+    })
 }
 
 /// Whether a mount path is one the server can take (`vfs-semantics.md`, section 1).

@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::Frame;
 use x_disk_spec::ProxySummary;
 
-use super::{dim, keen, laid};
+use super::{counted, dim, keen, laid};
 use crate::tui::app::App;
 
 /// The rows the block of the proxy that is picked takes, its border counted.
@@ -31,14 +31,17 @@ pub(super) fn draw(app: &App, frame: &mut Frame, body: Rect) {
 }
 
 fn table(app: &App, frame: &mut Frame, area: Rect) {
-    let proxies = app.proxies.as_ref().map(|kept| kept.proxies.as_slice());
+    let all = app.proxies.as_ref().map_or(0, |kept| kept.proxies.len());
+    let kept = app.proxies_listed();
     // What there is to say when there is nothing to list.
-    let listed = match proxies {
+    let listed = match (app.keeps(), app.proxies.as_ref(), kept.is_empty()) {
         // The server keeps no proxies without a database (`vfs-semantics.md`, section 7).
-        _ if app.keeps() == Some(false) => Err("服务端以无库模式运行，不保存代理"),
-        None => Err("正在读取代理列表…"),
-        Some([]) => Err("没有代理，按 a 新增"),
-        Some(proxies) => Ok(proxies),
+        (Some(false), _, _) => Err("服务端以无库模式运行，不保存代理"),
+        (_, None, _) => Err("正在读取代理列表…"),
+        // Only what the filter lets through is listed: what there is, is said of it.
+        (_, Some(proxies), true) if proxies.proxies.is_empty() => Err("没有代理，按 a 新增"),
+        (_, Some(_), true) => Err("没有符合这个字的"),
+        _ => Ok(kept.as_slice()),
     };
     let (rows, widths): (Vec<Row>, Vec<Constraint>) = match listed {
         // One thing to say, over the whole room the columns would take.
@@ -74,9 +77,9 @@ fn table(app: &App, frame: &mut Frame, area: Rect) {
                     })
                 })
                 .collect();
-            // The address is what has to be read whole, on the smallest screen too; the
-            // name and the id are said again of the one that is picked.
             let widths = vec![
+                // The address is what has to be read whole, on the smallest screen too; the
+                // name and the id are said again of the one that is picked.
                 Constraint::Length(2),
                 Constraint::Length(10),
                 Constraint::Min(8),
@@ -93,17 +96,14 @@ fn table(app: &App, frame: &mut Frame, area: Rect) {
         Ok(_) => table.header(Row::new(["", "标识", "名称", "协议", "地址", "密码"]).style(dim())),
         Err(_) => table,
     };
-    let box_ = Block::bordered().title(format!(
-        " 代理 ({}) ",
-        proxies.map_or(0, <[ProxySummary]>::len)
-    ));
+    let box_ = Block::bordered().title(format!(" 代理 {} ", counted(app, kept.len(), all)));
     // The row that is picked stays in the table as the table is scrolled to it.
     let room = area.height.saturating_sub(3) as usize;
-    let first = app.picked.saturating_add(1).saturating_sub(room).min(
-        proxies
-            .map_or(0, <[ProxySummary]>::len)
-            .saturating_sub(room),
-    );
+    let first = app
+        .picked
+        .saturating_add(1)
+        .saturating_sub(room)
+        .min(kept.len().saturating_sub(room));
     frame.render_stateful_widget(
         table.block(box_),
         area,

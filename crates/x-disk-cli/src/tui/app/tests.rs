@@ -4,10 +4,11 @@ use serde_json::json;
 use x_disk_drivers::builtin_driver_schema_descriptors;
 use x_disk_spec::{
     AuthStatusResponse, BlockCacheStats, CreateMountRequest, CredentialEvent, CredentialState,
-    CredentialStatus, DatabaseKind, DriverKind, HealthResponse, LocalMountState, LocalMountStatus,
-    LocalMountVia, MetricsSnapshot, MountConfigSnapshot, MountInfo, ProxyListResponse,
-    ProxyProtocol, ProxySummary, PutSecretResponse, ResourceUsage, SecretListResponse,
-    SecretMountUpdate, SecretSummary, StartLocalMountRequest,
+    CredentialStatus, DatabaseKind, DriverKind, EntryKind, EntryMeta, HealthResponse,
+    ListEntriesResponse, LocalMountState, LocalMountStatus, LocalMountVia, MetricsSnapshot,
+    MountConfigSnapshot, MountInfo, ProxyListResponse, ProxyProtocol, ProxySummary,
+    PutSecretResponse, ResourceUsage, SecretListResponse, SecretMountUpdate, SecretSummary,
+    StartLocalMountRequest,
 };
 
 use super::*;
@@ -802,8 +803,17 @@ fn the_keys_do_what_the_screen_says_they_do() {
     assert_eq!(app.tab, Tab::Overview);
     app.update(Message::Key(plain(KeyCode::Left)), now);
     assert_eq!(app.tab, Tab::Logs);
-    // A key of a page that is not there yet does nothing.
-    app.update(Message::Key(plain(KeyCode::Char('3'))), now);
+    // The page of the files is behind 3, and lists where it is as it opens.
+    let effects = app.update(Message::Key(plain(KeyCode::Char('3'))), now);
+    assert_eq!(app.tab, Tab::Files);
+    assert_eq!(
+        asked(&effects),
+        [Task::List {
+            at: "/".to_string(),
+            refresh: false
+        }]
+    );
+    app.update(Message::Key(plain(KeyCode::Char('6'))), now);
     assert_eq!(app.tab, Tab::Logs);
 
     // The help is opened over any page, and takes every key while it is open.
@@ -900,26 +910,24 @@ fn the_connect_screen_says_what_to_do_about_whatever_went_wrong() {
     );
 }
 
-/// The keys of the pages are said as they are: a range once they follow each other; while
-/// some are missing in between, only that they are digits, for the row of the pages says
-/// which opens what.
+/// The keys of the pages are said as they are: a range, for the six pages follow each other.
 #[test]
 fn the_keys_of_the_pages_are_said_as_they_are() {
-    // The page of the files (3) is still to come.
-    assert_eq!(Tab::page_keys(), "数字");
+    assert_eq!(Tab::page_keys(), "1-6");
     assert_eq!(Tab::behind('1'), Some(Tab::Overview));
     assert_eq!(Tab::behind('2'), Some(Tab::Mounts));
+    assert_eq!(Tab::behind('3'), Some(Tab::Files));
     assert_eq!(Tab::behind('4'), Some(Tab::Secrets));
     assert_eq!(Tab::behind('5'), Some(Tab::Proxies));
     assert_eq!(Tab::behind('6'), Some(Tab::Logs));
-    assert_eq!(Tab::behind('3'), None);
+    assert_eq!(Tab::behind('7'), None);
     assert_eq!(
         Tab::Overview.hints(),
         [
             "↑↓ 选择",
             "Enter 查看",
             "r 刷新",
-            "数字 页签",
+            "1-6 页签",
             "? 帮助",
             "q 退出"
         ]
@@ -930,14 +938,14 @@ fn the_keys_of_the_pages_are_said_as_they_are() {
         "a 新增",
         "d 删除",
         "r 刷新",
-        "数字 页签",
+        "1-6 页签",
         "? 帮助",
         "q 退出",
     ];
     assert_eq!(Tab::Mounts.hints(), written);
     assert_eq!(Tab::Secrets.hints(), written);
     assert_eq!(Tab::Proxies.hints(), written);
-    assert_eq!(Tab::Logs.hints(), ["数字 页签", "? 帮助", "q 退出"]);
+    assert_eq!(Tab::Logs.hints(), ["1-6 页签", "? 帮助", "q 退出"]);
     // Around the ends: the first page comes after the last.
     assert_eq!(
         (Tab::Overview.previous(), Tab::Logs.next()),
@@ -3184,4 +3192,1268 @@ fn a_reading_of_what_the_server_keeps_that_fails_is_said_for_a_while() {
             true
         ))
     );
+}
+
+// What the page of the files does from here on: a directory is listed, entered and left,
+// and what is listed is filtered; a directory is made, an entry is renamed, copied and taken
+// away; and a file is carried up and down, told of as it goes, and stopped.
+
+/// An entry as the server lists it.
+fn entry(at: &str, kind: EntryKind, size: u64) -> EntryMeta {
+    EntryMeta {
+        path: at.to_string(),
+        name: at.rsplit('/').next().unwrap_or(at).to_string(),
+        kind,
+        size,
+        etag: None,
+        mime_type: None,
+        modified_at_ms: Some(1_700_000_000_000),
+    }
+}
+
+/// What the directory `at` is listed as.
+fn listed(at: &str, entries: Vec<EntryMeta>) -> Outcome {
+    Outcome::Listed(ListEntriesResponse {
+        path: at.to_string(),
+        entries,
+    })
+}
+
+/// The console on its page of the files, in the directory `at`, with what the server lists
+/// there.
+fn on_files(at: &str, entries: Vec<EntryMeta>) -> App {
+    let mut app = ready();
+    app.tab = Tab::Files;
+    app.at = at.to_string();
+    app.entries = Some(entries);
+    app
+}
+
+/// The names of what the page of the files lists, in the order it lists them.
+fn names(app: &App) -> Vec<&str> {
+    app.entries_listed()
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect()
+}
+
+/// The form of one line that is open.
+fn line(app: &App) -> &Ask {
+    match &app.overlay {
+        Overlay::Ask(ask) => ask,
+        _ => panic!("a line is being asked for: {:?}", app.overlay),
+    }
+}
+
+/// A transfer as it is asked for from a form, before anything has gone over.
+fn going(id: u64, way: Way, host: &str, server: &str, over: bool) -> Transfer {
+    Transfer {
+        id,
+        way,
+        host: host.to_string(),
+        server: server.to_string(),
+        over,
+        total: None,
+        done: 0,
+        how: Stand::Going,
+    }
+}
+
+/// The page of the files opens on the root and lists it. A directory is entered with Enter
+/// and left with Esc or Backspace; `r` has the drive asked again, past what it read before.
+/// What the server says of a directory left meanwhile is not taken.
+#[test]
+fn the_page_of_the_files_lists_a_directory_and_goes_into_it_and_out_of_it() {
+    let mut app = ready();
+    let now = Instant::now();
+    let effects = pressed(&mut app, now, KeyCode::Char('3'));
+    assert_eq!(
+        asked(&effects),
+        [Task::List {
+            at: "/".to_string(),
+            refresh: false
+        }]
+    );
+    assert_eq!(app.tab, Tab::Files);
+    assert_eq!(
+        app.working.as_ref().map(|(_, said)| said.as_str()),
+        Some("读取目录…")
+    );
+    let [reading] = numbers(effects);
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Ok(listed(
+                "/",
+                vec![
+                    entry("/b.txt", EntryKind::File, 2),
+                    entry("/A.txt", EntryKind::File, 1),
+                    entry("/资料", EntryKind::Directory, 0),
+                    entry("/apps", EntryKind::Directory, 0),
+                ],
+            )),
+        },
+        now,
+    );
+    // Directories before files, each by name, the case of a letter not mattering.
+    assert_eq!(names(&app), ["apps", "资料", "A.txt", "b.txt"]);
+    assert!(app.working.is_none());
+
+    // Into the one that is picked.
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    assert_eq!(
+        asked(&effects),
+        [Task::List {
+            at: "/apps".to_string(),
+            refresh: false
+        }]
+    );
+    assert_eq!((app.at.as_str(), app.picked), ("/apps", 0));
+    let [reading] = numbers(effects);
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Ok(listed(
+                "/apps",
+                vec![entry("/apps/x", EntryKind::Directory, 0)],
+            )),
+        },
+        now,
+    );
+    assert_eq!(names(&app), ["x"]);
+
+    // Out of it with Esc; then `r` asks the drive again. The reading asked for on the way
+    // out was still out: its answer is to what was asked before, and is dropped.
+    let effects = pressed(&mut app, now, KeyCode::Esc);
+    assert_eq!(
+        asked(&effects),
+        [Task::List {
+            at: "/".to_string(),
+            refresh: false
+        }]
+    );
+    let [out] = numbers(effects);
+    assert_eq!(app.at, "/");
+    let effects = pressed(&mut app, now, KeyCode::Char('r'));
+    assert_eq!(
+        asked(&effects),
+        [Task::List {
+            at: "/".to_string(),
+            refresh: true
+        }]
+    );
+    let [again] = numbers(effects);
+    app.update(
+        Message::Done {
+            id: out,
+            result: Ok(listed("/", Vec::new())),
+        },
+        now,
+    );
+    assert_eq!(app.entries, None);
+    app.update(
+        Message::Done {
+            id: again,
+            result: Ok(listed("/", vec![entry("/new", EntryKind::Directory, 0)])),
+        },
+        now,
+    );
+    assert_eq!(names(&app), ["new"]);
+
+    // Backspace goes up too. Out of the root there is nowhere to go, and there Esc clears
+    // what was said.
+    pressed(&mut app, now, KeyCode::Enter);
+    let [out] = numbers(pressed(&mut app, now, KeyCode::Backspace));
+    assert_eq!(app.at, "/");
+    app.update(
+        Message::Done {
+            id: out,
+            result: Ok(listed("/", vec![entry("/new", EntryKind::Directory, 0)])),
+        },
+        now,
+    );
+    assert!(pressed(&mut app, now, KeyCode::Backspace).tasks.is_empty());
+    assert!(pressed(&mut app, now, KeyCode::Esc).tasks.is_empty());
+    assert_eq!(app.at, "/");
+
+    // The page is opened again on the directory it was left on, without asking the drive.
+    pressed(&mut app, now, KeyCode::Char('1'));
+    assert_eq!(app.tab, Tab::Overview);
+    let effects = pressed(&mut app, now, KeyCode::Char('3'));
+    assert_eq!(
+        asked(&effects),
+        [Task::List {
+            at: "/".to_string(),
+            refresh: false
+        }]
+    );
+}
+
+/// What is listed is filtered by a word while it is being written, and stays so once that is
+/// done; the pick moves over what is left, and `g` and `G` go to its ends. Esc clears the
+/// word before it does anything else. A page takes no filter that is not a list, and a word
+/// looked for on one page is not looked for on the next.
+#[test]
+fn what_is_listed_is_filtered_by_a_word_and_the_pick_stays_in_what_is_left() {
+    let mut app = on_files(
+        "/",
+        vec![
+            entry("/归档 2024.zip", EntryKind::File, 1),
+            entry("/归档 2025.zip", EntryKind::File, 1),
+            entry("/notes.txt", EntryKind::File, 1),
+            entry("/照片", EntryKind::Directory, 0),
+        ],
+    );
+    let now = Instant::now();
+    // First and last of what is listed.
+    pressed(&mut app, now, KeyCode::Char('G'));
+    assert_eq!(app.picked, 3);
+    assert_eq!(
+        app.picked_entry().map(|entry| entry.name.as_str()),
+        Some("归档 2025.zip")
+    );
+    pressed(&mut app, now, KeyCode::Char('g'));
+    assert_eq!(app.picked, 0);
+
+    // While the word is being written every key is for it: not `d`, not a page, not `q`.
+    pressed(&mut app, now, KeyCode::Char('/'));
+    assert_eq!(
+        app.filter,
+        Some(Filter {
+            word: TextField::default(),
+            writing: true
+        })
+    );
+    write(&mut app, now, "归档");
+    assert_eq!(names(&app), ["归档 2024.zip", "归档 2025.zip"]);
+    write(&mut app, now, "dq3");
+    assert!(names(&app).is_empty());
+    assert_eq!(app.overlay, Overlay::Nothing);
+    assert_eq!(app.tab, Tab::Files);
+    assert!(!app.effects.quit);
+    held(&mut app, now, KeyCode::Char('u'));
+    assert_eq!(
+        app.filter.as_ref().map(|filter| filter.word.value()),
+        Some("")
+    );
+    assert_eq!(names(&app).len(), 4);
+
+    // The case of the word does not matter. Written, the keys are the page's again, and
+    // what is listed stays filtered.
+    write(&mut app, now, "NOTES");
+    assert_eq!(names(&app), ["notes.txt"]);
+    pressed(&mut app, now, KeyCode::Enter);
+    assert!(app.filter.as_ref().is_some_and(|filter| !filter.writing));
+    pressed(&mut app, now, KeyCode::Char('d'));
+    assert_eq!(
+        app.overlay,
+        Overlay::Deleting(Deleting::Entry(entry("/notes.txt", EntryKind::File, 1)))
+    );
+    pressed(&mut app, now, KeyCode::Esc);
+    assert_eq!(app.overlay, Overlay::Nothing);
+    assert_eq!(names(&app), ["notes.txt"]);
+
+    // Over what is left, and round its ends.
+    pressed(&mut app, now, KeyCode::Down);
+    assert_eq!(app.picked, 0);
+    pressed(&mut app, now, KeyCode::Up);
+    assert_eq!(app.picked, 0);
+
+    // Esc clears the word first, and then does what it does.
+    pressed(&mut app, now, KeyCode::Esc);
+    assert!(app.filter.is_none());
+    assert_eq!(names(&app).len(), 4);
+    assert_eq!(
+        app.picked_entry().map(|entry| entry.name.as_str()),
+        Some("照片")
+    );
+
+    // A word begun and left is no filter; nor is one with nothing in it.
+    pressed(&mut app, now, KeyCode::Char('/'));
+    pressed(&mut app, now, KeyCode::Esc);
+    assert!(app.filter.is_none());
+    pressed(&mut app, now, KeyCode::Char('/'));
+    pressed(&mut app, now, KeyCode::Enter);
+    assert!(app.filter.is_none());
+
+    // With more than one left, `g` and `G` go to the first and the last of them.
+    pressed(&mut app, now, KeyCode::Char('/'));
+    write(&mut app, now, "归档");
+    pressed(&mut app, now, KeyCode::Enter);
+    assert_eq!(names(&app), ["归档 2024.zip", "归档 2025.zip"]);
+    pressed(&mut app, now, KeyCode::Char('G'));
+    assert_eq!(app.picked, 1);
+    pressed(&mut app, now, KeyCode::Char('g'));
+    assert_eq!(app.picked, 0);
+    // The word is written again: `/` has the keys go back to it, and Ctrl+U is the word's
+    // then too.
+    pressed(&mut app, now, KeyCode::Char('/'));
+    held(&mut app, now, KeyCode::Char('u'));
+    write(&mut app, now, "2025");
+    assert_eq!(app.tab, Tab::Files);
+    // A row that is not there any more is not picked.
+    assert_eq!(app.picked, 0);
+    assert_eq!(names(&app), ["归档 2025.zip"]);
+    // A page's key goes to the word while it is being written.
+    pressed(&mut app, now, KeyCode::Char('2'));
+    assert_eq!(
+        (
+            app.tab,
+            app.filter.as_ref().map(|filter| filter.word.value())
+        ),
+        (Tab::Files, Some("20252"))
+    );
+    held(&mut app, now, KeyCode::Char('u'));
+    write(&mut app, now, "2025");
+    pressed(&mut app, now, KeyCode::Enter);
+
+    // Opening another page is not looking for the word there.
+    pressed(&mut app, now, KeyCode::Char('2'));
+    assert!(app.filter.is_none());
+    assert_eq!(app.tab, Tab::Mounts);
+
+    // The other pages that are lists are filtered by what is said of their rows.
+    let mut app = on_mounts();
+    app.mounts = vec![mount("/quark", None), mount("/baidu", None)];
+    let now = Instant::now();
+    pressed(&mut app, now, KeyCode::Char('/'));
+    write(&mut app, now, "QUARK");
+    assert_eq!(
+        app.mounts_listed()
+            .iter()
+            .map(|mount| mount.mount_path.as_str())
+            .collect::<Vec<_>>(),
+        ["/quark"]
+    );
+    let mut app = on_secrets(vec![
+        secret("quark-cookie", None),
+        secret("r2-secret", None),
+    ]);
+    pressed(&mut app, now, KeyCode::Char('/'));
+    // By what it is for, too.
+    write(&mut app, now, "R2");
+    assert_eq!(
+        app.secrets_listed()
+            .iter()
+            .map(|secret| secret.key.as_str())
+            .collect::<Vec<_>>(),
+        ["r2-secret"]
+    );
+    let mut app = on_proxies(vec![proxy("corp", true)]);
+    pressed(&mut app, now, KeyCode::Char('/'));
+    write(&mut app, now, "出口");
+    assert_eq!(
+        app.proxies_listed()
+            .iter()
+            .map(|proxy| proxy.id.as_str())
+            .collect::<Vec<_>>(),
+        ["corp"]
+    );
+    write(&mut app, now, "x");
+    assert!(app.proxies_listed().is_empty());
+
+    // A page that is not one list takes no word.
+    for tab in [Tab::Overview, Tab::Logs] {
+        let mut app = ready();
+        app.tab = tab;
+        pressed(&mut app, now, KeyCode::Char('/'));
+        assert!(app.filter.is_none(), "{tab:?}");
+    }
+}
+
+/// A directory is made in the one that is listed, by the name that was written. What will
+/// not do is said before anything is sent; what the server refuses is said in the form, which
+/// stays with what was written to be put right and sent again.
+#[test]
+fn a_directory_is_made_by_the_name_that_was_written() {
+    let mut app = on_files("/", vec![entry("/docs", EntryKind::Directory, 0)]);
+    let now = Instant::now();
+    pressed(&mut app, now, KeyCode::Char('n'));
+    assert_eq!(
+        app.overlay,
+        Overlay::Ask(Ask::new(
+            Asking::Directory {
+                at: "/".to_string()
+            },
+            ""
+        ))
+    );
+    assert_eq!(line(&app).called(), "新建目录");
+    assert_eq!(line(&app).label(), "名称");
+    assert!(line(&app).said(&app.here).starts_with("建在 / 下"));
+
+    // Nothing; the name of something there; a path.
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    assert_eq!(line(&app).wrong.as_deref(), Some("名称还没有填"));
+    write(&mut app, now, "docs");
+    assert!(line(&app).wrong.is_none());
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    assert_eq!(line(&app).wrong.as_deref(), Some("这里已经有叫 docs 的了"));
+    held(&mut app, now, KeyCode::Char('u'));
+    for (written, said) in [
+        ("a/b", "名称里不能有 /，也不能是 . 或 .."),
+        (".", "名称里不能有 /，也不能是 . 或 .."),
+    ] {
+        write(&mut app, now, written);
+        assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+        assert_eq!(line(&app).wrong.as_deref(), Some(said));
+        held(&mut app, now, KeyCode::Char('u'));
+    }
+
+    // Sent as it was written. The form stays while it is on its way, and nothing is sent
+    // twice.
+    write(&mut app, now, "新建 目录");
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    assert_eq!(asked(&effects), [Task::Make("/新建 目录".to_string())]);
+    assert!(line(&app).sent);
+    assert_eq!(
+        app.working.as_ref().map(|(_, said)| said.as_str()),
+        Some("新建目录…")
+    );
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+
+    // Closed meanwhile; once the server says it is made, that is said and the directory is
+    // listed again.
+    pressed(&mut app, now, KeyCode::Esc);
+    assert_eq!(app.overlay, Overlay::Nothing);
+    let [made] = numbers(effects);
+    let effects = app.update(
+        Message::Done {
+            id: made,
+            result: Ok(Outcome::Made("/新建 目录".to_string())),
+        },
+        now,
+    );
+    assert_eq!(
+        noted(&app),
+        Some((String::new(), "已建目录 新建 目录".to_string(), false))
+    );
+    assert_eq!(
+        asked(&effects),
+        [Task::List {
+            at: "/".to_string(),
+            refresh: false
+        }]
+    );
+
+    // What the server refuses is said in the form it was sent from, which stays.
+    pressed(&mut app, now, KeyCode::Char('n'));
+    write(&mut app, now, "elsewhere");
+    let [made] = numbers(pressed(&mut app, now, KeyCode::Enter));
+    let refused = |status: StatusCode, message: &str| {
+        ClientError::Refused(Refused {
+            status,
+            code: None,
+            message: message.to_string(),
+        })
+    };
+    app.update(
+        Message::Done {
+            id: made,
+            result: Err(refused(StatusCode::FORBIDDEN, "root cannot be changed")),
+        },
+        now,
+    );
+    assert!(!line(&app).sent);
+    assert_eq!(
+        line(&app).wrong.as_deref(),
+        Some("没有权限（挂载根目录不能动，或者存储源只读）")
+    );
+    assert_eq!(line(&app).text.value(), "elsewhere");
+    assert_eq!(
+        noted(&app),
+        Some((
+            "新建目录".to_string(),
+            "没有权限（挂载根目录不能动，或者存储源只读）".to_string(),
+            true
+        ))
+    );
+    assert!(app.note.as_ref().is_some_and(|note| note.until.is_none()));
+
+    // Put right: nothing is said any more, what failed is not said either, and it is sent
+    // again.
+    write(&mut app, now, "2");
+    assert!(line(&app).wrong.is_none());
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    assert_eq!(asked(&effects), [Task::Make("/elsewhere2".to_string())]);
+    assert!(app.note.is_none());
+
+    // A form of another thing, opened since, is left alone by what is said of it.
+    pressed(&mut app, now, KeyCode::Esc);
+    pressed(&mut app, now, KeyCode::Char('u'));
+    let [made] = numbers(effects);
+    app.update(
+        Message::Done {
+            id: made,
+            result: Err(refused(
+                StatusCode::CONFLICT,
+                "entry already exists: /elsewhere2",
+            )),
+        },
+        now,
+    );
+    assert!(matches!(
+        &app.overlay,
+        Overlay::Ask(Ask {
+            asking: Asking::Upload { .. },
+            sent: false,
+            wrong: None,
+            ..
+        })
+    ));
+    assert_eq!(
+        noted(&app),
+        Some((
+            "新建目录".to_string(),
+            "目标已经存在，或者与已有的目录同名".to_string(),
+            true
+        ))
+    );
+}
+
+/// An entry is renamed, and copied beside itself, by the name that was written: in the
+/// directory it is in, whichever is picked.
+#[test]
+fn an_entry_is_renamed_and_copied_beside_itself() {
+    let mut app = on_files(
+        "/docs",
+        vec![
+            entry("/docs/报告 v1.docx", EntryKind::File, 1),
+            entry("/docs/notes.txt", EntryKind::File, 1),
+        ],
+    );
+    let now = Instant::now();
+    // Files come by their names as they are spelled, which puts the one in Latin letters
+    // first; the report is the second.
+    pressed(&mut app, now, KeyCode::Down);
+    pressed(&mut app, now, KeyCode::Char('e'));
+    assert_eq!(
+        app.overlay,
+        Overlay::Ask(Ask::new(
+            Asking::Rename {
+                entry: entry("/docs/报告 v1.docx", EntryKind::File, 1)
+            },
+            "报告 v1.docx"
+        ))
+    );
+    assert_eq!(line(&app).label(), "新名称");
+    // The name it has is no new name; nor is the name of something there.
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    assert_eq!(line(&app).wrong.as_deref(), Some("名字还是原来的"));
+    held(&mut app, now, KeyCode::Char('u'));
+    write(&mut app, now, "notes.txt");
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    assert_eq!(
+        line(&app).wrong.as_deref(),
+        Some("这里已经有叫 notes.txt 的了")
+    );
+
+    // Sent: from where it is, to where it is, under the new name.
+    held(&mut app, now, KeyCode::Char('u'));
+    write(&mut app, now, "报告 v2.docx");
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    assert_eq!(
+        asked(&effects),
+        [Task::Rename(
+            "/docs/报告 v1.docx".to_string(),
+            "/docs/报告 v2.docx".to_string()
+        )]
+    );
+    assert_eq!(
+        app.working.as_ref().map(|(_, said)| said.as_str()),
+        Some("改名…")
+    );
+    let [renamed] = numbers(effects);
+    let effects = app.update(
+        Message::Done {
+            id: renamed,
+            result: Ok(Outcome::Renamed("/docs/报告 v2.docx".to_string())),
+        },
+        now,
+    );
+    assert_eq!(app.overlay, Overlay::Nothing);
+    assert_eq!(
+        noted(&app),
+        Some((String::new(), "已改名为 报告 v2.docx".to_string(), false))
+    );
+    assert_eq!(
+        asked(&effects),
+        [Task::List {
+            at: "/docs".to_string(),
+            refresh: false
+        }]
+    );
+
+    // The directory is listed again: what was asked for is not picked until it is.
+    assert!(app.entries.is_none());
+    assert!(pressed(&mut app, now, KeyCode::Char('c')).tasks.is_empty());
+    assert_eq!(app.overlay, Overlay::Nothing);
+    let [reading] = numbers(effects);
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Ok(listed(
+                "/docs",
+                vec![
+                    entry("/docs/notes.txt", EntryKind::File, 1),
+                    entry("/docs/报告 v2.docx", EntryKind::File, 1),
+                ],
+            )),
+        },
+        now,
+    );
+    assert_eq!(app.picked, 0);
+
+    // A copy of the one that is picked, under a name of its own.
+    pressed(&mut app, now, KeyCode::Down);
+    pressed(&mut app, now, KeyCode::Char('c'));
+    assert_eq!(
+        app.overlay,
+        Overlay::Ask(Ask::new(
+            Asking::Copy {
+                entry: entry("/docs/报告 v2.docx", EntryKind::File, 1)
+            },
+            "报告 v2 副本.docx"
+        ))
+    );
+    assert_eq!(line(&app).label(), "副本的名称");
+    // It is not said yet that there is something of the name that is written.
+    assert!(line(&app).wrong.is_none());
+    let [copied] = numbers(pressed(&mut app, now, KeyCode::Enter));
+    let effects = app.update(
+        Message::Done {
+            id: copied,
+            result: Ok(Outcome::Copied("/docs/报告 v2 副本.docx".to_string())),
+        },
+        now,
+    );
+    assert_eq!(
+        noted(&app),
+        Some((
+            String::new(),
+            "已复制为 报告 v2 副本.docx".to_string(),
+            false
+        ))
+    );
+    assert_eq!(asked(&effects).len(), 1);
+    let [reading] = numbers(effects);
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Ok(listed(
+                "/docs",
+                vec![
+                    entry("/docs/notes.txt", EntryKind::File, 1),
+                    entry("/docs/报告 v2.docx", EntryKind::File, 1),
+                    entry("/docs/报告 v2 副本.docx", EntryKind::File, 1),
+                ],
+            )),
+        },
+        now,
+    );
+    assert_eq!(app.picked, 0);
+    assert_eq!(
+        app.picked_entry().map(|entry| entry.name.as_str()),
+        Some("notes.txt")
+    );
+
+    // A directory is copied under a name of its own too, and with nothing picked nothing
+    // is asked for.
+    // A directory is copied under a name of its own too; where that name is taken, it is
+    // said.
+    app.entries = Some(vec![
+        entry("/docs/资料", EntryKind::Directory, 0),
+        entry("/docs/资料 副本", EntryKind::Directory, 0),
+    ]);
+    app.update(Message::Redraw, now);
+    pressed(&mut app, now, KeyCode::Char('c'));
+    assert_eq!(line(&app).text.value(), "资料 副本");
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    assert_eq!(
+        line(&app).wrong.as_deref(),
+        Some("这里已经有叫 资料 副本 的了")
+    );
+    pressed(&mut app, now, KeyCode::Esc);
+    app.entries = Some(Vec::new());
+    app.update(Message::Redraw, now);
+    for code in [KeyCode::Char('e'), KeyCode::Char('c')] {
+        pressed(&mut app, now, code);
+        assert_eq!(app.overlay, Overlay::Nothing);
+    }
+}
+
+/// An entry is taken away by `d` and then Enter, a directory with what is in it. Once it is
+/// gone the directory is listed again; what the server says no to stays said until Esc.
+#[test]
+fn an_entry_is_taken_away_only_once_enter_is_pressed_after_d() {
+    let mut app = on_files(
+        "/",
+        vec![
+            entry("/gone", EntryKind::Directory, 0),
+            entry("/kept.txt", EntryKind::File, 1),
+        ],
+    );
+    let now = Instant::now();
+    pressed(&mut app, now, KeyCode::Down);
+    pressed(&mut app, now, KeyCode::Char('d'));
+    assert_eq!(
+        app.overlay,
+        Overlay::Deleting(Deleting::Entry(entry("/kept.txt", EntryKind::File, 1)))
+    );
+    assert!(pressed(&mut app, now, KeyCode::Esc).tasks.is_empty());
+    assert_eq!(app.overlay, Overlay::Nothing);
+
+    pressed(&mut app, now, KeyCode::Char('g'));
+    pressed(&mut app, now, KeyCode::Char('d'));
+    let Overlay::Deleting(deleting) = &app.overlay else {
+        panic!("{:?}", app.overlay);
+    };
+    assert_eq!(
+        (deleting.called(), deleting.named()),
+        ("目录", "/gone".to_string())
+    );
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    assert_eq!(asked(&effects), [Task::Remove("/gone".to_string())]);
+    assert_eq!(app.overlay, Overlay::Nothing);
+    assert_eq!(
+        app.working.as_ref().map(|(_, said)| said.as_str()),
+        Some("删除目录…")
+    );
+    let [gone] = numbers(effects);
+    let effects = app.update(
+        Message::Done {
+            id: gone,
+            result: Ok(Outcome::Removed("/gone".to_string())),
+        },
+        now,
+    );
+    assert_eq!(
+        noted(&app),
+        Some((String::new(), "已删除 gone".to_string(), false))
+    );
+    assert_eq!(
+        asked(&effects),
+        [Task::List {
+            at: "/".to_string(),
+            refresh: false
+        }]
+    );
+    assert!(app.deleting.is_none());
+
+    // The gateway says it is not there: in the words of the console, and until Esc.
+    let [reading] = numbers(effects);
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Ok(listed("/", vec![entry("/kept.txt", EntryKind::File, 1)])),
+        },
+        now,
+    );
+    pressed(&mut app, now, KeyCode::Char('d'));
+    let [gone] = numbers(pressed(&mut app, now, KeyCode::Enter));
+    app.update(
+        Message::Done {
+            id: gone,
+            result: Err(ClientError::Refused(Refused {
+                status: StatusCode::NOT_FOUND,
+                code: Some("VFS_NOT_FOUND".to_string()),
+                message: "entry not found: /kept.txt".to_string(),
+            })),
+        },
+        now,
+    );
+    assert_eq!(
+        noted(&app),
+        Some((
+            "删除".to_string(),
+            "路径不存在：它已经不在了，或者那个位置没有挂载".to_string(),
+            true
+        ))
+    );
+    assert!(app.note.as_ref().is_some_and(|note| note.until.is_none()));
+    assert!(app.deleting.is_none());
+
+    // With nothing listed, there is nothing to take away.
+    app.entries = Some(Vec::new());
+    app.update(Message::Redraw, now);
+    pressed(&mut app, now, KeyCode::Char('d'));
+    assert_eq!(app.overlay, Overlay::Nothing);
+}
+
+/// A file of this host is carried up into the directory that is listed, from the path as it
+/// was written. One goes at a time and the rest wait; how far it is is taken as it goes, and
+/// what came of it is said. A file the drive already has is written over only once that is
+/// said.
+#[test]
+fn a_file_is_carried_up_as_it_was_written_and_one_goes_at_a_time() {
+    let mut app = on_files("/", vec![entry("/docs", EntryKind::Directory, 0)]);
+    let now = Instant::now();
+    pressed(&mut app, now, KeyCode::Char('u'));
+    assert_eq!(
+        app.overlay,
+        Overlay::Ask(Ask::new(
+            Asking::Upload {
+                at: "/".to_string()
+            },
+            ""
+        ))
+    );
+    assert_eq!(
+        (line(&app).called(), line(&app).label()),
+        ("上传", "本地文件")
+    );
+    assert!(line(&app)
+        .said("/home/someone")
+        .contains("相对路径从 /home/someone 算"));
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    assert_eq!(line(&app).wrong.as_deref(), Some("本地文件还没有填"));
+    write(&mut app, now, "./");
+    assert!(pressed(&mut app, now, KeyCode::Enter).tasks.is_empty());
+    assert_eq!(
+        line(&app).wrong.as_deref(),
+        Some("看不出是哪个文件：路径的末尾要是它的名字")
+    );
+
+    // Carried from where it was said, to the directory that is listed. Its number follows
+    // those of the first question and of the overview's readings.
+    write(&mut app, now, "a.bin");
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    let first = going(4, Way::Up, "./a.bin", "/a.bin", false);
+    assert_eq!(effects.start, Some(first.clone()));
+    assert!(effects.tasks.is_empty());
+    assert_eq!(app.overlay, Overlay::Nothing);
+    assert_eq!(app.transfers.as_slice(), std::slice::from_ref(&first));
+    assert!(app.carrying());
+
+    // A second waits its turn.
+    pressed(&mut app, now, KeyCode::Char('u'));
+    write(&mut app, now, "/elsewhere/b.bin");
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    assert!(effects.start.is_none());
+    let second = Transfer {
+        id: 5,
+        way: Way::Up,
+        host: "/elsewhere/b.bin".to_string(),
+        server: "/b.bin".to_string(),
+        over: false,
+        total: None,
+        done: 0,
+        how: Stand::Waiting,
+    };
+    assert_eq!(app.transfers, [first, second]);
+
+    // How far it is, as it goes; of a transfer the console does not know, nothing.
+    app.update(
+        Message::Transfer {
+            id: 4,
+            told: Told::Moved {
+                done: 3 << 20,
+                total: Some(10 << 20),
+            },
+        },
+        now,
+    );
+    assert_eq!(
+        (app.transfers[0].done, app.transfers[0].total),
+        (3 << 20, Some(10 << 20))
+    );
+    assert_eq!(app.transfers[0].percent(), Some(30));
+    app.update(
+        Message::Transfer {
+            id: 9,
+            told: Told::Moved {
+                done: 9 << 20,
+                total: Some(10 << 20),
+            },
+        },
+        now,
+    );
+    assert_eq!(app.transfers[0].done, 3 << 20);
+
+    // There: said, written down, the directory listed again, and the next one goes.
+    let effects = app.update(
+        Message::Transfer {
+            id: 4,
+            told: Told::Ended(Ok(())),
+        },
+        now,
+    );
+    assert_eq!(app.transfers[0].how, Stand::Ended(Came::Well));
+    assert_eq!(
+        noted(&app),
+        Some((String::new(), "已上传 a.bin".to_string(), false))
+    );
+    // The next one goes, so nothing is let go of yet.
+    app.update(Message::Tick, now + FLASH);
+    assert_eq!(app.transfers.len(), 2);
+    assert!(app.logs.read().contains(&"已上传 a.bin".to_string()));
+    assert_eq!(
+        asked(&effects),
+        [Task::List {
+            at: "/".to_string(),
+            refresh: false
+        }]
+    );
+    assert_eq!(
+        effects.start,
+        Some(going(5, Way::Up, "/elsewhere/b.bin", "/b.bin", false))
+    );
+
+    // The one that goes is stopped with Ctrl+X, wherever the user is; nothing else starts
+    // until it has stopped.
+    let effects = held(&mut app, now, KeyCode::Char('x'));
+    assert!(effects.stop);
+    assert_eq!(
+        noted(&app),
+        Some((String::new(), "正在取消传输…".to_string(), false))
+    );
+    let effects = app.update(
+        Message::Transfer {
+            id: 5,
+            told: Told::Ended(Err(Fault::Stopped)),
+        },
+        now,
+    );
+    assert!(effects.start.is_none() && !effects.stop);
+    assert_eq!(app.transfers[1].how, Stand::Ended(Came::Stopped));
+    assert_eq!(
+        noted(&app),
+        Some((String::new(), "已取消上传 b.bin".to_string(), false))
+    );
+    assert!(!held(&mut app, now, KeyCode::Char('x')).stop);
+    // Out of the root, Esc clears what was said, as it does everywhere; Backspace does
+    // nothing.
+    assert!(app.note.is_some());
+    assert!(pressed(&mut app, now, KeyCode::Backspace).tasks.is_empty());
+    assert!(app.note.is_some());
+    assert!(pressed(&mut app, now, KeyCode::Esc).tasks.is_empty());
+    assert!(app.note.is_none());
+    // What came of them is shown as long as the note of it is: then the panel goes, and
+    // the log keeps them.
+    assert_eq!(app.transfers.len(), 2);
+    app.update(Message::Tick, now + FLASH);
+    assert!(app.transfers.is_empty());
+    assert!(app.logs.read().contains(&"已上传 a.bin".to_string()));
+
+    // Leaving while one goes stops it, so that nothing is left half done.
+    pressed(&mut app, now, KeyCode::Char('u'));
+    write(&mut app, now, "./c.bin");
+    assert!(pressed(&mut app, now, KeyCode::Enter).start.is_some());
+    let effects = pressed(&mut app, now, KeyCode::Char('q'));
+    assert!(effects.quit && effects.stop);
+
+    // A file the drive already has is written over only once that is said: the first Enter
+    // says there is one, the second sends it.
+    let mut app = on_files("/", vec![entry("/a.bin", EntryKind::File, 1)]);
+    pressed(&mut app, now, KeyCode::Char('u'));
+    write(&mut app, now, "./a.bin");
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    assert!(effects.start.is_none() && effects.tasks.is_empty());
+    assert!(line(&app).over);
+    assert_eq!(
+        line(&app).wrong.as_deref(),
+        Some("服务端上已经有 a.bin 了：再按 Enter 覆盖，或者换个名字")
+    );
+    assert_eq!(
+        pressed(&mut app, now, KeyCode::Enter).start,
+        Some(going(4, Way::Up, "./a.bin", "/a.bin", true))
+    );
+    // Another name is not writing over it.
+    let mut app = on_files("/", vec![entry("/a.bin", EntryKind::File, 1)]);
+    pressed(&mut app, now, KeyCode::Char('u'));
+    write(&mut app, now, "./a.bin");
+    pressed(&mut app, now, KeyCode::Enter);
+    write(&mut app, now, "2");
+    assert!(!line(&app).over);
+    assert!(line(&app).wrong.is_none());
+    assert_eq!(
+        pressed(&mut app, now, KeyCode::Enter).start,
+        Some(going(4, Way::Up, "./a.bin2", "/a.bin2", false))
+    );
+}
+
+/// A file of the server's is carried down to where it was written on this host; a directory
+/// is not. Where a file is already, the form opens again and says so: Enter has to say a
+/// second time that it is written over. What goes wrong is said until Esc and written down.
+#[test]
+fn a_file_is_carried_down_to_where_it_was_written() {
+    // In a directory that has one above it.
+    let mut app = on_files(
+        "/disk",
+        vec![
+            entry("/disk/docs", EntryKind::Directory, 0),
+            entry("/disk/a.bin", EntryKind::File, 10 << 20),
+        ],
+    );
+    let now = Instant::now();
+    // A directory is not written to this host.
+    pressed(&mut app, now, KeyCode::Char('s'));
+    assert_eq!(app.overlay, Overlay::Nothing);
+
+    pressed(&mut app, now, KeyCode::Down);
+    pressed(&mut app, now, KeyCode::Char('s'));
+    assert_eq!(
+        app.overlay,
+        Overlay::Ask(Ask::new(
+            Asking::Download {
+                entry: entry("/disk/a.bin", EntryKind::File, 10 << 20)
+            },
+            "./a.bin"
+        ))
+    );
+    assert_eq!(line(&app).label(), "保存到");
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    assert_eq!(
+        effects.start,
+        Some(going(4, Way::Down, "./a.bin", "/disk/a.bin", false))
+    );
+    assert_eq!(app.overlay, Overlay::Nothing);
+    assert_eq!(app.asked.len(), 1);
+
+    // There is a file where it would be written: it never started, and the form opens again.
+    let effects = app.update(
+        Message::Transfer {
+            id: 4,
+            told: Told::Ended(Err(Fault::There)),
+        },
+        now,
+    );
+    assert!(effects.start.is_none() && app.transfers.is_empty() && app.asked.is_empty());
+    assert!(line(&app).over);
+    assert_eq!(
+        line(&app).wrong.as_deref(),
+        Some("这里已经有这个文件了：再按 Enter 覆盖，或者换个名字")
+    );
+    assert_eq!(line(&app).text.value(), "./a.bin");
+    // Enter says so.
+    assert_eq!(
+        pressed(&mut app, now, KeyCode::Enter).start,
+        Some(going(5, Way::Down, "./a.bin", "/disk/a.bin", true))
+    );
+
+    // Another name is not writing over it.
+    app.update(
+        Message::Transfer {
+            id: 5,
+            told: Told::Ended(Err(Fault::There)),
+        },
+        now,
+    );
+    write(&mut app, now, "2");
+    assert!(!line(&app).over);
+    assert!(line(&app).wrong.is_none());
+    let effects = pressed(&mut app, now, KeyCode::Enter);
+    assert_eq!(
+        effects.start,
+        Some(going(6, Way::Down, "./a.bin2", "/disk/a.bin", false))
+    );
+    assert!(effects.tasks.is_empty());
+
+    // Down, how far it is is said without a total until the server says one.
+    app.update(
+        Message::Transfer {
+            id: 6,
+            told: Told::Moved {
+                done: 5 << 20,
+                total: None,
+            },
+        },
+        now,
+    );
+    assert_eq!(
+        (app.transfers[0].done, app.transfers[0].total),
+        (5 << 20, None)
+    );
+    // Whole: said and written down. Nothing in the directory changed: it is not listed
+    // again.
+    let effects = app.update(
+        Message::Transfer {
+            id: 6,
+            told: Told::Ended(Ok(())),
+        },
+        now,
+    );
+    assert_eq!(
+        noted(&app),
+        Some((String::new(), "已下载 a.bin".to_string(), false))
+    );
+    assert!(effects.tasks.is_empty());
+    assert!(app.logs.read().contains(&"已下载 a.bin".to_string()));
+
+    // What went wrong, on this host or at the server: said until Esc, and written down.
+    let refused = |status: StatusCode, message: &str| {
+        Fault::Server(ClientError::Refused(Refused {
+            status,
+            code: None,
+            message: message.to_string(),
+        }))
+    };
+    for (fault, said) in [
+        (
+            Fault::Local("打不开 ./a.bin：No such file or directory".to_string()),
+            "没法下载 a.bin：打不开 ./a.bin：No such file or directory",
+        ),
+        (
+            refused(StatusCode::NOT_IMPLEMENTED, "not supported"),
+            "没法下载 a.bin：存储源不支持这个操作",
+        ),
+        (
+            refused(StatusCode::BAD_GATEWAY, "drive is busy\nand more"),
+            "没法下载 a.bin：存储源出错（drive is busy）",
+        ),
+        (
+            refused(StatusCode::LOCKED, "locked by another client"),
+            "没法下载 a.bin：目标正被别的 WebDAV 客户端锁着",
+        ),
+        (
+            Fault::Server(ClientError::Connect("connection refused".to_string())),
+            "没法下载 a.bin：failed to connect to x-disk server: connection refused",
+        ),
+    ] {
+        app.transfers = vec![going(7, Way::Down, "./a.bin", "/disk/a.bin", false)];
+        app.update(
+            Message::Transfer {
+                id: 7,
+                told: Told::Ended(Err(fault.clone())),
+            },
+            now,
+        );
+        assert_eq!(
+            app.transfers[0].how,
+            Stand::Ended(Came::Badly(fault)),
+            "{said}"
+        );
+        assert_eq!(
+            noted(&app),
+            Some((String::new(), said.to_string(), true)),
+            "{said}"
+        );
+        assert!(app.note.as_ref().is_some_and(|note| note.until.is_none()));
+        assert!(app.logs.read().contains(&format!("失败：{said}")));
+        // Said until Esc; on the page of the files, Esc clears it before it does anything
+        // else, such as going to the directory above.
+        pressed(&mut app, now, KeyCode::Down);
+        assert!(app.note.is_some());
+        assert!(pressed(&mut app, now, KeyCode::Esc).tasks.is_empty());
+        assert!(app.note.is_none());
+        assert_eq!(app.at, "/disk");
+    }
+
+    // The gateway turning the console away is about the token: nothing is carried any more.
+    app.transfers = vec![going(8, Way::Down, "./a.bin", "/disk/a.bin", false)];
+    let effects = app.update(
+        Message::Transfer {
+            id: 8,
+            told: Told::Ended(Err(Fault::Server(refused_token()))),
+        },
+        now,
+    );
+    assert_eq!(app.screen, Screen::Connect);
+    assert!(app.transfers.is_empty() && app.asked.is_empty());
+    assert!(effects.stop);
+}
+
+/// What the gateway says no to, of a change made to what a drive holds, is said in words of
+/// the console by the status it answered with (`vfs-semantics.md`, section 3); of a drive
+/// that went wrong, with the first line of what the gateway said of it. What is said of a
+/// status that is none of these is the gateway's own.
+#[test]
+fn what_the_gateway_refuses_of_a_change_to_a_drive_s_files_is_said_in_words_of_the_console() {
+    let said = |status: StatusCode, message: &str| {
+        files_refused(&Refused {
+            status,
+            code: None,
+            message: message.to_string(),
+        })
+    };
+    for (status, expected) in [
+        (
+            StatusCode::FORBIDDEN,
+            "没有权限（挂载根目录不能动，或者存储源只读）",
+        ),
+        (
+            StatusCode::NOT_FOUND,
+            "路径不存在：它已经不在了，或者那个位置没有挂载",
+        ),
+        (StatusCode::CONFLICT, "目标已经存在，或者与已有的目录同名"),
+        (StatusCode::PRECONDITION_FAILED, "目标已经存在"),
+        (StatusCode::LOCKED, "目标正被别的 WebDAV 客户端锁着"),
+        (StatusCode::NOT_IMPLEMENTED, "存储源不支持这个操作"),
+    ] {
+        assert_eq!(
+            said(status, "whatever the gateway says").as_deref(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        said(StatusCode::BAD_GATEWAY, "drive is busy\nand more").as_deref(),
+        Some("存储源出错（drive is busy）")
+    );
+    // A long account is cut, to its first line.
+    assert_eq!(
+        said(
+            StatusCode::BAD_GATEWAY,
+            &format!("{}{}", "x".repeat(300), "\nsecond line")
+        ),
+        Some("存储源出错（{}）".replace("{}", &"x".repeat(160)))
+    );
+    assert_eq!(
+        said(StatusCode::BAD_GATEWAY, "").as_deref(),
+        Some("存储源出错")
+    );
+    assert_eq!(said(StatusCode::INTERNAL_SERVER_ERROR, "boom"), None);
+}
+
+/// A reading of a directory that fails is said for a while and written down: of a directory
+/// the gateway has not got, in the words of the console, for the gateway names it as the
+/// drive does. `r` asks again.
+#[test]
+fn a_reading_of_a_directory_that_fails_is_said_for_a_while() {
+    let mut app = on_files("/", Vec::new());
+    let now = Instant::now();
+    let [reading] = numbers(pressed(&mut app, now, KeyCode::Char('r')));
+    app.update(
+        Message::Done {
+            id: reading,
+            result: Err(ClientError::Refused(Refused {
+                status: StatusCode::NOT_FOUND,
+                code: Some("VFS_NOT_FOUND".to_string()),
+                message: "entry not found: /nope".to_string(),
+            })),
+        },
+        now,
+    );
+    assert_eq!(
+        noted(&app),
+        Some((
+            "读取目录".to_string(),
+            "没有这个目录：它已经不在了，或者它所在的挂载没有了".to_string(),
+            true
+        ))
+    );
+    assert!(app.note.as_ref().is_some_and(|note| note.until.is_some()));
+    assert!(app.logs.read().contains(
+        &"失败：读取目录：没有这个目录：它已经不在了，或者它所在的挂载没有了".to_string()
+    ));
+    // What is said of it goes away on its own; that it is not being read any more stays.
+    assert!(app.unreadable);
+    app.update(Message::Tick, now + FLASH);
+    assert!(app.note.is_none());
+    assert!(app.unreadable);
+    // Still in the directory that could not be read: `r` asks for it again, and it is being
+    // read once more.
+    assert_eq!(
+        asked(&app.update(Message::Redraw, now)).as_slice(),
+        [].as_slice()
+    );
+    assert!(app.unreadable);
+    let effects = pressed(&mut app, now, KeyCode::Char('r'));
+    assert_eq!(
+        asked(&effects),
+        [Task::List {
+            at: "/".to_string(),
+            refresh: true
+        }]
+    );
+    assert!(!app.unreadable);
 }

@@ -6,17 +6,19 @@ use ratatui::Terminal;
 use serde_json::json;
 use x_disk_drivers::builtin_driver_schema_descriptors;
 use x_disk_spec::{
-    BlockCacheStats, CredentialState, CredentialStatus, DatabaseKind, DriverKind, HealthResponse,
-    LocalMountState, LocalMountStatus, LocalMountVia, MetricsSnapshot, MountInfo,
-    ProxyListResponse, ProxyProtocol, ProxySummary, ResourceUsage, SecretListResponse,
+    BlockCacheStats, CredentialState, CredentialStatus, DatabaseKind, DriverKind, EntryKind,
+    EntryMeta, HealthResponse, LocalMountState, LocalMountStatus, LocalMountVia, MetricsSnapshot,
+    MountInfo, ProxyListResponse, ProxyProtocol, ProxySummary, ResourceUsage, SecretListResponse,
     SecretSummary,
 };
 
 use super::*;
 use crate::tui::app::{
-    tag, Deleting, Existing, HostForm, KeptForm, MountForm, Picking, Sheet, Stream,
+    tag, Ask, Asking, Deleting, Existing, Filter, HostForm, KeptForm, MountForm, Picking, Sheet,
+    Stream,
 };
 use crate::tui::form::Form;
+use crate::tui::transfer::{Came, Fault, Stand, Transfer, Way};
 
 /// What the console draws on a terminal of the given size, a string a line.
 fn drawn(app: &App, width: u16, height: u16) -> Vec<String> {
@@ -155,6 +157,7 @@ fn every_screen_draws_on_a_small_terminal_and_on_an_ordinary_one() {
             for (key, page) in [
                 ("1 总览", Tab::Overview),
                 ("2 挂载", Tab::Mounts),
+                ("3 文件", Tab::Files),
                 ("4 密钥", Tab::Secrets),
                 ("5 代理", Tab::Proxies),
                 ("6 日志", Tab::Logs),
@@ -429,9 +432,7 @@ fn the_help_says_what_there_is_to_press() {
     assert!(said.contains("帮助"), "{said}");
     assert!(said.contains("Ctrl+R"), "{said}");
     assert!(said.contains("退出"), "{said}");
-    // The pages there are said to be opened by digits; which digit opens what, the row of
-    // the pages says, for a key is still missing in between.
-    assert!(said.contains("数字, Tab, 左右键"), "{said}");
+    assert!(said.contains("1-6, Tab, 左右键"), "{said}");
 
     app.tab = Tab::Mounts;
     let said = joined(&drawn(&app, 80, 24));
@@ -1031,8 +1032,10 @@ fn the_overview_marks_the_row_that_is_picked() {
 }
 
 /// What the bottom row says of each page fits the smallest terminal, how to leave at its end.
-/// On an ordinary one all of it is there; where it does not fit, what is the page's own stays
-/// and the general gives way.
+/// On an ordinary one all of it is there, but for the page of the files, which has more to
+/// say than a row has room; on a wide one all of it is. Where it does not fit, what is the
+/// page's own stays and the general gives way. While the word of the filter is being written
+/// the row says what to press, for every key goes to the word then.
 #[test]
 fn what_the_bottom_row_says_fits_the_smallest_terminal() {
     let mut app = ready();
@@ -1041,15 +1044,57 @@ fn what_the_bottom_row_says_fits_the_smallest_terminal() {
         app.tab = tab;
         let last = drawn(&app, 60, 20).pop().expect("a row");
         assert!(last.ends_with("q 退出"), "{tab:?}: {last}");
-        let last = drawn(&app, 80, 24).pop().expect("a row");
+        let last = drawn(&app, 150, 40).pop().expect("a row");
         for hint in tab.hints() {
-            assert!(last.contains(&hint), "{tab:?} at 80: {last}");
+            assert!(last.contains(&hint), "{tab:?} at 150: {last}");
+        }
+        if tab != Tab::Files {
+            let last = drawn(&app, 80, 24).pop().expect("a row");
+            for hint in tab.hints() {
+                assert!(last.contains(&hint), "{tab:?} at 80: {last}");
+            }
         }
     }
+    // The page of the files says first what is done most: the rest is in the help.
+    app.tab = Tab::Files;
+    let last = drawn(&app, 80, 24).pop().expect("a row");
+    for hint in [
+        "↑↓ 选择",
+        "Enter 进入",
+        "Backspace 上级",
+        "/ 过滤",
+        "u 上传",
+        "s 下载",
+        "d 删除",
+    ] {
+        assert!(last.contains(hint), "{last}");
+    }
+    assert!(last.ends_with("q 退出"), "{last}");
+    // On the smallest one there is room for how to move, to leave a directory, to filter,
+    // and to leave.
+    let last = drawn(&app, 60, 20).pop().expect("a row");
+    for hint in ["↑↓ 选择", "Enter 进入", "Backspace 上级", "/ 过滤"] {
+        assert!(last.contains(hint), "{last}");
+    }
+    assert!(last.ends_with("q 退出"), "{last}");
     app.tab = Tab::Mounts;
     let last = drawn(&app, 60, 20).pop().expect("a row");
     assert!(last.contains("a 新增") && last.contains("d 删除"), "{last}");
     assert!(!last.contains("页签") && !last.contains("帮助"), "{last}");
+
+    // While the word of the filter is being written, that is what the row says is going on.
+    for tab in [Tab::Mounts, Tab::Files, Tab::Secrets, Tab::Proxies] {
+        app.tab = tab;
+        app.filter = Some(Filter {
+            word: TextField::new("ab", false),
+            writing: true,
+        });
+        let last = drawn(&app, 60, 20).pop().expect("a row");
+        assert!(
+            last.contains("Enter 完成过滤") && last.contains("Esc 清除过滤"),
+            "{tab:?}: {last}"
+        );
+    }
 }
 
 // The pages of the secrets and the proxies, and what is open over them.
@@ -1566,4 +1611,620 @@ fn taking_away_a_secret_or_a_proxy_is_asked_about_by_name() {
             );
         }
     }
+}
+
+// The page of the files: what is in a directory, what is asked for over it, and what is on
+// its way; and the filter, said in the title of every page that is a list.
+
+/// An entry as the server lists it, changed at the epoch of these tests.
+fn entry(at: &str, kind: EntryKind, size: u64) -> EntryMeta {
+    EntryMeta {
+        path: at.to_string(),
+        name: at.rsplit('/').next().unwrap_or(at).to_string(),
+        kind,
+        size,
+        etag: None,
+        mime_type: None,
+        modified_at_ms: Some(1_700_000_000_000),
+    }
+}
+
+/// A transfer as the console keeps it: a file of ten mebibytes, three of them gone over.
+fn carried(id: u64, way: Way, how: Stand) -> Transfer {
+    Transfer {
+        id,
+        way,
+        host: "./big.iso".to_string(),
+        server: "/docs/big.iso".to_string(),
+        over: false,
+        total: Some(10 << 20),
+        done: 3 << 20,
+        how,
+    }
+}
+
+/// The console on its page of the files, in `/docs`.
+fn on_files() -> App {
+    let mut app = ready();
+    app.tab = Tab::Files;
+    app.at = "/docs".to_string();
+    app
+}
+
+/// What is drawn, each letter with the colour it is drawn in.
+fn inked(app: &App, width: u16, height: u16) -> Vec<Vec<(char, Color)>> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| draw(app, frame)).unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(width as usize)
+        .map(|row| {
+            let mut letters = Vec::new();
+            // The cells a character two cells wide covers say nothing of their own.
+            let mut covered = 0u16;
+            for cell in row {
+                if covered == 0 {
+                    letters.push((cell.symbol().chars().next().unwrap_or(' '), cell.fg));
+                }
+                covered = covered.max(cell.cell_width()).saturating_sub(1);
+            }
+            letters
+        })
+        .collect()
+}
+
+/// The colour `text` is drawn in, where it is on the screen.
+fn ink(app: &App, width: u16, height: u16, text: &str) -> Color {
+    let wanted: Vec<char> = text.chars().collect();
+    inked(app, width, height)
+        .iter()
+        .find_map(|row| {
+            row.windows(wanted.len()).find_map(|part| {
+                part.iter()
+                    .map(|(letter, _)| *letter)
+                    .eq(wanted.iter().copied())
+                    .then(|| part[0].1)
+            })
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{text} is on the screen:\n{}",
+                joined(&drawn(app, width, height))
+            )
+        })
+}
+
+/// The page of the files says where it is and how much it lists, marks the row that is
+/// picked, says a directory by the slash behind its name, and has nothing to say of how big
+/// one is. Until the directory is read it says that it is being read; empty, that it is
+/// empty; and where the word looked for is in nothing, that too.
+#[test]
+fn the_page_of_the_files_lists_what_is_in_the_directory() {
+    let mut app = on_files();
+    let entries = vec![
+        entry("/docs/报告 v1.docx", EntryKind::File, 1_572_864),
+        entry("/docs/资料", EntryKind::Directory, 0),
+        entry("/docs/notes.txt", EntryKind::File, 12),
+    ];
+    for (width, height) in [(80, 24), (60, 20)] {
+        app.entries = None;
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(said.contains("/docs (0)"), "{width}x{height}:\n{lines:#?}");
+        assert!(said.contains("正在读取…"), "{width}x{height}:\n{lines:#?}");
+
+        app.entries = Some(Vec::new());
+        let said = joined(&drawn(&app, width, height));
+        assert!(said.contains("目录是空的"), "{width}x{height}:\n{said}");
+
+        // Not being read any more, after a reading failed: that is said too.
+        app.entries = None;
+        app.unreadable = true;
+        let said = joined(&drawn(&app, width, height));
+        assert!(said.contains("没能读取"), "{width}x{height}:\n{said}");
+        assert!(!said.contains("正在读取"), "{width}x{height}:\n{said}");
+        app.unreadable = false;
+
+        app.entries = Some(entries.clone());
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(said.contains("/docs (3)"), "{width}x{height}:\n{lines:#?}");
+        for column in ["名称", "大小", "修改"] {
+            assert!(
+                said.contains(column),
+                "{column} at {width}x{height}:\n{lines:#?}"
+            );
+        }
+        // Directories come before files, each by its name as it is spelled: the one in
+        // Latin letters before the one in Chinese.
+        let at = |name: &str| {
+            lines
+                .iter()
+                .position(|line| line.contains(name))
+                .unwrap_or_else(|| panic!("{name} at {width}x{height}:\n{lines:#?}"))
+        };
+        assert!(at("资料/") < at("notes.txt"));
+        assert!(at("notes.txt") < at("报告 v1.docx"));
+        // The row that is picked is marked, and no other is.
+        assert!(row_of(&lines, "资料/").contains('›'), "{lines:#?}");
+        assert_eq!(
+            lines.iter().filter(|line| line.contains('›')).count(),
+            1,
+            "{lines:#?}"
+        );
+        // How big a file is, that a directory has no size, and when something was changed.
+        assert!(
+            row_of(&lines, "报告 v1.docx").contains("1.5 MiB"),
+            "{lines:#?}"
+        );
+        assert!(row_of(&lines, "notes.txt").contains("12 B"), "{lines:#?}");
+        assert!(row_of(&lines, "资料/").contains('—'), "{lines:#?}");
+        assert!(said.contains("天 前"), "{width}x{height}:\n{said}");
+
+        // Filtered: how much is shown of how much there is, and the word.
+        app.filter = Some(Filter {
+            word: TextField::new("报告", false),
+            writing: false,
+        });
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(
+            said.contains("/docs (1/3) 过滤 [报告]"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        assert!(
+            said.contains("报告 v1.docx") && !said.contains("notes.txt"),
+            "{said}"
+        );
+        app.filter = Some(Filter {
+            word: TextField::new("zz", false),
+            writing: false,
+        });
+        let said = joined(&drawn(&app, width, height));
+        assert!(
+            said.contains("没有符合这个字的"),
+            "{width}x{height}:\n{said}"
+        );
+        app.filter = None;
+    }
+
+    // Another row picked, another row marked: the report is the third.
+    app.picked = 2;
+    let lines = drawn(&app, 80, 24);
+    assert!(row_of(&lines, "报告 v1.docx").contains('›'), "{lines:#?}");
+    assert!(!row_of(&lines, "资料/").contains('›'), "{lines:#?}");
+}
+
+/// A table with more entries than rows keeps the one that is picked in it.
+#[test]
+fn a_table_of_entries_scrolls_to_the_one_that_is_picked() {
+    let mut app = on_files();
+    app.entries = Some(
+        (0..40)
+            .map(|at| entry(&format!("/docs/file-{at:02}.txt"), EntryKind::File, at))
+            .collect(),
+    );
+    for picked in [0, 5, 39] {
+        app.picked = picked;
+        let lines = drawn(&app, 60, 20);
+        let marked = lines
+            .iter()
+            .filter(|line| line.contains('›'))
+            .collect::<Vec<_>>();
+        assert_eq!(marked.len(), 1, "{picked}:\n{lines:#?}");
+        assert!(
+            marked[0].contains(&format!("file-{picked:02}")),
+            "{picked}: {lines:#?}"
+        );
+    }
+}
+
+/// What a page that is a list shows is said in its title: how much of how much there is, and
+/// the word looked for once there is one.
+#[test]
+fn the_title_of_every_page_that_is_a_list_says_what_is_shown_and_what_is_looked_for() {
+    let mut app = ready();
+    app.secrets = Some(SecretListResponse {
+        database_kind: DatabaseKind::Sqlite,
+        secrets: vec![
+            secret("quark-cookie", None, 0),
+            secret("r2-secret", None, 0),
+        ],
+    });
+    app.proxies = Some(ProxyListResponse {
+        database_kind: DatabaseKind::Sqlite,
+        proxies: vec![proxy("corp", "公司出口", true)],
+    });
+    app.at = "/".to_string();
+    app.entries = Some(vec![entry("/notes.txt", EntryKind::File, 1)]);
+    for (tab, all, word, shown) in [
+        (Tab::Mounts, "(2)", "QU", "(1/2)"),
+        (Tab::Files, "(1)", "OTE", "(1/1)"),
+        (Tab::Secrets, "(2)", "r2", "(1/2)"),
+        (Tab::Proxies, "(1)", "公司", "(1/1)"),
+    ] {
+        app.tab = tab;
+        app.filter = None;
+        let said = joined(&drawn(&app, 80, 24));
+        assert!(said.contains(all), "{tab:?}: {said}");
+        app.filter = Some(Filter {
+            word: TextField::new(word, false),
+            writing: false,
+        });
+        let said = joined(&drawn(&app, 80, 24));
+        assert!(
+            said.contains(&format!("{shown} 过滤 [{word}]")),
+            "{tab:?}: {said}"
+        );
+    }
+}
+
+/// A form of one line says what it asks for and what is written; what is to be known of it,
+/// which is where it goes and where a path of this host starts from; and what to press. What
+/// is wrong with what was written is said under it in red once Enter said so; that a file is
+/// to be written over is a warning, in yellow. Once sent, it says the server is at it.
+#[test]
+fn a_form_of_one_line_says_what_is_asked_for_and_what_is_to_be_known_of_it() {
+    let mut app = on_files();
+    app.here = "/Users/someone".to_string();
+    let report = entry("/docs/报告 v1.docx", EntryKind::File, 1);
+    let forms = [
+        (
+            Ask::new(
+                Asking::Directory {
+                    at: "/docs".to_string(),
+                },
+                "新建",
+            ),
+            "新建目录",
+            "名称",
+            "建在/docs下",
+        ),
+        (
+            Ask::new(
+                Asking::Rename {
+                    entry: report.clone(),
+                },
+                "报告 v2.docx",
+            ),
+            "改名",
+            "新名称",
+            "现在叫报告v1.docx，还在它所在的目录里",
+        ),
+        (
+            Ask::new(
+                Asking::Copy {
+                    entry: report.clone(),
+                },
+                "报告 v1 副本.docx",
+            ),
+            "复制",
+            "副本的名称",
+            "的副本，放在它旁边",
+        ),
+        (
+            Ask::new(
+                Asking::Upload {
+                    at: "/docs".to_string(),
+                },
+                "./a.iso",
+            ),
+            "上传",
+            "本地文件",
+            "写进/docs；相对路径从/Users/someone算，~是主目录",
+        ),
+        (
+            Ask::new(
+                Asking::Download {
+                    entry: report.clone(),
+                },
+                "./报告 v1.docx",
+            ),
+            "下载",
+            "保存到",
+            "/docs/报告v1.docx写到这里",
+        ),
+    ];
+    for (index, (form, title, label, hint)) in forms.into_iter().enumerate() {
+        let written = form.text.value().to_string();
+        app.overlay = Overlay::Ask(form);
+        for (width, height) in [(80, 24), (60, 20)] {
+            let lines = drawn(&app, width, height);
+            let said = joined(&lines);
+            assert!(
+                said.contains(&format!(" {title} ")),
+                "{index} at {width}x{height}:\n{lines:#?}"
+            );
+            assert!(
+                row_of(&lines, label).contains(&format!("[{written}]")),
+                "{index} at {width}x{height}:\n{lines:#?}"
+            );
+            assert!(
+                bare(&lines).contains(&hint.replace(' ', "")),
+                "{index} at {width}x{height}:\n{lines:#?}"
+            );
+            assert!(
+                said.contains("Enter 确定") && said.contains("Esc 取消"),
+                "{index} at {width}x{height}:\n{lines:#?}"
+            );
+            // Nothing is said to be wrong before Enter was pressed.
+            assert!(!said.contains("正在办"), "{index}: {said}");
+        }
+    }
+
+    // What is wrong with what was written is said under it, in red.
+    {
+        let Overlay::Ask(form) = &mut app.overlay else {
+            unreachable!("it was just put there");
+        };
+        form.wrong = Some("这里已经有叫 报告 v1 副本.docx 的了".to_string());
+    }
+    for (width, height) in [(80, 24), (60, 20)] {
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        assert!(
+            said.contains("这里已经有叫 报告 v1 副本.docx 的了"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        assert_eq!(ink(&app, width, height, "这里已经有叫"), Color::Red);
+        assert!(said.contains("Enter 确定"), "{width}x{height}:\n{lines:#?}");
+    }
+    // That a file is to be written over is a warning, not an error: it is said in yellow.
+    {
+        let Overlay::Ask(form) = &mut app.overlay else {
+            unreachable!("it was just put there");
+        };
+        form.over = true;
+        form.wrong = Some("这里已经有这个文件了：再按 Enter 覆盖，或者换个名字".to_string());
+    }
+    assert_eq!(ink(&app, 80, 24, "这里已经有这个文件了"), Color::Yellow);
+    assert_eq!(ink(&app, 60, 20, "再按 Enter 覆盖"), Color::Yellow);
+
+    // Once sent, the form says the server is at it, and that it can be left open.
+    {
+        let Overlay::Ask(form) = &mut app.overlay else {
+            unreachable!("it was just put there");
+        };
+        form.sent = true;
+    }
+    for (width, height) in [(80, 24), (60, 20)] {
+        let said = joined(&drawn(&app, width, height));
+        assert!(
+            said.contains("服务端正在办…") && said.contains("Esc 关闭"),
+            "{width}x{height}:\n{said}"
+        );
+        assert!(!said.contains("Enter 确定"), "{width}x{height}:\n{said}");
+    }
+}
+
+/// What is on its way is said under the list: the one that goes, with how far it is, and
+/// what waits behind it. Once nothing goes, what came of what went last; what did not come
+/// off is said in red.
+#[test]
+fn what_is_on_its_way_is_said_under_the_list() {
+    let mut app = on_files();
+    app.entries = Some(vec![entry("/docs/notes.txt", EntryKind::File, 12)]);
+    app.transfers = vec![
+        carried(1, Way::Up, Stand::Going),
+        carried(2, Way::Down, Stand::Waiting),
+    ];
+    for (width, height) in [(80, 24), (60, 20)] {
+        let lines = drawn(&app, width, height);
+        let said = joined(&lines);
+        // The list is still there, over the panel.
+        assert!(said.contains("notes.txt"), "{width}x{height}:\n{lines:#?}");
+        assert!(said.contains("传输 (2)"), "{width}x{height}:\n{lines:#?}");
+        // Its way, its name, a bar a third full, and how far that is.
+        assert!(
+            said.contains("› 上传 big.iso") && said.contains("[###.........]"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        assert!(
+            said.contains("3 MiB/10 MiB"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+        // What waits.
+        assert!(
+            bare(&lines).contains("排队1个：下载big.iso"),
+            "{width}x{height}:\n{lines:#?}"
+        );
+    }
+
+    // What goes now is said, though what went before is still on the list.
+    app.transfers = vec![
+        carried(1, Way::Up, Stand::Ended(Came::Well)),
+        carried(2, Way::Down, Stand::Going),
+    ];
+    let said = joined(&drawn(&app, 80, 24));
+    assert!(said.contains("› 下载 big.iso"), "{said}");
+    assert!(!said.contains("已上传"), "{said}");
+
+    // Nothing goes: what came of what went last.
+    for (came, said_of_it, color) in [
+        (Came::Well, "已上传", Color::Reset),
+        (Came::Stopped, "已取消上传", Color::DarkGray),
+        (
+            Came::Badly(Fault::Local("打不开 ./big.iso".to_string())),
+            "没能上传",
+            Color::Red,
+        ),
+        (Came::Badly(Fault::There), "没能上传", Color::Red),
+    ] {
+        app.transfers = vec![carried(1, Way::Up, Stand::Ended(came))];
+        let lines = drawn(&app, 80, 24);
+        assert!(
+            bare(&lines).contains(&format!("{said_of_it}big.iso")),
+            "{lines:#?}"
+        );
+        assert_eq!(ink(&app, 80, 24, said_of_it), color, "{said_of_it}");
+    }
+
+    // A name too long for its row gives way to an ellipsis, and how far it is stays.
+    app.transfers = vec![Transfer {
+        host: "./a name that goes on for longer than the row has room for.iso".to_string(),
+        ..carried(1, Way::Up, Stand::Going)
+    }];
+    let lines = drawn(&app, 60, 20);
+    let said = joined(&lines);
+    assert!(said.contains('…'), "{lines:#?}");
+    assert!(said.contains("3 MiB/10 MiB"), "{lines:#?}");
+    assert!(said.contains("[###.........]"), "{lines:#?}");
+}
+
+/// A file or a directory is not taken away by `d` alone: Enter is asked for again, over the
+/// page, and it is said that a directory goes with what is in it.
+#[test]
+fn taking_away_a_file_or_a_directory_is_asked_about_by_name() {
+    let mut app = on_files();
+    let asked_about = [
+        (
+            entry("/docs/报告 v1.docx", EntryKind::File, 1),
+            "删除文件",
+            "确定删除文件 /docs/报告 v1.docx？",
+            "删掉就找不回来了。",
+        ),
+        (
+            entry("/docs/资料", EntryKind::Directory, 0),
+            "删除目录",
+            "确定删除目录 /docs/资料？",
+            "连同里面的东西一起，删掉就找不回来了。",
+        ),
+    ];
+    for (gone, title, asked, comes) in asked_about {
+        app.overlay = Overlay::Deleting(Deleting::Entry(gone));
+        for (width, height) in [(80, 24), (60, 20)] {
+            let lines = drawn(&app, width, height);
+            let said = joined(&lines);
+            assert!(said.contains(title), "{width}x{height}:\n{lines:#?}");
+            assert!(
+                bare(&lines).contains(&asked.replace(' ', "")),
+                "{width}x{height}:\n{lines:#?}"
+            );
+            assert!(
+                bare(&lines).contains(&comes.replace(' ', "")),
+                "{width}x{height}:\n{lines:#?}"
+            );
+            assert!(
+                said.contains("Enter 确认删除") && said.contains("Esc 取消"),
+                "{width}x{height}:\n{lines:#?}"
+            );
+        }
+    }
+}
+
+/// The help of every page that is a list says how to filter it and how to go to its ends; on
+/// the smallest terminal the last of what it has to say is still on the screen.
+#[test]
+fn the_help_of_every_page_that_is_a_list_says_how_to_filter() {
+    let mut app = ready();
+    app.help = true;
+    for tab in [Tab::Mounts, Tab::Files, Tab::Secrets, Tab::Proxies] {
+        app.tab = tab;
+        for (width, height) in [(80, 24), (60, 20)] {
+            let lines = drawn(&app, width, height);
+            let said = joined(&lines);
+            assert!(
+                said.contains("第一项、最后一项"),
+                "{tab:?} at {width}x{height}:\n{lines:#?}"
+            );
+            // The row of the filter is the last that is the page's own: the box closes
+            // right under it, or after a row or two left empty by a page with less to say.
+            let filter = lines
+                .iter()
+                .position(|line| line.contains("只留"))
+                .unwrap_or_else(|| panic!("{tab:?} at {width}x{height}:\n{lines:#?}"));
+            assert!(
+                lines
+                    .iter()
+                    .skip(filter + 1)
+                    .take(3)
+                    .any(|line| line.contains('└')),
+                "{tab:?} at {width}x{height}:\n{lines:#?}"
+            );
+        }
+    }
+}
+
+/// The page of the files with the most on it draws on the smallest terminal: a list longer
+/// than its rows, a transfer going and one waiting, a note at the bottom, and over all that
+/// a form of one line. A name too long for its column gives way to an ellipsis, and does not
+/// run into what is said beside it.
+#[test]
+fn the_page_of_the_files_with_the_most_on_it_fits_the_smallest_terminal() {
+    let mut app = on_files();
+    app.entries = Some(
+        (0..30)
+            .map(|at| {
+                entry(
+                    &format!("/docs/一个名字很长很长的文件，第 {at} 个.txt"),
+                    EntryKind::File,
+                    at * 7_000_000,
+                )
+            })
+            .collect(),
+    );
+    app.picked = 12;
+    app.transfers = vec![
+        carried(1, Way::Up, Stand::Going),
+        carried(2, Way::Down, Stand::Waiting),
+    ];
+    for over in [
+        Overlay::Nothing,
+        Overlay::Ask(Ask::new(
+            Asking::Upload {
+                at: "/docs".to_string(),
+            },
+            "./x",
+        )),
+    ] {
+        app.overlay = over.clone();
+        for noted in [None, Some("已上传 big.iso".to_string())] {
+            app.note = noted.map(|text| Note {
+                head: String::new(),
+                until: None,
+                failed: false,
+                text,
+            });
+            let lines = drawn(&app, 60, 20);
+            assert_eq!(lines.len(), 20);
+            let said = joined(&lines);
+            assert!(said.contains("传输 (2)"), "{lines:#?}");
+            assert!(said.contains("3 MiB/10 MiB"), "{lines:#?}");
+            // The panel's row is marked whoever is over the page.
+            let marked = if app.overlay == Overlay::Nothing {
+                // The row that is picked is marked too; it is not the first, and the table
+                // is scrolled to keep it in.
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains('›') && line.contains("13.4 MiB")),
+                    "{lines:#?}"
+                );
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                lines.iter().filter(|line| line.contains('›')).count(),
+                marked,
+                "{lines:#?}"
+            );
+        }
+    }
+    // A name too long for its column ends in an ellipsis, and the size is said beside it.
+    let lines = drawn(&app, 60, 20);
+    let cut = lines
+        .iter()
+        .find(|line| line.contains('…'))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert!(cut.contains("MiB"), "{lines:#?}");
+    assert!(!joined(&lines).contains("第 73.4 MiB"), "{lines:#?}");
+    let said = joined(&drawn(&app, 60, 20));
+    assert!(said.contains("上传"), "{said}");
+    assert!(
+        said.contains("服务端正在办") || said.contains("Enter 确定"),
+        "{said}"
+    );
 }
