@@ -197,6 +197,7 @@ impl Lane {
             Self::Remove => "删除",
             Self::Rename => "改名",
             Self::Duplicate => "复制",
+            Self::There => "核对同名文件",
             Self::Schemas => "读取驱动列表",
             Self::Config => "读取挂载配置",
             Self::Secrets => "读取密钥列表",
@@ -433,6 +434,8 @@ pub(crate) struct Ask {
     pub(crate) over: bool,
     /// What was asked for is on its way, or is being seen to: it is not sent twice.
     pub(crate) sent: bool,
+    /// The drive is being asked whether a file is where this one would be written.
+    pub(crate) checking: bool,
     pub(crate) wrong: Option<String>,
 }
 
@@ -444,8 +447,17 @@ impl Ask {
             text: TextField::new(written, false),
             over: false,
             sent: false,
+            checking: false,
             wrong: None,
         }
+    }
+
+    /// The name of the file an upload would write on the server, from what is written; when
+    /// what is written says.
+    fn uploading(&self) -> Option<&str> {
+        (matches!(self.asking, Asking::Upload { .. }))
+            .then(|| file_name(self.text.value()))
+            .flatten()
     }
 
     /// What it is, as the box over the page is called.
@@ -482,6 +494,56 @@ impl Ask {
             Asking::Download { entry } => format!("{} 写到这里；{place}", entry.path),
         }
     }
+}
+
+/// What a directory holds, in the order the page lists it: directories before files, each by
+/// its name whatever the case of that. It is put in that order when it is read, the once, and
+/// not every time it is drawn: a directory may hold a great deal more than the screen has rows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Entries(Vec<EntryMeta>);
+
+impl Entries {
+    /// The entries of a directory as the server listed it, in the order the page lists them.
+    pub(crate) fn read(mut entries: Vec<EntryMeta>) -> Self {
+        entries.sort_by(|one, other| {
+            (one.kind != EntryKind::Directory)
+                .cmp(&(other.kind != EntryKind::Directory))
+                .then_with(|| {
+                    one.name
+                        .chars()
+                        .flat_map(char::to_lowercase)
+                        .cmp(other.name.chars().flat_map(char::to_lowercase))
+                })
+                .then_with(|| one.name.cmp(&other.name))
+        });
+        Self(entries)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether something in the directory is called `name`.
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        self.0.iter().any(|entry| entry.name == name)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &EntryMeta> {
+        self.0.iter()
+    }
+}
+
+/// What the page is to pick once the directory is listed again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Wanted {
+    /// Whatever is called this, wherever it has come to stand in the list.
+    Named(String),
+    /// The row at this place.
+    At(usize),
 }
 
 /// What a list is to show: only what has `word` in it, case not mattering.
@@ -1167,7 +1229,9 @@ pub(crate) struct App {
     pub(crate) proxies: Option<ProxyListResponse>,
     /// The directory the page of the files is in, and what is in it once it is read.
     pub(crate) at: String,
-    pub(crate) entries: Option<Vec<EntryMeta>>,
+    pub(crate) entries: Option<Entries>,
+    /// What the page is to pick once the directory is read.
+    wanted: Option<Wanted>,
     /// The last reading of that directory failed: what is said of it at the bottom goes
     /// away on its own, so the list says that it is not being read any more.
     pub(crate) unreadable: bool,
@@ -1181,6 +1245,10 @@ pub(crate) struct App {
     /// of it is, and then they are let go of: the log keeps them.
     pub(crate) transfers: Vec<Transfer>,
     carried_until: Option<Instant>,
+    /// The transfer that was on the screen, going, when what was taken in last happened. It is
+    /// what Ctrl-X stops: a transfer that went since, in what is taken in with the key, was
+    /// not on the screen when the key was pressed, and is not what was meant.
+    seen: Option<u64>,
     /// The forms a download was sent from, by the transfer it started: one opens again where
     /// a file is already where it would be written.
     asked: HashMap<u64, Ask>,
@@ -1241,6 +1309,7 @@ impl App {
             proxies: None,
             at: "/".to_string(),
             entries: None,
+            wanted: None,
             unreadable: false,
             filter: None,
             here: std::env::current_dir()
@@ -1248,6 +1317,7 @@ impl App {
                 .unwrap_or_default(),
             transfers: Vec::new(),
             carried_until: None,
+            seen: None,
             asked: HashMap::new(),
             picking: None,
             authorizing: None,
@@ -1379,7 +1449,12 @@ impl App {
                 self.mounts_to_see_to().len().min(LISTED) + usize::from(self.host_can_be_asked())
             }
             Tab::Mounts => self.mounts_listed().len(),
-            Tab::Files => self.entries_listed().len(),
+            // Where everything is listed it is not gone through to be counted: a directory
+            // may hold a great deal more than the screen has rows.
+            Tab::Files => match self.filter.as_ref() {
+                None => self.entries.as_ref().map_or(0, Entries::len),
+                Some(_) => self.entries_listed().len(),
+            },
             Tab::Secrets => self.secrets_listed().len(),
             Tab::Proxies => self.proxies_listed().len(),
             Tab::Logs => 0,
@@ -1435,24 +1510,14 @@ impl App {
             .collect()
     }
 
-    /// What is in the directory, as the page lists it: directories before files, each by
-    /// name, and only those the filter lets through.
+    /// What is in the directory, as the page lists it, and only what the filter lets through.
+    /// The order is that of [`Entries`], and is not found again every time.
     pub(crate) fn entries_listed(&self) -> Vec<&EntryMeta> {
-        let mut listed: Vec<&EntryMeta> = self
-            .entries
-            .as_ref()
-            .map(|entries| entries.iter())
-            .unwrap_or_default()
+        self.entries
+            .iter()
+            .flat_map(|entries| entries.iter())
             .filter(|entry| self.shows(&[&entry.name]))
-            .collect();
-        listed.sort_by_key(|entry| {
-            (
-                entry.kind != EntryKind::Directory,
-                entry.name.to_lowercase(),
-                entry.name.clone(),
-            )
-        });
-        listed
+            .collect()
     }
 
     /// The entry that is picked on the page of the files.
@@ -1532,7 +1597,10 @@ impl App {
             }
             // `r` has the server ask the drive again, past what it has read before
             // (`vfs-semantics.md`, section 8).
-            Tab::Files => self.list(self.at.clone(), true),
+            Tab::Files => {
+                let again = self.picked_again();
+                self.list(self.at.clone(), true, again);
+            }
             Tab::Secrets => self.ask_kept(Task::Secrets),
             Tab::Proxies => self.ask_kept(Task::Proxies),
             Tab::Logs => {}
@@ -1546,26 +1614,41 @@ impl App {
         // the next.
         self.filter = None;
         match tab {
-            Tab::Files => self.list(self.at.clone(), false),
+            Tab::Files => {
+                let again = self.picked_again();
+                self.list(self.at.clone(), false, again)
+            }
             _ => self.refresh(),
         }
     }
 
     /// Lists the directory at `at`: as the server has read it before, unless `refresh` has
-    /// it ask the drive again.
-    fn list(&mut self, at: String, refresh: bool) {
+    /// it ask the drive again. Once it is read, what `wanted` says is picked.
+    fn list(&mut self, at: String, refresh: bool, wanted: Option<Wanted>) {
         self.at = at.clone();
         self.entries = None;
         self.unreadable = false;
         self.picked = 0;
+        self.wanted = wanted;
         self.work(Task::List { at, refresh }, "读取目录…");
     }
 
-    /// The directory above the one that is listed. The root has none.
+    /// What to pick once the directory that is listed is listed again: what is picked in it
+    /// now, by its name, so that it is picked wherever it has come to stand.
+    fn picked_again(&self) -> Option<Wanted> {
+        self.picked_entry()
+            .map(|entry| Wanted::Named(entry.name.clone()))
+            .or(Some(Wanted::At(self.picked)))
+    }
+
+    /// The directory above the one that is listed, with the one just left picked in it. The
+    /// root has none.
     fn up(&mut self) {
-        if self.at != "/" {
-            self.list(above(&self.at), false);
+        if self.at == "/" {
+            return;
         }
+        let left = file_name(&self.at).map(|name| Wanted::Named(name.to_string()));
+        self.list(above(&self.at), false, left);
     }
 
     /// Reads the secrets or the proxies the server keeps. Where the server has said it keeps
@@ -1875,35 +1958,33 @@ impl App {
                 self.work(Task::Duplicate(entry.path.clone(), to), "复制…");
             }
             Asking::Upload { at } => {
-                let named = file_name(&written).map(str::to_string);
-                let Some(name) = named else {
+                let Some(name) = ask.uploading().map(str::to_string) else {
                     ask.wrong = Some("看不出是哪个文件：路径的末尾要是它的名字".to_string());
                     return;
                 };
-                // A file of the drive's is written over only once that is said.
-                let there = self
+                // A file of the drive's is written over only once that is said. Whether one
+                // is there is read off the listing where the listing says so; where it does
+                // not, the drive is asked, for the listing is what the server read before,
+                // and something may have come to the drive since (`vfs-semantics.md`,
+                // section 8). What the drive says is taken when it comes.
+                let listed = self
                     .entries
                     .as_ref()
-                    .is_some_and(|entries| entries.iter().any(|entry| entry.name == name));
-                if there && !over {
+                    .is_some_and(|entries| entries.holds(&name));
+                if !over && listed {
                     ask.over = true;
                     ask.wrong = Some(format!(
                         "服务端上已经有 {name} 了：再按 Enter 覆盖，或者换个名字"
                     ));
                     return;
                 }
-                self.overlay = Overlay::Nothing;
-                let transfer = Transfer {
-                    id: self.next_id(),
-                    way: Way::Up,
-                    host: written,
-                    server: join(&at, &name),
-                    over,
-                    total: None,
-                    done: 0,
-                    how: Stand::Waiting,
-                };
-                self.queue(transfer);
+                if !over {
+                    ask.sent = true;
+                    ask.checking = true;
+                    self.ask(Task::There(join(&at, &name)));
+                    return;
+                }
+                self.carry_up(&at, &written, &name, over);
             }
             Asking::Download { entry } => {
                 let Overlay::Ask(ask) = &self.overlay else {
@@ -1944,9 +2025,77 @@ impl App {
 
     /// Whether a transfer is being carried.
     pub(crate) fn carrying(&self) -> bool {
+        self.going().is_some()
+    }
+
+    /// The transfer that is being carried, by its number.
+    pub(crate) fn going(&self) -> Option<u64> {
         self.transfers
             .iter()
-            .any(|transfer| transfer.how == Stand::Going)
+            .find(|transfer| transfer.how == Stand::Going)
+            .map(|transfer| transfer.id)
+    }
+
+    /// The loop says this before it takes in what it has read: the transfer that is going
+    /// now is the one that was on the screen when the keys among it were pressed.
+    pub(crate) fn looked(&mut self) {
+        self.seen = self.going();
+    }
+
+    /// Has the file of this host at `written` written to the server as `name` in the
+    /// directory `at`: the form closes, and the transfer waits its turn.
+    fn carry_up(&mut self, at: &str, written: &str, name: &str, over: bool) {
+        // What failed of asking whether a file is there is not said over the upload.
+        if self
+            .note
+            .as_ref()
+            .is_some_and(|note| note.failed && note.head == Lane::There.asking())
+        {
+            self.note = None;
+        }
+        self.overlay = Overlay::Nothing;
+        let transfer = Transfer {
+            id: self.next_id(),
+            way: Way::Up,
+            host: written.to_string(),
+            server: join(at, name),
+            over,
+            total: None,
+            done: 0,
+            how: Stand::Waiting,
+        };
+        self.queue(transfer);
+    }
+
+    /// The drive has said whether a file is where the form that is open asked to write one:
+    /// where nothing is, the file goes; where something is, Enter says a second time.
+    fn asked_drive(&mut self, there: bool) {
+        let Overlay::Ask(ask) = &self.overlay else {
+            return;
+        };
+        // The answer is to the form that asked and is still waiting for it.
+        if !ask.sent || !ask.checking {
+            return;
+        }
+        let Asking::Upload { at } = &ask.asking else {
+            return;
+        };
+        let (at, written) = (at.clone(), ask.text.value().trim().to_string());
+        let Overlay::Ask(ask) = &mut self.overlay else {
+            return;
+        };
+        ask.checking = false;
+        ask.sent = false;
+        match ask.uploading().map(str::to_string) {
+            Some(name) if !there => self.carry_up(&at, &written, &name, false),
+            Some(name) => {
+                ask.over = true;
+                ask.wrong = Some(format!(
+                    "服务端上已经有 {name} 了：再按 Enter 覆盖，或者换个名字"
+                ));
+            }
+            None => ask.wrong = Some("看不出是哪个文件：路径的末尾要是它的名字".to_string()),
+        }
     }
 
     /// Has the next transfer carried, unless one is going, or the console cannot talk to the
@@ -1965,11 +2114,15 @@ impl App {
         }
     }
 
-    /// Has the transfer that is going stop where it is: what is there stays, and what is half
-    /// written goes.
+    /// Has the transfer that was on the screen as going stop where it is: what is there
+    /// stays, and what is half written goes. One that went since is left alone: it is not
+    /// what the key was pressed against.
     fn stop_transfer(&mut self) {
-        if self.carrying() {
-            self.effects.stop = true;
+        let Some(seen) = self.seen else {
+            return;
+        };
+        if self.going() == Some(seen) {
+            self.effects.stop = Some(seen);
             self.remark("正在取消传输…");
         }
     }
@@ -1978,7 +2131,7 @@ impl App {
     /// nothing half done.
     fn leave(&mut self) {
         self.effects.quit = true;
-        self.effects.stop = self.carrying();
+        self.effects.stop = self.going();
     }
 
     /// What the loop says of a transfer: how far it is, or what came of it.
@@ -2026,21 +2179,32 @@ impl App {
                 self.logs.note(format!("已{said} {name}"));
                 self.remark(format!("已{said} {name}"));
                 // What the directory holds changed if a file was written into the one that
-                // is listed. A download changed nothing there.
-                if transfer.way == Way::Up && above(&transfer.server) == self.at {
-                    self.list(self.at.clone(), false);
+                // is on the page. A download changed nothing there.
+                if transfer.way == Way::Up
+                    && self.tab == Tab::Files
+                    && above(&transfer.server) == self.at
+                {
+                    let again = self.picked_again();
+                    self.list(self.at.clone(), false, again);
                 }
             }
             Err(Fault::Stopped) => self.remark(format!("已取消{said} {name}")),
             Err(Fault::There) => {
-                // It never started. The form it was sent from opens again, and says what is
-                // there: Enter says a second time that it is to be written over.
+                // It never started. Where nothing else is open, the form it was sent from
+                // opens again, and says what is there: Enter says a second time that it is to
+                // be written over. Something else that is being written is left as it is, and
+                // what came of it is said at the bottom of the screen.
                 self.transfers.retain(|kept| kept.id != transfer.id);
-                if let Some(mut form) = self.asked.remove(&transfer.id) {
-                    form.over = true;
-                    form.wrong =
-                        Some("这里已经有这个文件了：再按 Enter 覆盖，或者换个名字".to_string());
-                    self.overlay = Overlay::Ask(form);
+                let form = self.asked.remove(&transfer.id);
+                if self.overlay == Overlay::Nothing && self.picking.is_none() {
+                    if let Some(mut form) = form {
+                        form.over = true;
+                        form.wrong =
+                            Some("这里已经有这个文件了：再按 Enter 覆盖，或者换个名字".to_string());
+                        self.overlay = Overlay::Ask(form);
+                    }
+                } else {
+                    self.stayed(format!("没法下载 {name}：这里已经有这个文件了"));
                 }
             }
             Err(Fault::Local(text)) => {
@@ -2066,15 +2230,19 @@ impl App {
         }
     }
 
-    /// A change to what a drive holds came off: the form it was asked from closes, and the
-    /// directory is listed again.
-    fn changed(&mut self, path: &str, said: &str) {
+    /// A change to what a drive holds came off: the form it was asked from closes, and, if
+    /// the directory it happened in is the one on the page, that is listed again, with what
+    /// `wanted` says picked. Another directory is not read for it: it is read when it is
+    /// opened.
+    fn changed(&mut self, path: &str, said: &str, wanted: Option<Wanted>) {
         if matches!(&self.overlay, Overlay::Ask(ask) if ask.sent) {
             self.overlay = Overlay::Nothing;
         }
         let name = path.rsplit('/').next().unwrap_or(path);
         self.remark(format!("{said} {name}"));
-        self.list(self.at.clone(), false);
+        if self.tab == Tab::Files && above(path) == self.at {
+            self.list(self.at.clone(), false, wanted);
+        }
     }
 
     fn pick_moved(&mut self, way: i64) {
@@ -2107,7 +2275,7 @@ impl App {
                     .filter(|entry| entry.kind == EntryKind::Directory)
                 {
                     let at = join(&self.at, &entry.name);
-                    self.list(at, false);
+                    self.list(at, false, Some(Wanted::At(0)));
                 }
             }
             Tab::Overview => {
@@ -2838,16 +3006,43 @@ impl App {
             // Of the directory that is listed, and not of one left meanwhile.
             Outcome::Listed(listed) => {
                 if listed.path == self.at {
-                    self.entries = Some(listed.entries);
+                    self.entries = Some(Entries::read(listed.entries));
+                    if let Some(wanted) = self.wanted.take() {
+                        let listed = self.entries_listed();
+                        self.picked = match wanted {
+                            // What is not there any more is not picked: the first row is.
+                            Wanted::Named(name) => listed
+                                .iter()
+                                .position(|entry| entry.name == name)
+                                .unwrap_or(0),
+                            Wanted::At(at) => at.min(listed.len().saturating_sub(1)),
+                        };
+                    }
                 }
             }
-            Outcome::Made(path) => self.changed(&path, "已建目录"),
+            Outcome::There(there) => self.asked_drive(there),
+            Outcome::Made(path) => {
+                let made = path.rsplit('/').next().unwrap_or(&path).to_string();
+                self.changed(&path, "已建目录", Some(Wanted::Named(made)));
+            }
             Outcome::Removed(path) => {
                 self.deleting = None;
-                self.changed(&path, "已删除");
+                // The row it stood in is picked: what stood behind it stands there now.
+                let row = self
+                    .entries_listed()
+                    .iter()
+                    .position(|entry| entry.path == path)
+                    .map(Wanted::At);
+                self.changed(&path, "已删除", row);
             }
-            Outcome::Renamed(to) => self.changed(&to, "已改名为"),
-            Outcome::Copied(to) => self.changed(&to, "已复制为"),
+            Outcome::Renamed(to) => {
+                let now = file_name(&to).unwrap_or(&to).to_string();
+                self.changed(&to, "已改名为", Some(Wanted::Named(now)));
+            }
+            Outcome::Copied(to) => {
+                let copy = file_name(&to).unwrap_or(&to).to_string();
+                self.changed(&to, "已复制为", Some(Wanted::Named(copy)));
+            }
             Outcome::SecretSaved(saved) => self.secret_saved(saved),
             Outcome::SecretDeleted(key) => {
                 self.deleting = None;
@@ -2872,7 +3067,11 @@ impl App {
                 self.refresh();
             }
             Outcome::HostStarted(local) => {
-                self.overlay = Overlay::Nothing;
+                // The form it was asked from closes; one of something else, opened since,
+                // is left as it is.
+                if matches!(self.overlay, Overlay::Host(_)) {
+                    self.overlay = Overlay::Nothing;
+                }
                 self.host_changed(local);
             }
             Outcome::HostStopped(local) => self.host_changed(local),
@@ -2949,11 +3148,14 @@ impl App {
         self.deleting = None;
         self.next_host_look = None;
         self.pending_config = None;
-        // Nothing can be carried to a server that will not take the token.
+        // Nothing can be carried to a server that will not take the token: what is going
+        // is stopped.
+        let going = self.going();
         self.transfers.clear();
         self.carried_until = None;
+        self.seen = None;
         self.asked.clear();
-        self.effects.stop = true;
+        self.effects.stop = going;
         self.pending.clear();
         self.latest.clear();
         self.effects.stream = Some(StreamCommand::Drop);
@@ -3145,6 +3347,21 @@ impl App {
                 ask.sent = false;
             }
         }
+        // The drive could not say whether a file is where one would be written. That is said
+        // in the form that asked, which stays open: Enter says a second time that the file is
+        // to be written all the same, for no one knows what is there.
+        if lane == Lane::There {
+            let asked = matches!(&self.overlay, Overlay::Ask(ask) if ask.sent && ask.checking);
+            if let (true, Overlay::Ask(ask)) = (asked, &mut self.overlay) {
+                let name = ask.uploading().unwrap_or("这个文件").to_string();
+                ask.checking = false;
+                ask.sent = false;
+                ask.over = true;
+                ask.wrong = Some(format!(
+                    "没能向网盘核对服务端上有没有 {name}：再按 Enter 直接上传，或者换个名字"
+                ));
+            }
+        }
         match (&mut self.overlay, sent_from) {
             (Overlay::Mount(form), Some(FormOf::Mount(path))) if form.is_of(&path) => {
                 form.wrong = Some(said);
@@ -3227,15 +3444,14 @@ fn copy_of(name: &str) -> String {
 
 /// Whether `name` will do for something new where the directory holds `entries`: it is not a
 /// path, and nothing there is called that already.
-fn name_will_do(name: &str, entries: &Option<Vec<EntryMeta>>) -> Option<String> {
+fn name_will_do(name: &str, entries: &Option<Entries>) -> Option<String> {
     if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
         return Some("名称里不能有 /，也不能是 . 或 ..".to_string());
     }
     entries
         .as_ref()?
-        .iter()
-        .find(|entry| entry.name == name)
-        .map(|_| format!("这里已经有叫 {name} 的了"))
+        .holds(name)
+        .then(|| format!("这里已经有叫 {name} 的了"))
 }
 
 /// What the gateway's refusal of a change to a drive's files means, in words of the console's,

@@ -33,6 +33,9 @@ pub(crate) enum Task {
     Rename(String, String),
     /// A file or a directory to be copied to another place.
     Duplicate(String, String),
+    /// Whether something is at the path on the drive. The drive is asked, and not what the
+    /// server has read before (`vfs-semantics.md`, section 8).
+    There(String),
     /// The drives the server can build, with what each of them asks for.
     Schemas,
     /// What the server kept of a mount's configuration, for the mount to be changed.
@@ -68,6 +71,7 @@ pub(crate) enum Lane {
     Remove,
     Rename,
     Duplicate,
+    There,
     Schemas,
     Config,
     Secrets,
@@ -94,6 +98,7 @@ impl Task {
             Self::Remove(_) => Lane::Remove,
             Self::Rename(..) => Lane::Rename,
             Self::Duplicate(..) => Lane::Duplicate,
+            Self::There(_) => Lane::There,
             Self::Schemas => Lane::Schemas,
             Self::Config(_) => Lane::Config,
             Self::Secrets => Lane::Secrets,
@@ -215,6 +220,9 @@ pub(crate) enum Outcome {
     Renamed(String),
     /// The copy is where it was asked to be.
     Copied(String),
+    /// Whether a file is where the form that is open asked to write one, the drive having
+    /// been asked.
+    There(bool),
     /// The secret as the server keeps it, and what became of each mount that takes a
     /// credential from it.
     SecretSaved(PutSecretResponse),
@@ -278,11 +286,23 @@ pub(crate) struct Effects {
     pub(crate) quit: bool,
     /// A transfer to start carrying.
     pub(crate) start: Option<Transfer>,
-    /// The transfer that is being carried is to stop where it is.
-    pub(crate) stop: bool,
+    /// The transfer with this number is to stop where it is. It is said by its number, for
+    /// the one that was going when the key was pressed may have ended by the time this is
+    /// seen to, and the one after it must not be stopped in its place.
+    pub(crate) stop: Option<u64>,
 }
 
 impl Effects {
+    /// Whether all it asks for is that the screen be drawn again.
+    pub(crate) fn only_to_draw(&self) -> bool {
+        self.tasks.is_empty()
+            && self.stream.is_none()
+            && !self.another_client
+            && !self.quit
+            && self.start.is_none()
+            && self.stop.is_none()
+    }
+
     /// Takes `other` into this one.
     pub(crate) fn absorb(&mut self, other: Self) {
         self.tasks.extend(other.tasks);
@@ -294,7 +314,9 @@ impl Effects {
         if other.start.is_some() {
             self.start = other.start;
         }
-        self.stop |= other.stop;
+        if other.stop.is_some() {
+            self.stop = other.stop;
+        }
     }
 }
 

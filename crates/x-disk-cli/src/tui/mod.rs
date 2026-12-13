@@ -10,12 +10,14 @@ mod transfer;
 mod view;
 
 use std::io::{self, IsTerminal};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, EventStream, KeyEventKind};
-use futures::StreamExt;
-use tokio::sync::{mpsc, watch};
+use futures::{Stream, StreamExt};
+use tokio::sync::{mpsc, watch, Notify};
 
 use crate::client::{ApiClient, MountSpec, ProxySpec, StreamEvent, Wait};
 use crate::ClientOpts;
@@ -26,6 +28,64 @@ const TICK: Duration = Duration::from_millis(250);
 
 /// How many messages may wait for the loop at once.
 const WAITING: usize = 64;
+
+/// The most keys taken together with what else is waiting, for one frame.
+const MOST: usize = 256;
+
+/// How many ticks in a row that ask for nothing but a frame are not drawn.
+const QUIET_TICKS: usize = 3;
+
+/// When the frame is due. What asked for more than to be drawn has it at once. A tick that
+/// asked for nothing but a frame does not, three in a row; the fourth does, and then it starts
+/// again: what only a tick changes on the screen, clocks, countdowns and what goes away on
+/// its own, says whole seconds, and the console idles on a page as well as it draws one.
+#[derive(Debug, Default)]
+struct Frames(usize);
+
+impl Frames {
+    /// A batch was taken in: `quiet_tick` says whether it was a tick that asked for nothing
+    /// but a frame.
+    fn took(&mut self, quiet_tick: bool) {
+        self.0 = if quiet_tick { self.0 + 1 } else { 0 };
+    }
+
+    /// Whether the frame is due for what was taken in last.
+    fn due(&mut self) -> bool {
+        if self.0 == 0 || self.0 > QUIET_TICKS {
+            self.0 = 0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// How the loop is woken by a key that came while it was not waiting for one. Asked whether
+/// anything is waiting, without waiting for it, the terminal's stream keeps the waker it was
+/// handed then, and wakes that one when anything comes: it has to be a waker that reaches the
+/// loop, or every key after waits for the next tick.
+#[derive(Default)]
+struct Knock(Notify);
+
+impl Wake for Knock {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+/// What the terminal has waiting, read without waiting for it.
+fn waiting(keys: &mut EventStream, knock: &Arc<Knock>) -> Option<Option<io::Result<Event>>> {
+    let waker = Waker::from(Arc::clone(knock));
+    let mut context = Context::from_waker(&waker);
+    match Pin::new(keys).poll_next(&mut context) {
+        Poll::Ready(next) => Some(next),
+        Poll::Pending => None,
+    }
+}
 
 /// Runs the console until the user leaves it, on the server at `opts`'s address.
 pub(crate) async fn run(opts: &ClientOpts) -> Result<(), String> {
@@ -57,8 +117,11 @@ async fn drive(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> R
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut following: Option<tokio::task::JoinHandle<()>> = None;
-    // The transfer that is being carried, and how it is told to stop.
-    let mut carried: Option<(tokio::task::JoinHandle<()>, watch::Sender<bool>)> = None;
+    // The transfer that is being carried, by its number, and how it is told to stop.
+    let mut carried: Option<(u64, tokio::task::JoinHandle<()>, watch::Sender<bool>)> = None;
+    let mut frames = Frames::default();
+    // Knocked by a key that came while the loop was not waiting for one.
+    let knock = Arc::new(Knock::default());
 
     let mut effects = app.start();
     loop {
@@ -82,12 +145,17 @@ async fn drive(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> R
                     })
                     .await;
             });
-            carried = Some((task, saying));
+            carried = Some((id, task, saying));
         }
-        if effects.stop {
-            if let Some((_, saying)) = &carried {
-                // Where it is, is where it stops.
-                let _ = saying.send(true);
+        // The transfer to stop is said by its number. It may have ended, and the one after
+        // it gone, between the key being pressed and this being seen to: that one is not
+        // stopped in its place.
+        if let Some(stop) = effects.stop {
+            if let Some((id, _, saying)) = &carried {
+                if *id == stop {
+                    // Where it is, is where it stops.
+                    let _ = saying.send(true);
+                }
             }
         }
         if !app.carrying() {
@@ -108,47 +176,85 @@ async fn drive(terminal: &mut ratatui::DefaultTerminal, app: &mut app::App) -> R
             }
             None => {}
         }
-        terminal
-            .draw(|frame| view::draw(app, frame))
-            .map_err(|err| format!("cannot draw on the terminal: {err}"))?;
+        if frames.due() {
+            terminal
+                .draw(|frame| view::draw(app, frame))
+                .map_err(|err| format!("cannot draw on the terminal: {err}"))?;
+        }
         if effects.quit {
             // A transfer that is going is stopped, and given a moment to leave nothing half
             // done behind it.
-            if let Some((task, saying)) = carried {
+            if let Some((_, task, saying)) = carried {
                 let _ = saying.send(true);
                 let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
             }
             return Ok(());
         }
 
-        let message = tokio::select! {
-            message = told.recv() => message,
-            event = keys.next() => match event {
-                Some(Ok(event)) => Message::of(event),
-                // The terminal's answer could not be read: ask again in a moment, not at once.
-                Some(Err(_)) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    Some(Message::Redraw)
-                }
-                None => None,
-            },
-            _ = tick.tick() => Some(Message::Tick),
+        let message = loop {
+            let (message, knocked) = tokio::select! {
+                message = told.recv() => (message, false),
+                event = keys.next() => (
+                    match event {
+                        Some(Ok(event)) => Message::of(event),
+                        // The terminal's answer could not be read: ask again in a moment, not
+                        // at once.
+                        Some(Err(_)) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Some(Message::Redraw)
+                        }
+                        None => None,
+                    },
+                    false,
+                ),
+                _ = tick.tick() => (Some(Message::Tick), false),
+                // A key came while the loop was not waiting for one, as after it took what
+                // was waiting (`waiting`): it is there now.
+                _ = knock.0.notified() => (None, true),
+            };
+            if !knocked {
+                break message;
+            }
         };
         // Nothing more will be said: the terminal has stopped answering.
         let Some(message) = message else {
             return Ok(());
         };
-        // Everything that is already waiting is taken together, and one frame is drawn for all
-        // of it: a key held down is not a frame a key.
+        // Everything that is already waiting is taken together, and one frame is drawn for
+        // all of it: a key held down is not a frame a key. What was read first is taken
+        // first, for a key was pressed against what was on the screen before it.
         let mut batch = vec![message];
         while let Ok(next) = told.try_recv() {
             batch.push(next);
         }
+        // Whether the terminal stopped answering while its keys were being taken.
+        let mut terminal_gone = false;
+        while batch.len() < MOST {
+            match waiting(&mut keys, &knock) {
+                Some(Some(Ok(event))) => batch.extend(Message::of(event)),
+                Some(Some(Err(_))) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    batch.push(Message::Redraw);
+                    break;
+                }
+                Some(None) => {
+                    terminal_gone = true;
+                    break;
+                }
+                None => break,
+            }
+        }
         let now = Instant::now();
+        app.looked();
         effects = Effects::default();
+        let ticked_only = batch.iter().all(|message| matches!(message, Message::Tick));
         for message in batch {
             effects.absorb(app.update(message, now));
         }
+        if terminal_gone {
+            return Ok(());
+        }
+        frames.took(ticked_only && effects.only_to_draw());
     }
 }
 
@@ -175,6 +281,7 @@ async fn ask(api: Arc<ApiClient>, id: u64, task: Task, tell: mpsc::Sender<Messag
             .copy_entry(&from, &to)
             .await
             .map(|()| Outcome::Copied(to)),
+        Task::There(path) => api.is_there(&path).await.map(Outcome::There),
         Task::LocalMount => api.local_mount().await.map(Outcome::LocalMount),
         Task::Schemas => api.driver_schemas().await.map(Outcome::Schemas),
         Task::Config(path) => api.mount_config(&path).await.map(Outcome::Config),
@@ -316,6 +423,37 @@ mod tests {
     use super::log_buffer::LogBuffer;
     use super::*;
     use crate::client::testing;
+
+    /// A frame is drawn at once for what asked for more than to be drawn. For ticks that
+    /// asked for nothing else it is drawn once in four, and every fourth after that; and
+    /// whatever else comes in between has its frame and starts the count again.
+    #[test]
+    fn a_frame_is_drawn_once_in_four_ticks_that_asked_for_nothing_else() {
+        let mut frames = Frames::default();
+        assert!(frames.due(), "the first frame is of what was asked first");
+        // A key, an answer from the server: drawn at once, every time.
+        for _ in 0..3 {
+            frames.took(false);
+            assert!(frames.due());
+        }
+        let mut drawn = Vec::new();
+        for _ in 0..12 {
+            frames.took(true);
+            drawn.push(frames.due());
+        }
+        assert_eq!(
+            drawn,
+            [false, false, false, true, false, false, false, true, false, false, false, true]
+        );
+        // A tick that asked for something: its frame is drawn, and the quiet ticks are
+        // counted from nothing again.
+        frames.took(true);
+        assert!(!frames.due());
+        frames.took(false);
+        assert!(frames.due());
+        frames.took(true);
+        assert!(!frames.due());
+    }
 
     /// Everything the process says, at the most talkative there is, while the console talks to
     /// the server with a token, goes into the log the console shows; and none of it says a

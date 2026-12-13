@@ -205,6 +205,12 @@ fn tabs_line(app: &App) -> Line<'static> {
 
 fn footer_line(app: &App, width: u16) -> Line<'static> {
     let (said, style) = match &app.note {
+        // The word of the filter is being written: every key goes to it, and that is said
+        // before whatever else there is to say, which is said again once the word is written.
+        _ if app.filter.as_ref().is_some_and(|filter| filter.writing) => (
+            "  Enter 完成过滤   Esc 清除过滤   ↑↓ 选择".to_string(),
+            dim(),
+        ),
         Some(note) => {
             let color = if note.failed {
                 Color::Red
@@ -217,11 +223,6 @@ fn footer_line(app: &App, width: u16) -> Line<'static> {
             )
         }
         // What the user asked for is on its way.
-        // The word of the filter is being written: every key goes to it, and that is said.
-        None if app.filter.as_ref().is_some_and(|filter| filter.writing) => (
-            "  Enter 完成过滤   Esc 清除过滤   ↑↓ 选择".to_string(),
-            dim(),
-        ),
         None if app.working.is_some() => (
             format!(" {} ", app.working.as_ref().map_or("", |(_, said)| said)),
             dim(),

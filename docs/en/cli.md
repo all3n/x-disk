@@ -293,7 +293,7 @@ x-disk tui --server http://127.0.0.1:8080 --token "dev-token"
 | | `r` | Read the page again; on the page of the files the server asks the drive again, past its cache |
 | | `?` | Help: every key of the page that is open |
 | | `Esc` | Close what is open over the page, clear what is said at the bottom; on the files page, go to the directory above |
-| | `Ctrl+X` | Stop the transfer that is going |
+| | `Ctrl+X` | Stop the transfer that is on the screen; what waits goes on |
 | | `Ctrl+R` | Open the metrics stream again |
 | | `q` / `Ctrl+C` | Leave; a transfer that is going is stopped first |
 | Lists | `↑` / `↓`, `k` / `j`, `g` / `G` | Move; first; last |
@@ -309,7 +309,7 @@ x-disk tui --server http://127.0.0.1:8080 --token "dev-token"
 | | `Enter` / `Esc` | Send / leave |
 | Connect page | Characters, `Tab`, `Enter`, `Ctrl+C` | Write the address or the token / move between the two / connect / leave |
 
-One file goes at a time and the rest wait. Where a file of the name is already there, on this host or on the server, `Enter` has to say a second time that it is to be written over. A download is written as `<name>.part` and put under its own name once it is whole, so that one stopped on the way leaves nothing behind.
+One file goes at a time and the rest wait. Where a file of the name is already there, on this host or on the server, `Enter` has to say a second time that it is to be written over. Before an upload the console has the server ask the drive whether a file of that name is there, for the listing may be out of date; where that cannot be found out the form says so, and `Enter` says a second time that the file is to be written all the same. Only files are uploaded, not directories. A download is written as `<name>.part` and put under its own name once it is whole, so that one stopped on the way leaves nothing behind. It writes over nothing it did not put there itself: where the place it would be written is a directory, or where a `<name>.part` is there already (say, from a console that was killed for good), it does not start, and that file is to be renamed or moved first.
 
 **When the terminal is left unrestored.** Leaving, `Ctrl+C`, `SIGTERM` and a panic all give the terminal back; only what cannot be handled, such as `kill -9`, leaves it in raw mode (no echo, and nothing of what is typed can be seen). Then `reset` or `stty sane` puts it right; inside tmux, closing that session does too.
 

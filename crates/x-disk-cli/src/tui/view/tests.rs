@@ -14,8 +14,8 @@ use x_disk_spec::{
 
 use super::*;
 use crate::tui::app::{
-    tag, Ask, Asking, Deleting, Existing, Filter, HostForm, KeptForm, MountForm, Picking, Sheet,
-    Stream,
+    tag, Ask, Asking, Deleting, Entries, Existing, Filter, HostForm, KeptForm, MountForm, Picking,
+    Sheet, Stream,
 };
 use crate::tui::form::Form;
 use crate::tui::transfer::{Came, Fault, Stand, Transfer, Way};
@@ -1715,7 +1715,7 @@ fn the_page_of_the_files_lists_what_is_in_the_directory() {
         assert!(said.contains("/docs (0)"), "{width}x{height}:\n{lines:#?}");
         assert!(said.contains("正在读取…"), "{width}x{height}:\n{lines:#?}");
 
-        app.entries = Some(Vec::new());
+        app.entries = Some(Entries::read(Vec::new()));
         let said = joined(&drawn(&app, width, height));
         assert!(said.contains("目录是空的"), "{width}x{height}:\n{said}");
 
@@ -1727,7 +1727,7 @@ fn the_page_of_the_files_lists_what_is_in_the_directory() {
         assert!(!said.contains("正在读取"), "{width}x{height}:\n{said}");
         app.unreadable = false;
 
-        app.entries = Some(entries.clone());
+        app.entries = Some(Entries::read(entries.clone()));
         let lines = drawn(&app, width, height);
         let said = joined(&lines);
         assert!(said.contains("/docs (3)"), "{width}x{height}:\n{lines:#?}");
@@ -1801,11 +1801,11 @@ fn the_page_of_the_files_lists_what_is_in_the_directory() {
 #[test]
 fn a_table_of_entries_scrolls_to_the_one_that_is_picked() {
     let mut app = on_files();
-    app.entries = Some(
+    app.entries = Some(Entries::read(
         (0..40)
             .map(|at| entry(&format!("/docs/file-{at:02}.txt"), EntryKind::File, at))
             .collect(),
-    );
+    ));
     for picked in [0, 5, 39] {
         app.picked = picked;
         let lines = drawn(&app, 60, 20);
@@ -1819,6 +1819,94 @@ fn a_table_of_entries_scrolls_to_the_one_that_is_picked() {
             "{picked}: {lines:#?}"
         );
     }
+}
+
+/// A directory with more in it than the screen will ever have rows is drawn by the screen's
+/// rows and not by its files: the row that is picked is on the screen, at the top of the
+/// table when it is the first and against its bottom edge when it is the last, and no row
+/// that is not on the screen is drawn.
+#[test]
+fn a_directory_of_thirty_thousand_files_is_drawn_by_the_screen_s_rows() {
+    // What the table has room for on a terminal of 24 rows: less the console's top row, its
+    // pages, its bottom row, the table's title, its head and its bottom edge.
+    const ROOM: usize = 24 - 3 - 3;
+    let mut app = on_files();
+    app.entries = Some(Entries::read(
+        (0..30_000)
+            .map(|at| entry(&format!("/docs/item-{at:05}.txt"), EntryKind::File, at))
+            .collect(),
+    ));
+    // The rows of the table that are on the screen.
+    fn rows(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .filter(|line| line.contains("item-"))
+            .cloned()
+            .collect()
+    }
+    for (picked, first, last) in [
+        (0, 0, ROOM - 1),
+        (7, 0, ROOM - 1),
+        (15_000, 15_000 - ROOM + 1, 15_000),
+        (29_999, 29_999 - ROOM + 1, 29_999),
+    ] {
+        app.picked = picked;
+        let lines = drawn(&app, 80, 24);
+        let said = joined(&lines);
+        assert!(said.contains("/docs (30000)"), "{picked}:\n{said}");
+        let rows = rows(&lines);
+        assert_eq!(rows.len(), ROOM, "{picked}:\n{}", joined(&rows));
+        assert!(
+            rows[0].contains(&format!("item-{first:05}.")),
+            "{picked}: {}",
+            rows[0]
+        );
+        assert!(
+            rows[ROOM - 1].contains(&format!("item-{last:05}.")),
+            "{picked}: {}",
+            rows[ROOM - 1]
+        );
+        // The row that is picked is marked, on the screen, and no other is.
+        let marked: Vec<&String> = rows.iter().filter(|row| row.contains('›')).collect();
+        assert_eq!(marked.len(), 1, "{picked}: {marked:#?}");
+        assert!(
+            marked[0].contains(&format!("item-{picked:05}.")),
+            "{picked}: {}",
+            marked[0]
+        );
+    }
+}
+
+/// While the word of the filter is being written, the bottom of the screen says so, whatever
+/// else it has to say: what failed and stays until Esc is said again once the word is
+/// written.
+#[test]
+fn that_the_filter_is_being_written_is_said_whatever_else_the_bottom_has_to_say() {
+    let mut app = on_files();
+    app.note = Some(Note {
+        head: "读取目录".to_string(),
+        text: "SENTINEL-STAYS".to_string(),
+        until: None,
+        failed: true,
+    });
+    let last = |app: &App| drawn(app, 80, 24).pop().expect("a row");
+    assert!(last(&app).contains("SENTINEL-STAYS"), "{}", last(&app));
+    app.filter = Some(Filter {
+        word: TextField::default(),
+        writing: true,
+    });
+    let said = last(&app);
+    assert!(
+        said.contains("Enter 完成过滤") && !said.contains("SENTINEL-STAYS"),
+        "{said}"
+    );
+    // The word written, the list stays filtered and what failed is said again.
+    app.filter = Some(Filter {
+        word: TextField::new("ab", false),
+        writing: false,
+    });
+    let said = last(&app);
+    assert!(said.contains("SENTINEL-STAYS"), "{said}");
 }
 
 /// What a page that is a list shows is said in its title: how much of how much there is, and
@@ -1838,7 +1926,7 @@ fn the_title_of_every_page_that_is_a_list_says_what_is_shown_and_what_is_looked_
         proxies: vec![proxy("corp", "公司出口", true)],
     });
     app.at = "/".to_string();
-    app.entries = Some(vec![entry("/notes.txt", EntryKind::File, 1)]);
+    app.entries = Some(Entries::read(vec![entry("/notes.txt", EntryKind::File, 1)]));
     for (tab, all, word, shown) in [
         (Tab::Mounts, "(2)", "QU", "(1/2)"),
         (Tab::Files, "(1)", "OTE", "(1/1)"),
@@ -2005,7 +2093,11 @@ fn a_form_of_one_line_says_what_is_asked_for_and_what_is_to_be_known_of_it() {
 #[test]
 fn what_is_on_its_way_is_said_under_the_list() {
     let mut app = on_files();
-    app.entries = Some(vec![entry("/docs/notes.txt", EntryKind::File, 12)]);
+    app.entries = Some(Entries::read(vec![entry(
+        "/docs/notes.txt",
+        EntryKind::File,
+        12,
+    )]));
     app.transfers = vec![
         carried(1, Way::Up, Stand::Going),
         carried(2, Way::Down, Stand::Waiting),
@@ -2154,7 +2246,7 @@ fn the_help_of_every_page_that_is_a_list_says_how_to_filter() {
 #[test]
 fn the_page_of_the_files_with_the_most_on_it_fits_the_smallest_terminal() {
     let mut app = on_files();
-    app.entries = Some(
+    app.entries = Some(Entries::read(
         (0..30)
             .map(|at| {
                 entry(
@@ -2164,7 +2256,7 @@ fn the_page_of_the_files_with_the_most_on_it_fits_the_smallest_terminal() {
                 )
             })
             .collect(),
-    );
+    ));
     app.picked = 12;
     app.transfers = vec![
         carried(1, Way::Up, Stand::Going),

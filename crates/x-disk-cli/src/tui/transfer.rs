@@ -4,6 +4,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use futures::{stream, Stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -105,6 +106,16 @@ pub(crate) async fn carry(
     }
 }
 
+/// What the reading of a file has come to, for whoever is left holding the request once
+/// the reading has given up.
+#[derive(Debug, Default)]
+struct Progress {
+    /// How much has been read.
+    done: u64,
+    /// What went wrong with the reading, the way it said so itself.
+    wrong: Option<String>,
+}
+
 /// Writes the file of this host to the server, a block at a time. Stopped on the way, the
 /// request is left short of what it promised, and the server keeps nothing of it
 /// (`vfs-semantics.md`, section 3).
@@ -118,22 +129,67 @@ async fn put_up(
     let file = tokio::fs::File::open(&from)
         .await
         .map_err(|err| Fault::Local(format!("打不开 {}：{err}", transfer.host)))?;
-    let total = file
+    let meta = file
         .metadata()
         .await
-        .map_err(|err| Fault::Local(format!("读不了 {}：{err}", transfer.host)))?
-        .len();
-    let blocks = blocks(file, transfer.id, total, stop.clone(), tell.clone());
+        .map_err(|err| Fault::Local(format!("读不了 {}：{err}", transfer.host)))?;
+    // A directory is not written, nor anything else that is not a file.
+    if !meta.is_file() {
+        return Err(Fault::Local(format!("{} 不是一个文件", transfer.host)));
+    }
+    let total = meta.len();
+    let progress = Arc::new(Mutex::new(Progress::default()));
+    let blocks = blocks(
+        file,
+        transfer.id,
+        total,
+        stop.clone(),
+        tell.clone(),
+        Arc::clone(&progress),
+    );
     let request = api.upload(
         &transfer.server,
         Some(total),
         reqwest::Body::wrap_stream(blocks),
     );
-    tokio::select! {
+    let sent = tokio::select! {
         biased;
-        _ = stopped(stop) => Err(Fault::Stopped),
-        sent = api.sent(request) => sent.map_err(Fault::Server),
+        _ = stopped(stop) => return Err(Fault::Stopped),
+        sent = api.sent(request) => sent,
+    };
+    let progress = progress
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    read_came_of(sent, &progress, &transfer.host, total)
+}
+
+/// What came of an upload whose request is over, from what the server said and from what the
+/// reading of the file came to. The server is left with a request short of what it promised
+/// when the reading gives out, and says so in words of its own: the reading is this host's
+/// doing, and is said to be.
+fn read_came_of(
+    sent: Result<(), ClientError>,
+    progress: &Progress,
+    host: &str,
+    total: u64,
+) -> Result<(), Fault> {
+    if sent.is_ok() {
+        return Ok(());
     }
+    if let Some(wrong) = &progress.wrong {
+        return Err(Fault::Local(format!("读不了 {host}：{wrong}")));
+    }
+    // The file was smaller than it said it was when it was opened.
+    if progress.done < total {
+        return Err(Fault::Local(format!(
+            "{host} 读着读着变小了：原以为有 {}，只读到 {}",
+            super::format::bytes(total),
+            super::format::bytes(progress.done)
+        )));
+    }
+    Err(Fault::Server(
+        sent.expect_err("the upload did not come off"),
+    ))
 }
 
 /// Writes the file of the server to this host, a block at a time: into a file beside the one
@@ -147,6 +203,13 @@ async fn take_down(
     tell: &mpsc::Sender<Message>,
 ) -> Result<(), Fault> {
     let to = on_host(&transfer.host)?;
+    // A directory is not written over, whether that was said or not.
+    if to.is_dir() {
+        return Err(Fault::Local(format!(
+            "{} 是一个目录：要写到它里面，把文件名写在后面",
+            transfer.host
+        )));
+    }
     if !transfer.over && to.exists() {
         return Err(Fault::There);
     }
@@ -156,6 +219,15 @@ async fn take_down(
             .and_then(|name| name.to_str())
             .unwrap_or("download")
     ));
+    // What is beside it already was not put there by this transfer: a download that was cut
+    // off for good leaves one, and so may whoever else uses the directory. It is not written
+    // over.
+    if beside.exists() {
+        return Err(Fault::Local(format!(
+            "{}.part 已经在了：先把它改名或挪走",
+            transfer.host
+        )));
+    }
     let id = transfer.id;
     let mut response = tokio::select! {
         biased;
@@ -226,6 +298,7 @@ fn blocks(
     total: u64,
     stop: watch::Receiver<bool>,
     tell: mpsc::Sender<Message>,
+    progress: Arc<Mutex<Progress>>,
 ) -> impl Stream<Item = io::Result<Vec<u8>>> {
     /// Where the reading stands.
     enum Reading {
@@ -236,6 +309,7 @@ fn blocks(
     stream::unfold(Reading::More(file, 0), move |reading| {
         let stop = stop.clone();
         let tell = tell.clone();
+        let progress = Arc::clone(&progress);
         async move {
             match reading {
                 // Read to the end, or stopped: nothing more.
@@ -244,13 +318,23 @@ fn blocks(
                     let mut block = vec![0u8; BLOCK as usize];
                     let read = match file.read(&mut block).await {
                         Ok(read) => read,
-                        Err(err) => return Some((Err(err), Reading::Last)),
+                        Err(err) => {
+                            progress
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .wrong = Some(err.to_string());
+                            return Some((Err(err), Reading::Last));
+                        }
                     };
                     if read == 0 {
                         return None;
                     }
                     block.truncate(read);
                     let done = done + read as u64;
+                    progress
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .done = done;
                     moved(&tell, id, done, Some(total));
                     Some((Ok(block), Reading::More(file, done)))
                 }
@@ -351,6 +435,136 @@ mod tests {
         assert_eq!(transfer.name(), "归档 2026.zip");
     }
 
+    /// A transfer waiting to go.
+    fn transfer(id: u64, way: Way, host: &Path, server: &str) -> Transfer {
+        Transfer {
+            id,
+            way,
+            host: host.to_string_lossy().to_string(),
+            server: server.to_string(),
+            over: false,
+            total: None,
+            done: 0,
+            how: Stand::Waiting,
+        }
+    }
+
+    /// An upload whose request did not come off is said to be this host's doing where the
+    /// reading of the file gave out, or where the file turned out smaller than it said it was;
+    /// and the server's where the reading was whole.
+    #[test]
+    fn an_upload_that_did_not_come_off_is_said_to_be_whose_doing_it_was() {
+        let refused = || ClientError::Connect("SENTINEL-SERVER".to_string());
+        let mut progress = Progress {
+            done: 300,
+            wrong: Some("SENTINEL-READ".to_string()),
+        };
+        assert_eq!(
+            read_came_of(Err(refused()), &progress, "./a.bin", 900),
+            Err(Fault::Local("读不了 ./a.bin：SENTINEL-READ".to_string()))
+        );
+        progress.wrong = None;
+        assert_eq!(
+            read_came_of(Err(refused()), &progress, "./a.bin", 900),
+            Err(Fault::Local(
+                "./a.bin 读着读着变小了：原以为有 900 B，只读到 300 B".to_string()
+            ))
+        );
+        progress.done = 900;
+        assert_eq!(
+            read_came_of(Err(refused()), &progress, "./a.bin", 900),
+            Err(Fault::Server(refused()))
+        );
+        assert_eq!(read_came_of(Ok(()), &progress, "./a.bin", 900), Ok(()));
+    }
+
+    /// What is not a file is not carried up, and is said to be this host's doing. A download
+    /// writes over nothing that it did not put there itself: neither a directory, nor the file
+    /// beside the one asked for, be it of a download cut off for good or of anything else.
+    #[tokio::test]
+    async fn what_is_not_a_file_is_not_carried_up_and_a_download_writes_nothing_over() {
+        use crate::ClientOpts;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = std::sync::Arc::new(x_disk_core::VfsService::new());
+        std::fs::create_dir(dir.path().join("drive")).unwrap();
+        vfs.mount(
+            x_disk_core::VfsPath::parse("/disk").unwrap(),
+            x_disk_drivers::create_local_driver("disk", dir.path().join("drive"), false).unwrap(),
+        )
+        .unwrap();
+        let served = testing::serving(vfs).await;
+        let api = ApiClient::new(&ClientOpts {
+            server: served.base.clone(),
+            token: Some(testing::TOKEN.to_string()),
+        });
+        let (tell, _told) = mpsc::channel(16);
+        let (_say, mut hear) = watch::channel(false);
+        let said = |path: &Path| path.to_string_lossy().to_string();
+
+        // A directory is not carried up, and nothing is written to the drive.
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let carried = transfer(1, Way::Up, &folder, "/disk/folder");
+        assert_eq!(
+            carry(&api, &carried, &mut hear, &tell).await,
+            Err(Fault::Local(format!("{} 不是一个文件", said(&folder))))
+        );
+        assert!(api.list("/disk", true).await.unwrap().entries.is_empty());
+
+        // A file on the drive, to be carried down.
+        let held = b"what the drive holds";
+        std::fs::write(dir.path().join("drive").join("a.bin"), held).unwrap();
+
+        // Onto a directory: nothing is written into it, whether or not it was said that what
+        // is there is to be written over.
+        let onto = dir.path().join("onto");
+        std::fs::create_dir(&onto).unwrap();
+        for over in [false, true] {
+            let mut carried = transfer(2, Way::Down, &onto, "/disk/a.bin");
+            carried.over = over;
+            assert_eq!(
+                carry(&api, &carried, &mut hear, &tell).await,
+                Err(Fault::Local(format!(
+                    "{} 是一个目录：要写到它里面，把文件名写在后面",
+                    said(&onto)
+                )))
+            );
+        }
+        assert_eq!(std::fs::read_dir(&onto).unwrap().count(), 0);
+
+        // Beside where it would be written there is a file already: it is not written over,
+        // said or not said.
+        let beside = dir.path().join("beside.bin");
+        let part = dir.path().join("beside.bin.part");
+        std::fs::write(&part, b"SENTINEL-KEPT").unwrap();
+        for over in [false, true] {
+            let mut carried = transfer(3, Way::Down, &beside, "/disk/a.bin");
+            carried.over = over;
+            assert_eq!(
+                carry(&api, &carried, &mut hear, &tell).await,
+                Err(Fault::Local(format!(
+                    "{}.part 已经在了：先把它改名或挪走",
+                    said(&beside)
+                )))
+            );
+        }
+        assert_eq!(std::fs::read(&part).unwrap(), b"SENTINEL-KEPT");
+        assert!(!beside.exists());
+
+        // With nothing beside it, it is written beside and put in its place as before.
+        std::fs::remove_file(&part).unwrap();
+        carry(
+            &api,
+            &transfer(4, Way::Down, &beside, "/disk/a.bin"),
+            &mut hear,
+            &tell,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&beside).unwrap(), held);
+    }
+
     /// A file far larger than the memory the process may hold of it.
     #[cfg(unix)]
     mod big {
@@ -414,20 +628,6 @@ mod tests {
                 said as u64 * 1024
             } else {
                 said as u64
-            }
-        }
-
-        /// A transfer waiting to go.
-        fn transfer(id: u64, way: Way, host: &Path, server: &str) -> Transfer {
-            Transfer {
-                id,
-                way,
-                host: host.to_string_lossy().to_string(),
-                server: server.to_string(),
-                over: false,
-                total: None,
-                done: 0,
-                how: Stand::Waiting,
             }
         }
 

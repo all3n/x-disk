@@ -9,10 +9,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
 use ratatui::Frame;
-use x_disk_spec::EntryKind;
+use x_disk_spec::{EntryKind, EntryMeta};
 
 use super::{counted, dim, keen};
-use crate::tui::app::App;
+use crate::tui::app::{App, Entries};
 use crate::tui::format;
 use crate::tui::transfer::{Came, Stand, Transfer, Way};
 
@@ -32,7 +32,10 @@ pub(super) fn draw(app: &App, frame: &mut Frame, body: Rect) {
         PANEL.min(inner.height)
     };
     let areas = Layout::vertical([Constraint::Min(0), Constraint::Length(panel)]).split(inner);
-    list(app, frame, areas[0]);
+    // What the page lists is found the once for the frame, and when it is now is read the
+    // once: a directory may hold a great deal more than the screen has rows.
+    let (listed, now_ms) = (app.entries_listed(), now_ms());
+    list(app, frame, areas[0], &listed, now_ms);
     if panel > 0 {
         transfers(app, frame, areas[1]);
     }
@@ -40,17 +43,12 @@ pub(super) fn draw(app: &App, frame: &mut Frame, body: Rect) {
 
 /// The title of the list: where it is, how much is listed of how much is there, and the word
 /// looked for.
-fn titled(app: &App) -> String {
-    let all = app.entries.as_ref().map_or(0, Vec::len);
-    format!(
-        " {} {} ",
-        app.at,
-        counted(app, app.entries_listed().len(), all)
-    )
+fn titled(app: &App, listed: usize) -> String {
+    let all = app.entries.as_ref().map_or(0, Entries::len);
+    format!(" {} {} ", app.at, counted(app, listed, all))
 }
 
-fn list(app: &App, frame: &mut Frame, area: Rect) {
-    let listed = app.entries_listed();
+fn list(app: &App, frame: &mut Frame, area: Rect, listed: &[&EntryMeta], now_ms: i64) {
     // What there is to say when there is nothing to list.
     let said = match app.entries.as_ref() {
         None if app.unreadable => Some("没能读取，按 r 再试".to_string()),
@@ -72,9 +70,20 @@ fn list(app: &App, frame: &mut Frame, area: Rect) {
             vec![Constraint::Length(2), Constraint::Min(0)],
         ),
         None => {
+            // The row that is picked stays in the table as the table is scrolled to it. Only
+            // the rows that are on the screen are made: a directory may hold thirty thousand
+            // files, and the screen has twenty rows.
+            let room = area.height.saturating_sub(3) as usize;
+            let first = app
+                .picked
+                .saturating_add(1)
+                .saturating_sub(room)
+                .min(listed.len().saturating_sub(room));
             let rows = listed
                 .iter()
                 .enumerate()
+                .skip(first)
+                .take(room)
                 .map(|(at, entry)| {
                     // The row that is picked stands out, and is marked where every row is
                     // alike. A directory is said to be one by the slash behind its name.
@@ -98,7 +107,7 @@ fn list(app: &App, frame: &mut Frame, area: Rect) {
                         Cell::from(
                             entry
                                 .modified_at_ms
-                                .map(ago)
+                                .map(|changed_at_ms| ago(changed_at_ms, now_ms))
                                 .unwrap_or_else(|| "—".to_string()),
                         ),
                     ])
@@ -118,26 +127,26 @@ fn list(app: &App, frame: &mut Frame, area: Rect) {
             (rows, widths)
         }
     };
-    let mut table = Table::new(rows, widths).block(Block::bordered().title(titled(app)));
+    let mut table =
+        Table::new(rows, widths).block(Block::bordered().title(titled(app, listed.len())));
     if said.is_none() {
         table = table.header(Row::new(["", "名称", "大小", "修改"]).style(dim()));
     }
-    // The row that is picked stays in the table as the table is scrolled to it.
-    let room = area.height.saturating_sub(3) as usize;
-    let first = app
-        .picked
-        .saturating_add(1)
-        .saturating_sub(room)
-        .min(listed.len().saturating_sub(room));
-    frame.render_stateful_widget(table, area, &mut TableState::default().with_offset(first));
+    // The rows are the window on the list, and it starts at the top of the table.
+    frame.render_stateful_widget(table, area, &mut TableState::default());
 }
 
-/// When something was changed, as said from now: `3 分钟 前`; a day and more in days alone.
-fn ago(changed_at_ms: i64) -> String {
-    let now = SystemTime::now()
+/// Now, in milliseconds since the epoch.
+fn now_ms() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as i64);
-    let age = (now - changed_at_ms).max(0) as u64;
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+/// When something was changed, as said from `now_ms`: `3 分钟 前`; a day and more in days
+/// alone.
+fn ago(changed_at_ms: i64, now_ms: i64) -> String {
+    let age = (now_ms - changed_at_ms).max(0) as u64;
     if age < 1000 {
         "刚刚".to_string()
     } else if age >= 100 * 86_400_000 {

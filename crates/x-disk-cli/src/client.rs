@@ -525,6 +525,31 @@ impl ApiClient {
         .await
     }
 
+    /// Whether something is at `path` on the drive. The drive is asked, and not what the
+    /// server has read before (`vfs-semantics.md`, section 8): what came to the drive by
+    /// another way since its directory was read is known to the drive alone. It is not
+    /// hurried: the drive may be far away.
+    pub(crate) async fn is_there(&self, path: &str) -> Result<bool, ClientError> {
+        let resp = self
+            .call(Method::GET, "/api/v1/fs/stat", Wait::Patient)
+            .query(&[("path", path), ("refresh", "true")])
+            .send()
+            .await
+            .map_err(|e| ClientError::Connect(request_failure(e)))?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| ClientError::Read(request_failure(e)))?;
+        if status != StatusCode::OK {
+            return Err(Refused::new(status, &body).into());
+        }
+        Ok(true)
+    }
+
     /// Makes the directory at `path`. It is not hurried: the drive may be far away.
     pub(crate) async fn make_directory(&self, path: &str) -> Result<(), ClientError> {
         answer(
@@ -1479,6 +1504,58 @@ mod tests {
         assert!(refused.is_unauthorized());
         let refused = stranger.started_download("/demo/x").await.unwrap_err();
         assert!(refused.is_unauthorized());
+    }
+
+    /// Whether something is on the drive is had from the drive when it is asked, and not
+    /// from what the server read before: a file that came to the drive by another way since
+    /// its directory was read is found by asking, and by no listing that is not refreshed.
+    #[tokio::test]
+    async fn a_file_written_behind_the_server_is_found_by_asking_the_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = std::sync::Arc::new(x_disk_core::VfsService::new());
+        std::fs::create_dir(dir.path().join("drive")).unwrap();
+        vfs.mount(
+            x_disk_core::VfsPath::parse("/disk").unwrap(),
+            x_disk_drivers::create_local_driver("disk", dir.path().join("drive"), false).unwrap(),
+        )
+        .unwrap();
+        let served = testing::serving(vfs).await;
+        let client = ApiClient::new(&ClientOpts {
+            server: served.base.clone(),
+            token: Some(TOKEN.to_string()),
+        });
+
+        assert!(!client.is_there("/disk/late.bin").await.unwrap());
+        assert!(client
+            .list("/disk", false)
+            .await
+            .unwrap()
+            .entries
+            .is_empty());
+        std::fs::write(dir.path().join("drive").join("late.bin"), b"late").unwrap();
+        // What the server read before is what it says still.
+        assert!(client
+            .list("/disk", false)
+            .await
+            .unwrap()
+            .entries
+            .is_empty());
+        assert!(client.is_there("/disk/late.bin").await.unwrap());
+
+        // What is nowhere, and a place where no drive is, are both nowhere.
+        assert!(!client.is_there("/disk/never.bin").await.unwrap());
+        assert!(!client.is_there("/nowhere/late.bin").await.unwrap());
+
+        // The gateway's token guards the asking as it guards the rest.
+        let stranger = ApiClient::new(&ClientOpts {
+            server: served.base.clone(),
+            token: Some("SENTINEL-NOT-THE-TOKEN".to_string()),
+        });
+        assert!(stranger
+            .is_there("/disk/late.bin")
+            .await
+            .unwrap_err()
+            .is_unauthorized());
     }
 
     /// An upload whose stream breaks off before the end is refused by the gateway, and
