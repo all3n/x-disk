@@ -4585,7 +4585,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "x-disk-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4612,7 +4612,7 @@ dependencies = [
 
 [[package]]
 name = "x-disk-cache"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4631,7 +4631,7 @@ dependencies = [
 
 [[package]]
 name = "x-disk-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4664,7 +4664,7 @@ dependencies = [
 
 [[package]]
 name = "x-disk-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4686,7 +4686,7 @@ dependencies = [
 
 [[package]]
 name = "x-disk-drivers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4709,7 +4709,7 @@ dependencies = [
 
 [[package]]
 name = "x-disk-proto-fuse"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4727,7 +4727,7 @@ dependencies = [
 
 [[package]]
 name = "x-disk-proto-nfs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4744,7 +4744,7 @@ dependencies = [
 
 [[package]]
 name = "x-disk-proto-smb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4760,7 +4760,7 @@ dependencies = [
 
 [[package]]
 name = "x-disk-proto-webdav"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4785,7 +4785,7 @@ dependencies = [
 
 [[package]]
 name = "x-disk-spec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "percent-encoding",
  "schemars",
