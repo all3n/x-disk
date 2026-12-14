@@ -55,6 +55,7 @@ x-disk self-uninstall
 | `x-disk secret ...` | Manage AEAD-encrypted secrets on the server (auto-rebuilds dependent mounts) | HTTP client |
 | `x-disk proxies ...` | Manage global outbound HTTP/HTTPS/SOCKS5/SOCKS5h proxy profiles | HTTP client |
 | `x-disk mounts ...` | List, add, or remove active and persisted VFS mounts | HTTP client |
+| `x-disk tui` | Interactive terminal console: overview, mounts, file browsing and transfers, secrets, proxies, logs | HTTP client (full-screen UI) |
 | `x-disk driver ...` | Inspect built-in driver capabilities and step-by-step setup guides | Offline |
 | `x-disk spec export` | Export OpenAPI 3.1 YAML and JSON Schemas from Rust SSOT definitions | Offline |
 
@@ -272,6 +273,45 @@ x-disk mounts add-quark \
   --cookie "secret://quark-cookie" \
   --root-fid "0"
 ```
+
+### 4.5 Terminal Console (`x-disk tui`)
+
+Over SSH or on a machine without a desktop, one command opens a console of the running server: the secrets, proxies and mounts of 4.2 to 4.4 are managed here too, and so are watching the metrics and the log, browsing the drives and carrying files up and down, without leaving the terminal. It only connects to a server that is already running; it does not start one:
+
+```bash
+x-disk tui                                    # connects to X_DISK_SERVER with X_DISK_API_TOKEN
+x-disk tui --server http://127.0.0.1:8080 --token "dev-token"
+```
+
+- Both the standard input and the standard output have to be a terminal, or it does not start (a non-zero exit code). The window needs at least 60×20; anything smaller only says so.
+- A server that cannot be reached, or that does not take the token, is not a failure to start: the console opens on its connect page, where the address or the token can be changed and `Enter` connects again.
+- Prefer `X_DISK_API_TOKEN` over `--token`, so that the token stays out of the shell history. The values of secrets and the passwords of proxies are shown as stars and never reach the log.
+
+| Scope | Key | Does |
+| :--- | :--- | :--- |
+| Global | `1`–`6`, `Tab` / `Shift+Tab`, `←` / `→` | Change the page: overview, mounts, files, secrets, proxies, logs |
+| | `r` | Read the page again; on the page of the files the server asks the drive again, past its cache |
+| | `?` | Help: every key of the page that is open |
+| | `Esc` | Close what is open over the page, clear what is said at the bottom; on the files page, go to the directory above |
+| | `Ctrl+X` | Stop the transfer that is on the screen; what waits goes on |
+| | `Ctrl+R` | Open the metrics stream again |
+| | `q` / `Ctrl+C` | Leave; a transfer that is going is stopped first |
+| Lists | `↑` / `↓`, `k` / `j`, `g` / `G` | Move; first; last |
+| | `/` | Show only what has a word in it, over the mounts, files, secrets and proxies; `Enter` finishes the word, `Esc` clears it |
+| | `Enter` | Enter a directory; see or change a mount, a secret or a proxy; start or stop the mount on the host |
+| | `a` / `e` / `d` | Add / change / take away a mount, a secret or a proxy; taking away takes `Enter` again |
+| Files | `Backspace` | Go to the directory above |
+| | `n` / `e` / `c` / `d` | Make a directory / rename / copy / take away (a directory with what is in it) |
+| | `u` / `s` | Upload here / download to this host; a relative path is from where `x-disk tui` was started, and `~` is the home directory |
+| Forms | Characters, `←` / `→`, `Home` / `End`, `Ctrl+A` / `Ctrl+E` / `Ctrl+U` | Edit the field that has the keys |
+| | `Tab` / `Shift+Tab`, `Space` | Next / previous field; tick, or move round the choices |
+| | `Ctrl+Y` | Refer to a secret the server keeps in a credential field (`secret://<key>`) |
+| | `Enter` / `Esc` | Send / leave |
+| Connect page | Characters, `Tab`, `Enter`, `Ctrl+C` | Write the address or the token / move between the two / connect / leave |
+
+One file goes at a time and the rest wait. Where a file of the name is already there, on this host or on the server, `Enter` has to say a second time that it is to be written over. Before an upload the console has the server ask the drive whether a file of that name is there, for the listing may be out of date; where that cannot be found out the form says so, and `Enter` says a second time that the file is to be written all the same. Only files are uploaded, not directories. A download is written as `<name>.part` and put under its own name once it is whole, so that one stopped on the way leaves nothing behind. It writes over nothing it did not put there itself: where the place it would be written is a directory, or where a `<name>.part` is there already (say, from a console that was killed for good), it does not start, and that file is to be renamed or moved first.
+
+**When the terminal is left unrestored.** Leaving, `Ctrl+C`, `SIGTERM` and a panic all give the terminal back; only what cannot be handled, such as `kill -9`, leaves it in raw mode (no echo, and nothing of what is typed can be seen). Then `reset` or `stty sane` puts it right; inside tmux, closing that session does too.
 
 ---
 

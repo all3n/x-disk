@@ -18,7 +18,7 @@ To clearly separate end-user `x-disk` CLI workflows from repository development 
 
 | Document | Description |
 | :--- | :--- |
-| [x-disk CLI User Guide](./docs/en/cli.md) | Complete usage of the `x-disk` binary: `serve`, local directory `mount`, remote `secret` / `proxies` / `mounts` administration, and environment variables |
+| [x-disk CLI User Guide](./docs/en/cli.md) | Complete usage of the `x-disk` binary: `serve`, local directory `mount`, remote `secret` / `proxies` / `mounts` administration, the `tui` terminal console, and environment variables |
 | [Local Mount Caveats & Performance Guide](./docs/en/mount-caveats.md) | Important trade-offs for local mounts: `rm -rf` vs Web delete, massive small files, in-place large edits, Finder thumbnails, and `cp`/`mv` best practices |
 | [Development & Manager Script Guide](./docs/en/development.md) | Source builds, local installation/symlinks, daemon lifecycle, frontend/backend co-development, spec export, and `./manager check` quality gates |
 | [Architecture, Protocol Gateways & Drivers](./docs/en/architecture.md) | Four-layer one-way decoupled architecture, workspace crate responsibilities, protocol gateway comparison, staging/caching, drivers, and credential lifecycle |
@@ -44,6 +44,7 @@ To clearly separate end-user `x-disk` CLI workflows from repository development 
 - **Block Read-Ahead Cache & Shared Staging (`x-disk-cache`)**: `redb`-indexed disk LRU read-ahead cache plus path-based write staging shared consistently across FUSE, SMB, and NFS.
 - **Built-in Storage Drivers (`x-disk-drivers`)**: Memory, Local Directory, S3 / Cloudflare R2, Google Drive (OAuth 2.0 auto-refresh), Baidu Netdisk (concurrent chunked Range streaming), and Quark Netdisk (Cookie keepalive heartbeat + `__puus` rotation), with global HTTP/HTTPS/SOCKS outbound proxy profiles.
 - **Encrypted Control Plane & Web UI (`x-disk-api` + `web/`)**: AEAD (`XChaCha20Poly1305`) encrypted credential/mount persistence across SQLite, PostgreSQL, or MySQL, paired with a React + Ant Design + AntV (G2/S2) console and live SSE telemetry.
+- **Terminal Console (`x-disk tui`)**: Connects to a running server to show its metrics and logs, manage mounts, secrets and proxies, browse the drives and carry files up and down, all without leaving the terminal: for SSH and machines without a desktop.
 
 ---
 
@@ -89,6 +90,8 @@ x-disk mounts add-s3 \
   --secret-access-key "secret://r2-sk"
 x-disk mounts list
 ```
+
+   To see and manage all of it from the terminal instead, open the console: `x-disk tui` (pages, keys and what to do about an unrestored terminal are in section 4.5 of the CLI guide).
 
 3. **Mount drives onto a local directory** (one-click host mount to `~/x-disk` from the Web Console Mounts page, or via CLI):
 
@@ -139,7 +142,7 @@ x-disk/
 │   ├── x-disk-proto-smb/         # SMB 2/3 gateway
 │   ├── x-disk-proto-nfs/         # NFSv3 gateway
 │   ├── x-disk-api/               # Axum control-plane API, SSE stream & static UI hosting
-│   └── x-disk-cli/               # Main `x-disk` binary (server, local mounter, HTTP CLI)
+│   └── x-disk-cli/               # Main `x-disk` binary (server, local mounter, HTTP CLI, terminal console)
 ├── web/                          # React + TypeScript + Ant Design + AntV (G2/S2) console
 ├── scripts/                      # Protocol mount and NFS/SMB smoke-test scripts
 ├── manager                       # Unified dev lifecycle script (auto-loads .env)

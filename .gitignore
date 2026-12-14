@@ -16,3 +16,4 @@ web/dist
 Thumbs.db
 .idea/
 .vscode/
+.zcode

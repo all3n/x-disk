@@ -18,7 +18,7 @@
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| [x-disk CLI 使用指南](./docs/zh/cli.md) | `x-disk` 二进制的完整用法：`serve` 启动服务端、`mount` 挂载本地目录、`secret` / `proxies` / `mounts` 远程管理与环境变量速查 |
+| [x-disk CLI 使用指南](./docs/zh/cli.md) | `x-disk` 二进制的完整用法：`serve` 启动服务端、`mount` 挂载本地目录、`secret` / `proxies` / `mounts` 远程管理、`tui` 终端控制台与环境变量速查 |
 | [本地挂载注意事项与性能指南](./docs/zh/mount-caveats.md) | 必读：大目录删除 (`rm -rf`)、海量小文件、就地改大文件、Finder 缩略图与 `cp`/`mv` 等挂载慢/踩坑场景及最佳实践 |
 | [开发模式与管理脚本指南](./docs/zh/development.md) | 基于 `./manager` 与 `Makefile` 的开发期构建、软链、守护进程启停、前后端联调、契约同步与 `./manager check` 质量门禁 |
 | [架构、协议网关与存储驱动](./docs/zh/architecture.md) | 四层单向解耦架构、Workspace 模块职责、协议网关对比、写暂存与块缓存机制、内置驱动与凭据生命周期 |
@@ -44,6 +44,7 @@
 - **块预读缓存与共享写暂存 (`x-disk-cache`)**：`redb` 索引 + 本地分片 LRU 块预读；FUSE / SMB / NFS 写入经共享暂存层按路径协同并在空闲或关闭时落盘上传。
 - **内置存储驱动 (`x-disk-drivers`)**：Memory、Local Directory、S3 / Cloudflare R2、Google Drive（OAuth 2.0 刷新轮换）、百度网盘（分片并发 Range 读）、夸克网盘（Cookie 保活心跳 + `__puus` 轮换），支持全局 HTTP/SOCKS 出站代理。
 - **加密控制面与控制台 (`x-disk-api` + `web/`)**：AEAD（`XChaCha20Poly1305`）加密存储于 SQLite / PostgreSQL / MySQL；React + Ant Design + AntV（G2 / S2）Web 控制台实时展示 SSE 指标与凭据状态。
+- **终端控制台 (`x-disk tui`)**：连接运行中的服务端，在终端里看指标与日志、管理挂载 / 密钥 / 代理、浏览网盘并上传下载，适合 SSH 与无桌面环境。
 
 ---
 
@@ -89,6 +90,8 @@ x-disk mounts add-s3 \
   --secret-access-key "secret://r2-sk"
 x-disk mounts list
 ```
+
+   想在终端里直接看和管，打开控制台：`x-disk tui`（页签、键位与终端恢复办法见 CLI 使用指南 4.5 节）。
 
 3. **挂载到本地目录**（支持在 Web 控制台「挂载管理」一键挂载到默认 `~/x-disk`，或使用 CLI）：
 
@@ -139,7 +142,7 @@ x-disk/
 │   ├── x-disk-proto-smb/         # SMB 2/3 网关
 │   ├── x-disk-proto-nfs/         # NFSv3 网关
 │   ├── x-disk-api/               # Axum 控制面 API、SSE 指标与静态托管
-│   └── x-disk-cli/               # x-disk 主二进制入口（服务端、挂载器与 HTTP CLI）
+│   └── x-disk-cli/               # x-disk 主二进制入口（服务端、挂载器、HTTP CLI 与终端控制台）
 ├── web/                          # React + TypeScript + Ant Design + AntV (G2/S2) 控制台
 ├── scripts/                      # 协议挂载与 NFS/SMB 冒烟测试脚本
 ├── manager                       # 开发期统一管理脚本（自动加载 .env）
