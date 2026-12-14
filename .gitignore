@@ -16,7 +16,4 @@ web/dist
 Thumbs.db
 .idea/
 .vscode/
-
-# AI4AE session metadata
-.ai4ae/
-.ae4ae/
+.zcode
