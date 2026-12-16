@@ -71,8 +71,19 @@ jobs:
             group: linux-aarch64
             rust_targets: "aarch64-unknown-linux-gnu"
             target_pairs: "aarch64-unknown-linux-gnu:linux-aarch64"
+          # MSVC native build. winfsp-sys's build script runs bindgen, which needs libclang:
+          # the runner image ships LLVM, the env var just pins where it lives.
+          - os: windows-latest
+            group: windows-x86_64
+            rust_targets: "x86_64-pc-windows-msvc"
+            target_pairs: "x86_64-pc-windows-msvc:windows-x86_64"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # The packaging script below is plain POSIX shell (parameter expansions, `set -euo`),
+    # so Windows runs it under the runner's Git Bash like the other platforms do.
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
         with:
@@ -95,6 +106,7 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
           TARGET_PAIRS: ${{ matrix.target_pairs }}
+          LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
@@ -102,13 +114,14 @@ jobs:
           for pair in ${TARGET_PAIRS}; do
             RUST_TARGET="${pair%%:*}"
             ASSET_TARGET="${pair#*:}"
+            case "${RUST_TARGET}" in *windows*) BIN_SUFFIX=".exe" ;; *) BIN_SUFFIX="" ;; esac
             echo "::group::Building ${RUST_TARGET} -> ${ASSET_TARGET}"
             cargo build --release --locked -p x-disk-cli --target "${RUST_TARGET}"
             PKG_DIR="x-disk-${TAG}-${ASSET_TARGET}"
             rm -rf "dist/${PKG_DIR}"
             mkdir -p "dist/${PKG_DIR}/web"
-            cp "target/${RUST_TARGET}/release/x-disk" "dist/${PKG_DIR}/x-disk"
-            chmod +x "dist/${PKG_DIR}/x-disk"
+            cp "target/${RUST_TARGET}/release/x-disk${BIN_SUFFIX}" "dist/${PKG_DIR}/x-disk${BIN_SUFFIX}"
+            chmod +x "dist/${PKG_DIR}/x-disk${BIN_SUFFIX}"
             cp -R web/dist/. "dist/${PKG_DIR}/web/"
             cp README.md README.en.md "dist/${PKG_DIR}/"
             tar -C dist -czf "out/${PKG_DIR}.tar.gz" "${PKG_DIR}"
