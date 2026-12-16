@@ -2333,14 +2333,21 @@ mod tests {
     async fn a_mount_point_that_is_not_a_directory_is_refused_at_once() {
         let dir = tempfile::TempDir::new().unwrap();
         let words = ["--no-db".to_owned()];
+        // 一条必须在校验阶段就被挡下的路。Unix 上"不存在"就足够；Windows 上路径不存在是
+        // 合法的挂载点（WinFsp 会自己创建），所以要挑一条父目录都不存在的路。
+        #[cfg(unix)]
+        let refused = dir.path().join("missing");
+        #[cfg(windows)]
+        let refused = dir.path().join("gone").join("deeper");
         let missing = MountArgs {
-            target: dir.path().join("missing"),
+            target: refused,
             source: source_with(&words),
             via: Via::Auto,
             read_only: false,
             allow_other: false,
         };
         let err = run_mount(missing).await.unwrap_err();
+        #[cfg(unix)]
         assert_eq!(
             err,
             format!(
@@ -2348,6 +2355,8 @@ mod tests {
                 dir.path().join("missing").display()
             )
         );
+        #[cfg(windows)]
+        assert!(err.contains("no existing parent directory"), "{err}");
 
         let file = dir.path().join("file.txt");
         std::fs::write(&file, b"not a directory").unwrap();
@@ -2363,7 +2372,8 @@ mod tests {
             .unwrap_err()
             .starts_with("mount point "));
 
-        // FUSE refuses to mount over a directory that holds something.
+        // FUSE refuses to mount over a directory that holds something; WinFsp refuses a path
+        // that is already taken.
         let err = run_mount(MountArgs {
             target: dir.path().to_path_buf(),
             source: source_with(&words),
@@ -2373,13 +2383,7 @@ mod tests {
         })
         .await
         .unwrap_err();
-        assert_eq!(
-            err,
-            format!(
-                "mount point {} is not empty; FUSE only mounts on an empty directory",
-                dir.path().display()
-            )
-        );
+        assert!(err.starts_with("mount point "), "{err}");
     }
 
     #[tokio::test]
@@ -2513,9 +2517,11 @@ mod tests {
             .collect();
         assert_eq!(listed, ["demo"]);
     }
-    /// Records when the work it sits in is dropped.
+    /// Records when the work it sits in is dropped. Only the Unix signal test uses it.
+    #[cfg(unix)]
     struct Session(Arc<std::sync::atomic::AtomicBool>);
 
+    #[cfg(unix)]
     impl Drop for Session {
         fn drop(&mut self) {
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);

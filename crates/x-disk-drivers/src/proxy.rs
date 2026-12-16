@@ -185,7 +185,9 @@ mod tests {
         );
         assert!(
             text.ends_with(&expected_refusal)
-                || text.to_ascii_lowercase().contains("connection refused"),
+                || text.to_ascii_lowercase().contains("connection refused")
+                // 本地化的 Windows 把拒绝连接说成系统消息，只能认它的错误码（WSAECONNREFUSED）。
+                || text.contains("os error 10061"),
             "{what}: {text}"
         );
         assert!(!text.contains("SENTINEL"), "{what}: {text}");

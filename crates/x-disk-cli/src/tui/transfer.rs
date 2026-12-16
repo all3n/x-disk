@@ -126,17 +126,18 @@ async fn put_up(
     tell: &mpsc::Sender<Message>,
 ) -> Result<(), Fault> {
     let from = on_host(&transfer.host)?;
-    let file = tokio::fs::File::open(&from)
+    // 先看它是什么再打开：Windows 上打开目录本来就报拒绝访问，等到打开之后才分拣的话，
+    // 两端给出的说法就不一样了。
+    let meta = tokio::fs::metadata(&from)
         .await
         .map_err(|err| Fault::Local(format!("打不开 {}：{err}", transfer.host)))?;
-    let meta = file
-        .metadata()
-        .await
-        .map_err(|err| Fault::Local(format!("读不了 {}：{err}", transfer.host)))?;
     // A directory is not written, nor anything else that is not a file.
     if !meta.is_file() {
         return Err(Fault::Local(format!("{} 不是一个文件", transfer.host)));
     }
+    let file = tokio::fs::File::open(&from)
+        .await
+        .map_err(|err| Fault::Local(format!("打不开 {}：{err}", transfer.host)))?;
     let total = meta.len();
     let progress = Arc::new(Mutex::new(Progress::default()));
     let blocks = blocks(
@@ -381,8 +382,6 @@ fn on_host(written: &str) -> Result<PathBuf, Fault> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::Hasher;
     use std::path::Path;
 
     use tokio::sync::mpsc;
@@ -393,10 +392,19 @@ mod tests {
     /// A path as the user wrote it, found on this host.
     #[test]
     fn a_path_as_the_user_wrote_it_is_found_on_this_host() {
+        // 以 / 开头的写法落在根上：Unix 是文件系统根，Windows 是当前盘的根。
+        #[cfg(unix)]
         assert_eq!(
             on_host("/tmp/x-disk/a b.bin").unwrap(),
             PathBuf::from("/tmp/x-disk/a b.bin")
         );
+        #[cfg(windows)]
+        {
+            // `Path::push` 的根替换正是 `on_host` 落到当前盘根的写法。
+            let mut expected = std::env::current_dir().unwrap();
+            expected.push("/tmp/x-disk/a b.bin");
+            assert_eq!(on_host("/tmp/x-disk/a b.bin").unwrap(), expected);
+        }
         assert_eq!(
             on_host(" a b.bin ").unwrap(),
             std::env::current_dir().unwrap().join("a b.bin")
@@ -568,7 +576,9 @@ mod tests {
     /// A file far larger than the memory the process may hold of it.
     #[cfg(unix)]
     mod big {
+        use std::collections::hash_map::DefaultHasher;
         use std::fs;
+        use std::hash::Hasher;
         use std::io::{Read, Write};
 
         use tokio::sync::watch;

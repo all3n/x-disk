@@ -380,6 +380,8 @@ fn map_io_err(err: std::io::Error) -> VfsError {
 
 #[cfg(test)]
 mod tests {
+    // 本模块的用例都依赖 Unix 语义（符号链接与权限位），Windows 下没有需要父模块符号的用例。
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]

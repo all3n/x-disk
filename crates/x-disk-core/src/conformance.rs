@@ -32,6 +32,11 @@ const DIR: &str = "/conformance-dir";
 const IO_DIR: &str = "/conformance-io";
 /// Names that need no escaping on a local disk but break careless URL building.
 const TRICKY_SEGMENT: &str = "nested 空间 +100%";
+// `?` 在 Windows 文件名里是 NTFS 层面的非法字符（不是驱动的转义问题），那一端的合规套件
+// 改用其余字符同样特殊的写法，其余平台保留它。
+#[cfg(windows)]
+const TRICKY_FILE: &str = "hello 文件 +100%&.txt";
+#[cfg(not(windows))]
 const TRICKY_FILE: &str = "hello 文件 +100%&?.txt";
 
 /// A violated expectation: the check that failed and what the driver answered instead.

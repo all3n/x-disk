@@ -1490,6 +1490,8 @@ mod tests {
         assert_eq!(fetched.read_at(0, 100).await.unwrap(), &[7; 16][..]);
     }
 
+    // 判断进程是否存活是清扫的前提，这只在 Unix 上可移植地成立（Windows 一律视为存活、不清扫）。
+    #[cfg(unix)]
     #[tokio::test]
     async fn what_a_gone_process_left_behind_is_swept_and_what_a_live_one_stages_stays() {
         let (vfs, _) = drive();
