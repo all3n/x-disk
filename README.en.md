@@ -64,6 +64,14 @@ curl -fsSL https://raw.githubusercontent.com/all3n/x-disk/main/scripts/install.s
 
 This installs a lightweight `~/.local/bin/x-disk` wrapper that checks GitHub Releases every 24 hours (with SHA-256 verification and atomic symlink switching) and automatically exports `X_DISK_WEB_DIR` for the bundled Web Console. Run `x-disk upgrade` to update manually, or set `X_DISK_AUTO_UPDATE=0` to disable automatic checks.
 
+**One-click install (Windows, PowerShell 5.1+)**:
+
+```powershell
+powershell -c "irm https://raw.githubusercontent.com/all3n/x-disk/main/scripts/install.ps1 | iex"
+```
+
+The installer downloads the platform archive from GitHub Releases, verifies its SHA-256, installs it under `%LOCALAPPDATA%\x-disk` (versioned releases + a `current` junction + the bundled Web Console), and adds the `x-disk.cmd` wrapper directory to your user PATH. To upgrade, run the same command again. Mounting on Windows additionally requires [WinFsp](https://winfsp.dev/).
+
 1. **Start the server** (local SQLite + Bearer token + block cache + SMB 2/3 share):
 
 ```bash

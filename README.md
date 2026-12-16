@@ -64,6 +64,14 @@ curl -fsSL https://raw.githubusercontent.com/all3n/x-disk/main/scripts/install.s
 
 安装后 `~/.local/bin/x-disk` 是一个轻量级包装脚本：默认每 24 小时自动检测 GitHub Release 并完成 SHA-256 校验与原子升级，同时自动加载随包分发的 Web 控制台静态资源；也可手动运行 `x-disk upgrade` 或设置 `X_DISK_AUTO_UPDATE=0` 关闭自动检测。
 
+**一键安装（Windows，PowerShell 5.1+）**：
+
+```powershell
+powershell -c "irm https://raw.githubusercontent.com/all3n/x-disk/main/scripts/install.ps1 | iex"
+```
+
+安装脚本从 GitHub Release 下载对应平台的压缩包并完成 SHA-256 校验，装到 `%LOCALAPPDATA%\x-disk`（版本化目录 + `current` junction + 随包 Web 控制台），并把 `x-disk.cmd` 所在目录写入用户 PATH。升级时重跑同一条命令即可；Windows 挂载还需安装 [WinFsp](https://winfsp.dev/)。
+
 1. **启动服务端**（示例使用本地 SQLite + 控制面 Token + 块预读缓存 + SMB 共享）：
 
 ```bash
