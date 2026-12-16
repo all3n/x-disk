@@ -727,14 +727,30 @@ pub(crate) fn resolve_and_prepare_target(
                     clean_path.display()
                 )));
             }
+            // Windows 上 WinFsp 要求挂载点目录还不存在（它自己创建、卸载时删除）。
+            #[cfg(windows)]
+            {
+                return Err(VfsError::InvalidPath(format!(
+                    "Windows 上挂载点目录必须不存在（WinFsp 会自己创建并在卸载时删除）: {}",
+                    clean_path.display()
+                )));
+            }
+            #[cfg(not(windows))]
+            {
+                // 目录存在即可，是否为空交给 check_mount_point。
+            }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(&clean_path).map_err(|create_err| {
-                VfsError::InvalidPath(format!(
-                    "无法创建挂载目标目录 {}: {create_err}",
-                    clean_path.display()
-                ))
-            })?;
+            // Windows 上保持不存在，交给 WinFsp 创建；其余平台就地建好空目录。
+            #[cfg(not(windows))]
+            {
+                std::fs::create_dir_all(&clean_path).map_err(|create_err| {
+                    VfsError::InvalidPath(format!(
+                        "无法创建挂载目标目录 {}: {create_err}",
+                        clean_path.display()
+                    ))
+                })?;
+            }
         }
         Err(err) => {
             return Err(VfsError::InvalidPath(format!(
@@ -766,18 +782,25 @@ mod tests {
         std::fs::create_dir_all(&fake_home).unwrap();
         let default_target = fake_home.join("x-disk");
 
-        // 1. Default None creates ~/x-disk automatically and succeeds.
+        // 1. Default None resolves to ~/x-disk. Unix creates it in place; Windows leaves it
+        //    absent, because WinFsp creates the mount-point directory itself.
         let resolved_default =
             resolve_and_prepare_target(None, &default_target, Some(&fake_home)).unwrap();
         assert_eq!(resolved_default, default_target);
+        #[cfg(not(windows))]
         assert!(resolved_default.is_dir());
+        #[cfg(windows)]
+        assert!(!resolved_default.exists());
 
-        // 2. ~/custom expands to <fake_home>/custom and creates it.
+        // 2. ~/custom expands to <fake_home>/custom, on the same terms.
         let resolved_tilde =
             resolve_and_prepare_target(Some(" ~/custom-mount "), &default_target, Some(&fake_home))
                 .unwrap();
         assert_eq!(resolved_tilde, fake_home.join("custom-mount"));
+        #[cfg(not(windows))]
         assert!(resolved_tilde.is_dir());
+        #[cfg(windows)]
+        assert!(!resolved_tilde.exists());
 
         // 3. Rejects root, ~, $HOME, /System, relative paths, and '..' traversal.
         for bad in [

@@ -160,6 +160,12 @@ X_DISK_MASTER_KEY="change-me-in-prod" \
   x-disk mount /tmp/x-disk-mnt --cache-dir ./x-disk-cache
 ```
 
+> **Windows 挂载点**：与 Unix 相反，Windows 上 WinFsp 要求 `<TARGET>` **尚不存在**（WinFsp 自己创建挂载点目录，卸载或进程退出时随之删除），且要落在一个已存在的目录内：
+>
+> ```powershell
+> x-disk mount C:\Users\me\x-disk-mnt   # 该路径不能事先建出来
+> ```
+
 ### 3.1 `--via` 挂载路线选择
 
 | `--via` 值 | 机制 | 前置要求与安全边界 |

@@ -83,6 +83,15 @@ fn main() {
         })
         .unwrap_or(0);
     set("X_DISK_BUILD_EPOCH", &built.to_string());
+
+    // WinFsp 的平台导入要延迟加载：宿主机没装 WinFsp 时，`x-disk serve` 也要照常启动
+    // （挂载前由 `x-disk-proto-fuse` 检测并按绝对路径预加载 DLL）。`/DELAYLOAD` 只对本包
+    // 的 targets 生效、不随依赖传播，winfsp-sys 的 build script 里那份到不了这里的链接，
+    // 所以最终二进制与测试都要在这里说一遍；`delayimp` 已由 winfsp-sys 链入。
+    if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
+        // `rustc-link-arg` 覆盖本包的 bin 与测试目标（tests 没有独立的变体）。
+        println!("cargo:rustc-link-arg=/DELAYLOAD:winfsp-x64.dll");
+    }
 }
 
 fn set(name: &str, value: &str) {

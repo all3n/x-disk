@@ -204,17 +204,16 @@ fn findable(program: &str) -> bool {
 #[cfg(windows)]
 fn probe(allow_other: bool) -> Environment {
     let _ = allow_other;
-    if unifuse::winfsp_dll_path().is_some() {
-        Environment {
+    match crate::ensure_winfsp_dll_loaded() {
+        Ok(()) => Environment {
             ready: true,
-            summary: "WinFsp is installed".to_owned(),
+            summary: "WinFsp is installed and its DLL loads".to_owned(),
             hint: None,
-        }
-    } else {
-        missing(
-            "WinFsp is not installed",
+        },
+        Err(reason) => missing(
+            reason,
             "install it from https://winfsp.dev/ and run the command again",
-        )
+        ),
     }
 }
 

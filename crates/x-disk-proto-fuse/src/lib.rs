@@ -50,32 +50,59 @@ pub struct MountOptions {
     pub allow_other: bool,
 }
 
-/// Whether `target` can take a mount. FUSE insists on a directory that exists and is empty.
+/// Whether `target` can take a mount.
+///
+/// Unix FUSE insists on a directory that exists and is empty. WinFsp goes the other way: it
+/// creates the mount-point directory itself (and removes it again on unmount), so on Windows
+/// the target has to **not** exist yet, inside an existing parent.
 ///
 /// # Errors
 ///
 /// Returns what is wrong with it otherwise.
 pub fn check_mount_point(target: &Path) -> Result<(), String> {
-    let not_a_directory = || {
-        format!(
-            "mount point {} is not a directory; create an empty one first",
-            target.display()
-        )
-    };
-    let metadata = std::fs::metadata(target).map_err(|_| not_a_directory())?;
-    if !metadata.is_dir() {
-        return Err(not_a_directory());
+    #[cfg(windows)]
+    {
+        if target.exists() {
+            return Err(format!(
+                "mount point {} already exists; on Windows WinFsp creates the mount point \
+                 itself (and removes it on unmount), so the path must not exist yet",
+                target.display()
+            ));
+        }
+        if target
+            .parent()
+            .is_none_or(|parent| !parent.is_dir() || parent == target)
+        {
+            return Err(format!(
+                "mount point {} has no existing parent directory; put it inside one",
+                target.display()
+            ));
+        }
+        Ok(())
     }
-    let empty = std::fs::read_dir(target)
-        .map(|mut entries| entries.next().is_none())
-        .unwrap_or(false);
-    if !empty {
-        return Err(format!(
-            "mount point {} is not empty; FUSE only mounts on an empty directory",
-            target.display()
-        ));
+    #[cfg(not(windows))]
+    {
+        let not_a_directory = || {
+            format!(
+                "mount point {} is not a directory; create an empty one first",
+                target.display()
+            )
+        };
+        let metadata = std::fs::metadata(target).map_err(|_| not_a_directory())?;
+        if !metadata.is_dir() {
+            return Err(not_a_directory());
+        }
+        let empty = std::fs::read_dir(target)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            return Err(format!(
+                "mount point {} is not empty; FUSE only mounts on an empty directory",
+                target.display()
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Mounts `vfs` at `target` and returns once the filesystem is unmounted.
@@ -90,6 +117,8 @@ pub async fn mount(
     options: &FuseOptions,
     mounts: &MountOptions,
 ) -> Result<(), String> {
+    #[cfg(windows)]
+    ensure_winfsp_dll_loaded()?;
     check_mount_point(target)?;
     // The mount never hears that it is over (`UniFuseFilesystem::destroy` is not called), so
     // the staging files of mounts that ended are swept here, by the next one.
@@ -152,10 +181,56 @@ async fn device_of(path: &Path) -> Option<u64> {
     tokio::fs::metadata(path).await.ok().map(|meta| meta.dev())
 }
 
+/// Loads the WinFsp DLL by absolute path, once, before the first platform call.
+///
+/// The platform entry points are delay-loaded by bare name, and the WinFsp installer does
+/// not put its `bin` directory on the `PATH`: left alone, the first platform call fails to
+/// find the DLL and Windows answers with a system dialog instead of an error. Loading the
+/// DLL through its well-known path first lets the bare-name resolution hit the loaded
+/// module. [`check_environment`] calls this too, so a host that passed the check is one
+/// whose mount will not die this way.
+///
+/// # Errors
+///
+/// Says what is missing when WinFsp is not installed or its DLL cannot be loaded.
+#[cfg(windows)]
+pub fn ensure_winfsp_dll_loaded() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::sync::OnceLock;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::LoadLibraryW;
+
+    /// The load is checked once and its outcome kept: probing repeatedly would answer the
+    /// same thing about an install that does not change while x-disk runs.
+    static LOADED: OnceLock<Result<(), String>> = OnceLock::new();
+
+    LOADED
+        .get_or_init(|| {
+            let Some(path) = unifuse::winfsp_dll_path() else {
+                return Err("WinFsp is not installed".to_owned());
+            };
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // The handle is deliberately never released: unloading the DLL would pull the
+            // platform out from under the delay-loaded imports and any mounted filesystem.
+            let loaded = unsafe { LoadLibraryW(PCWSTR::from_raw(wide.as_ptr())) };
+            loaded
+                .map(|_| ())
+                .map_err(|err| format!("WinFsp DLL {} cannot be loaded: {err}", path.display()))
+        })
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Unix FUSE 只挂在已存在的空目录上；WinFsp 则相反，它自己创建挂载点目录。
+    #[cfg(not(windows))]
     #[test]
     fn a_mount_point_has_to_be_an_existing_empty_directory() {
         let dir = tempfile::TempDir::new().expect("a temp dir");
@@ -186,6 +261,51 @@ mod tests {
                 empty.display()
             ))
         );
+    }
+
+    /// WinFsp 会自己创建挂载点目录（卸载时随 DELETE_ON_CLOSE 删除），所以路径必须还不存在，
+    /// 且要落在一个已存在的目录里。
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_mount_point_has_to_be_a_path_yet_to_exist() {
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+
+        let fresh = dir.path().join("fresh");
+        assert_eq!(check_mount_point(&fresh), Ok(()));
+
+        let existing = dir.path().join("existing");
+        std::fs::create_dir(&existing).expect("a dir");
+        let err = check_mount_point(&existing).unwrap_err();
+        assert!(
+            err.starts_with(&format!(
+                "mount point {} already exists; on Windows",
+                existing.display()
+            )),
+            "{err}"
+        );
+
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"not a directory").expect("a file");
+        assert!(check_mount_point(&file)
+            .unwrap_err()
+            .contains("already exists"));
+
+        let orphan = dir.path().join("gone").join("deeper");
+        let err = check_mount_point(&orphan).unwrap_err();
+        assert!(err.contains("no existing parent directory"), "{err}");
+    }
+
+    /// A host with WinFsp loads its DLL; one without is told what is missing. The well-known
+    /// install path decides which way this goes, the same way the mount itself would.
+    #[cfg(windows)]
+    #[test]
+    fn the_winfsp_dll_loads_exactly_when_it_is_installed() {
+        let installed = unifuse::winfsp_dll_path().is_some();
+        let outcome = ensure_winfsp_dll_loaded();
+        assert_eq!(outcome.is_ok(), installed);
+        if !installed {
+            assert!(outcome.unwrap_err().contains("WinFsp is not installed"));
+        }
     }
 
     #[cfg(unix)]

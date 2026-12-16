@@ -159,6 +159,12 @@ X_DISK_MASTER_KEY="change-me-in-prod" \
   x-disk mount /tmp/x-disk-mnt --cache-dir ./x-disk-cache
 ```
 
+> **Windows mount points**: the other way around — WinFsp requires `<TARGET>` to **not exist yet** (it creates the mount-point directory itself and removes it again on unmount or process exit), inside an existing parent directory:
+>
+> ```powershell
+> x-disk mount C:\Users\me\x-disk-mnt   # do not create this path beforehand
+> ```
+
 ### 3.1 `--via` Modes
 
 | `--via` | Transport | Requirements & Trust Boundary |

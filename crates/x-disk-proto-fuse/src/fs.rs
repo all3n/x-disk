@@ -1158,6 +1158,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[cfg(test)]
+// These tests mount a real filesystem through rfuse3, so they only exist where it does.
+#[cfg(all(test, unix))]
 #[path = "fs_tests.rs"]
 mod tests;
