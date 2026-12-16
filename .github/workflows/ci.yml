@@ -90,12 +90,15 @@ jobs:
         include:
           - os: macos-latest
             check_cmd: cargo check --workspace --all-targets
-          # Upstream `unifuse 0.3.0` is incompatible with `winfsp 0.12.6+winfsp-2.1` on Windows;
-          # still verify the 8 non-FUSE crates compile on Windows until `unifuse` updates.
+          # Windows compiles the full workspace now that the vendored `unifuse` speaks
+          # `winfsp 0.12.6`. Its build script runs bindgen, which needs libclang: the
+          # runner image ships LLVM, the env var just pins where it lives.
           - os: windows-latest
-            check_cmd: cargo check --workspace --all-targets --exclude x-disk-proto-fuse --exclude x-disk-cli
+            check_cmd: cargo check --workspace --all-targets
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.95.0
