@@ -1,0 +1,72 @@
+# Vendored fork of the crates.io `unifuse` 0.3.0, patched for x-disk (see README-VENDOR.md):
+# the published Windows adapter only compiles against `windows` 0.58, while every published
+# `winfsp` 0.12.x speaks `windows` 0.61 — this fork aligns the adapter with `winfsp` 0.12.6.
+
+[package]
+name = "unifuse"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Cross-platform async FUSE abstraction (rfuse3 + winfsp-rs)"
+homepage = "https://github.com/veged/omniFUSE"
+repository = "https://github.com/veged/omniFUSE"
+
+[features]
+default = []
+
+[lib]
+name = "unifuse"
+path = "src/lib.rs"
+
+[dependencies]
+dashmap = "6"
+futures-util = "0.3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+nix = { version = "0.29", features = ["user"] }
+rfuse3 = { version = "0.0.9", features = ["tokio-runtime"] }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Wdk_Storage_FileSystem",
+]
+
+[target.'cfg(windows)'.dependencies.winfsp]
+version = "0.12"
+
+[lints.clippy]
+expect_used = "deny"
+panic = "deny"
+unwrap_used = "deny"
+
+[lints.clippy.correctness]
+level = "deny"
+priority = -1
+
+[lints.clippy.nursery]
+level = "warn"
+priority = -1
+
+[lints.clippy.pedantic]
+level = "warn"
+priority = -1
+
+[lints.clippy.perf]
+level = "warn"
+priority = -1
+
+[lints.clippy.suspicious]
+level = "warn"
+priority = -1
+
+[lints.rust]
+unsafe_code = "forbid"

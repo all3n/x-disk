@@ -1,5 +1,7 @@
 [workspace]
 resolver = "3"
+# third_party/unifuse 是 vendored 依赖 fork，不作为工作区成员参与 fmt/clippy/test 门禁。
+exclude = ["third_party/unifuse"]
 members = [
     "crates/x-disk-spec",
     "crates/x-disk-core",
@@ -60,7 +62,9 @@ chacha20poly1305 = { version = "0.10", features = ["std"] }
 sha2 = "0.10"
 crc32fast = "1"
 percent-encoding = "2"
-unifuse = "0.3"
+# `unifuse` 以仓库内 fork 提供：crates.io 0.3.0 的 Windows 适配层与任何已发布的
+# winfsp 0.12.x 都不兼容，本 fork 对齐了 winfsp 0.12.6；见 third_party/unifuse/README-VENDOR.md。
+unifuse = { path = "third_party/unifuse" }
 smb-server = { version = "0.12", default-features = false }
 nfsserve = "0.11"
 uuid = { version = "1", features = ["v4"] }
